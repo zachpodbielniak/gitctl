@@ -375,6 +375,111 @@ gctl_cmd_setup_pager(void)
 }
 
 /**
+ * gctl_cmd_ensure_repo_visibility:
+ * @forge: the forge module for the target repo
+ * @context: forge context with owner/repo of the target
+ * @executor: the executor instance
+ * @forge_type: the forge type (determines param names)
+ * @want_private: %TRUE for private, %FALSE for public
+ * @verbose: whether to print progress messages
+ *
+ * Issues a repo EDIT to set visibility on an existing repo.  Used after
+ * a CREATE that may have been silently ignored (repo already exists) or
+ * that defaulted to the wrong visibility.
+ *
+ * For GitHub/GitLab this uses CLI-based EDIT; for Forgejo/Gitea it
+ * falls back to the REST API (PATCH /repos/{owner}/{repo}).
+ *
+ * Errors are intentionally ignored — this is a best-effort operation.
+ */
+static inline void
+gctl_cmd_ensure_repo_visibility(
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	GctlExecutor     *executor,
+	GctlForgeType     forge_type,
+	gboolean          want_private,
+	gboolean          verbose
+)
+{
+	g_autoptr(GHashTable) edit_params = NULL;
+	g_autoptr(GError) edit_error = NULL;
+	g_autoptr(GctlCommandResult) edit_result = NULL;
+	gchar **edit_argv;
+
+	edit_params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+
+	/*
+	 * GitHub and GitLab use "visibility" = "public"/"private".
+	 * Forgejo and Gitea use "private" = "true"/"false".
+	 */
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:
+	case GCTL_FORGE_TYPE_GITLAB:
+		g_hash_table_insert(edit_params,
+			g_strdup("visibility"),
+			g_strdup(want_private ? "private" : "public"));
+		break;
+	default:
+		g_hash_table_insert(edit_params,
+			g_strdup("private"),
+			g_strdup(want_private ? "true" : "false"));
+		break;
+	}
+
+	edit_argv = gctl_forge_build_argv(
+		forge, GCTL_RESOURCE_KIND_REPO,
+		GCTL_VERB_EDIT, context,
+		edit_params, &edit_error);
+
+	/* API fallback for forges without native edit */
+	if (edit_argv == NULL &&
+	    edit_error != NULL &&
+	    edit_error->domain == GCTL_ERROR &&
+	    edit_error->code == GCTL_ERROR_FORGE_UNSUPPORTED)
+	{
+		g_autofree gchar *endpoint = NULL;
+		g_autofree gchar *body = NULL;
+		const gchar *owner;
+		const gchar *repo_name;
+
+		g_clear_error(&edit_error);
+
+		owner = gctl_forge_context_get_owner(context);
+		repo_name = gctl_forge_context_get_repo_name(context);
+
+		if (owner == NULL || repo_name == NULL)
+			return;
+
+		endpoint = g_strdup_printf(
+			"/repos/%s/%s", owner, repo_name);
+		body = g_strdup_printf(
+			"{\"private\":%s}",
+			want_private ? "true" : "false");
+
+		edit_argv = gctl_forge_build_api_argv(
+			forge, "PATCH", endpoint, body,
+			context, &edit_error);
+	}
+
+	if (edit_argv == NULL)
+		return;
+
+	if (verbose)
+		g_printerr("note: setting %s/%s visibility to %s\n",
+			gctl_forge_context_get_owner(context),
+			gctl_forge_context_get_repo_name(context),
+			want_private ? "private" : "public");
+
+	edit_result = gctl_executor_run(
+		executor,
+		(const gchar * const *)edit_argv,
+		&edit_error);
+	g_strfreev(edit_argv);
+}
+
+/**
  * gctl_cmd_execute_verb:
  * @app: the #GctlApp instance
  * @kind: the resource kind being operated on

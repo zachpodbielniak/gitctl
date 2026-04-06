@@ -141,7 +141,7 @@ modules: lib $(OUTDIR)/modules
 $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $< $(TEST_LDFLAGS)
 
-test: lib $(TEST_BINS)
+test: lib modules $(TEST_BINS)
 	@echo "Running tests..."
 	@failed=0; \
 	total=0; \

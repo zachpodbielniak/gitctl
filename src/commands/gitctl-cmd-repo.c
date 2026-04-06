@@ -533,6 +533,7 @@ get_token_for_forge(GctlForgeType forge_type)
  * @source_context: the source forge context (the repo we just created)
  * @sync_on_commit: whether to sync on every push
  * @make_private: whether to create destination repos as private
+ * @make_public: whether to create destination repos as public
  *
  * Sets up a push mirror from the source repository to the destination
  * specified by @mirror_url.  This involves:
@@ -540,7 +541,8 @@ get_token_for_forge(GctlForgeType forge_type)
  * 1. Parsing the mirror URL to extract host, owner, and repo
  * 2. Looking up the destination forge type from config
  * 3. Creating a blank repo on the destination (ignoring errors)
- * 4. Adding a push mirror on the source forge pointing to the dest
+ * 4. Ensuring the repo's visibility matches --public/--private
+ * 5. Adding a push mirror on the source forge pointing to the dest
  *
  * On any failure, a warning is printed and execution continues.
  */
@@ -550,7 +552,8 @@ setup_mirror_to(
 	const gchar      *mirror_url,
 	GctlForgeContext *source_context,
 	gboolean          sync_on_commit,
-	gboolean          make_private
+	gboolean          make_private,
+	gboolean          make_public
 ){
 	GctlConfig *config;
 	GctlExecutor *executor;
@@ -625,9 +628,15 @@ setup_mirror_to(
 		    g_str_hash, g_str_equal, g_free, g_free);
 		g_hash_table_insert(create_params,
 		                    g_strdup("name"), g_strdup(dest_repo));
+		if (dest_owner != NULL)
+			g_hash_table_insert(create_params,
+			    g_strdup("owner"), g_strdup(dest_owner));
 		if (make_private)
 			g_hash_table_insert(create_params,
 			    g_strdup("private"), g_strdup("true"));
+		if (make_public)
+			g_hash_table_insert(create_params,
+			    g_strdup("public"), g_strdup("true"));
 
 		if (verbose)
 			g_printerr("note: creating destination repo %s/%s on %s\n",
@@ -662,6 +671,23 @@ setup_mirror_to(
 				           gctl_forge_type_to_string(dest_forge_type));
 			}
 		}
+	}
+
+	/* Step 5b: Ensure visibility matches --public/--private */
+	if ((make_private || make_public) && dest_forge != NULL)
+	{
+		g_autoptr(GctlForgeContext) vis_context = NULL;
+		const gchar *vis_cli;
+
+		vis_cli = gctl_config_get_cli_path(config, dest_forge_type);
+		vis_context = gctl_forge_context_new(
+		    dest_forge_type, mirror_url,
+		    dest_owner, dest_repo,
+		    dest_host, vis_cli);
+
+		gctl_cmd_ensure_repo_visibility(
+		    dest_forge, vis_context, executor,
+		    dest_forge_type, make_private, verbose);
 	}
 
 	/* Step 6: Add push mirror on the SOURCE forge */
@@ -890,6 +916,8 @@ cmd_repo_create(
 
 	if (is_private)
 		g_hash_table_insert(params, g_strdup("private"), g_strdup("true"));
+	if (is_public)
+		g_hash_table_insert(params, g_strdup("public"), g_strdup("true"));
 
 	if (description != NULL)
 		g_hash_table_insert(params, g_strdup("description"),
@@ -1005,6 +1033,95 @@ cmd_repo_create(
 		}
 	}
 
+	/*
+	 * Post-create: ensure visibility matches --public/--private.
+	 * The CREATE verb only passes --private; --public relies on the
+	 * forge's default, which may still be private.
+	 */
+	if (ret == 0 && (is_public || is_private))
+	{
+		GctlConfig *vcfg;
+		GctlContextResolver *vres;
+		GctlModuleManager *vmm;
+		GctlForgeType vft;
+		GctlForge *vforge;
+		const gchar *vhost;
+		g_autofree gchar *vowner = NULL;
+		const gchar *vrepo;
+
+		vcfg = gctl_app_get_config(app);
+		vres = gctl_app_get_resolver(app);
+		vmm = gctl_app_get_module_manager(app);
+		vft = gctl_context_resolver_get_forced_forge(vres);
+		if (vft == GCTL_FORGE_TYPE_UNKNOWN)
+			vft = gctl_config_get_default_forge(vcfg);
+		vhost = gctl_config_get_default_host(vcfg, vft);
+		vforge = gctl_module_manager_find_forge(vmm, vft);
+
+		/*
+		 * Detect owner and repo.  repo_name may be "owner/repo"
+		 * or just "repo".
+		 */
+		vrepo = repo_name;
+		{
+			const gchar *slash;
+			slash = strchr(repo_name, '/');
+			if (slash != NULL) {
+				vowner = g_strndup(repo_name,
+				    (gsize)(slash - repo_name));
+				vrepo = slash + 1;
+			}
+		}
+
+		/* Try resolver (-R flag), mirror-to URL, GITCTL_USER */
+		if (vowner == NULL)
+		{
+			g_autoptr(GctlForgeContext) tmp_ctx = NULL;
+			g_autoptr(GError) tmp_err = NULL;
+			const gchar *def_remote;
+
+			def_remote = gctl_config_get_default_remote(vcfg);
+			tmp_ctx = gctl_context_resolver_resolve(
+			    vres, def_remote, &tmp_err);
+			if (tmp_ctx != NULL) {
+				const gchar *ro;
+				ro = gctl_forge_context_get_owner(tmp_ctx);
+				if (ro != NULL && *ro != '\0')
+					vowner = g_strdup(ro);
+			}
+		}
+		if (vowner == NULL && opt_mirror_to != NULL &&
+		    opt_mirror_to[0] != NULL)
+		{
+			g_autofree gchar *mh = NULL;
+			g_autofree gchar *mo = NULL;
+			g_autofree gchar *mr = NULL;
+
+			if (repo_parse_mirror_url(opt_mirror_to[0],
+			    &mh, &mo, &mr) && mo != NULL)
+				vowner = g_strdup(mo);
+		}
+		if (vowner == NULL) {
+			const gchar *eu = g_getenv("GITCTL_USER");
+			if (eu != NULL)
+				vowner = g_strdup(eu);
+		}
+
+		if (vforge != NULL && vowner != NULL)
+		{
+			g_autoptr(GctlForgeContext) vctx = NULL;
+
+			vctx = gctl_forge_context_new(
+			    vft, NULL, vowner, vrepo, vhost,
+			    gctl_config_get_cli_path(vcfg, vft));
+
+			gctl_cmd_ensure_repo_visibility(
+			    vforge, vctx, gctl_app_get_executor(app),
+			    vft, is_private,
+			    gctl_app_get_verbose(app));
+		}
+	}
+
 	/* Post-create: set up push mirrors if --mirror-to was specified */
 	if (ret == 0 && opt_mirror_to != NULL)
 	{
@@ -1088,7 +1205,7 @@ cmd_repo_create(
 		for (m = 0; opt_mirror_to[m] != NULL; m++)
 		{
 			setup_mirror_to(app, opt_mirror_to[m], source_context,
-			               sync_on_commit, is_private);
+			               sync_on_commit, is_private, is_public);
 		}
 	}
 
@@ -1668,6 +1785,7 @@ static gchar *opt_migrate_to_forge = NULL;
 static gchar *opt_migrate_name = NULL;
 static gchar *opt_migrate_owner = NULL;
 static gboolean opt_migrate_private = FALSE;
+static gboolean opt_migrate_public = FALSE;
 static gchar *opt_migrate_include = NULL;
 static gchar *opt_migrate_service = NULL;
 static gchar *opt_migrate_token_src = NULL;
@@ -2168,7 +2286,8 @@ cmd_repo_mass_migrate(
 
 				setup_mirror_to(app, per_repo_url, dest_ctx,
 				               opt_migrate_sync_on_commit,
-				               opt_migrate_private);
+				               opt_migrate_private,
+				               opt_migrate_public);
 			}
 		}
 	}
@@ -2236,6 +2355,7 @@ cmd_repo_migrate(
 	opt_migrate_name = NULL;
 	opt_migrate_owner = NULL;
 	opt_migrate_private = FALSE;
+	opt_migrate_public = FALSE;
 	opt_migrate_include = NULL;
 	opt_migrate_service = NULL;
 	opt_migrate_token_src = NULL;
@@ -2257,6 +2377,8 @@ cmd_repo_migrate(
 		  "OWNER" },
 		{ "private", 'p', 0, G_OPTION_ARG_NONE, &opt_migrate_private,
 		  "Create as private repository", NULL },
+		{ "public", 0, 0, G_OPTION_ARG_NONE, &opt_migrate_public,
+		  "Create as public repository", NULL },
 		{ "include", 'i', 0, G_OPTION_ARG_STRING, &opt_migrate_include,
 		  "Items to include: all, or comma-separated list "
 		  "(lfs,wiki,issues,prs,milestones,labels,releases)", "ITEMS" },
@@ -2452,6 +2574,9 @@ cmd_repo_migrate(
 	if (opt_migrate_private)
 		g_hash_table_insert(params, g_strdup("private"),
 		                    g_strdup("true"));
+	if (opt_migrate_public)
+		g_hash_table_insert(params, g_strdup("public"),
+		                    g_strdup("true"));
 
 	if (opt_migrate_mirror)
 		g_hash_table_insert(params, g_strdup("mirror"),
@@ -2557,9 +2682,17 @@ cmd_repo_migrate(
 			    g_str_hash, g_str_equal, g_free, g_free);
 			g_hash_table_insert(create_params, g_strdup("name"),
 			                    g_strdup(repo_name));
+			if (source_owner != NULL)
+				g_hash_table_insert(create_params,
+				    g_strdup("owner"),
+				    g_strdup(source_owner));
 			if (opt_migrate_private)
 				g_hash_table_insert(create_params,
 				                    g_strdup("private"),
+				                    g_strdup("true"));
+			if (opt_migrate_public)
+				g_hash_table_insert(create_params,
+				                    g_strdup("public"),
 				                    g_strdup("true"));
 
 			create_argv = gctl_forge_build_argv(
@@ -2605,6 +2738,15 @@ cmd_repo_migrate(
 				ret = 1;
 				goto cleanup;
 			}
+
+			/*
+			 * Ensure visibility matches --public/--private.
+			 */
+			if (opt_migrate_private || opt_migrate_public)
+				gctl_cmd_ensure_repo_visibility(
+				    dest_forge, dest_context, executor,
+				    dest_forge_type, opt_migrate_private,
+				    verbose);
 
 			/*
 			 * Now clone from source and push to destination.
@@ -2668,6 +2810,16 @@ cmd_repo_migrate(
 				           "successfully\n",
 				           gctl_forge_type_to_string(
 				               dest_forge_type));
+
+			/*
+			 * Ensure visibility matches --public/--private.
+			 * Native migrate may not honour our visibility flag.
+			 */
+			if (opt_migrate_private || opt_migrate_public)
+				gctl_cmd_ensure_repo_visibility(
+				    dest_forge, dest_context, executor,
+				    dest_forge_type, opt_migrate_private,
+				    verbose);
 
 			ret = 0;
 		}
@@ -2818,7 +2970,8 @@ cmd_repo_migrate(
 				                opt_migrate_mirror_to[m],
 				                new_dest_context,
 				                opt_migrate_sync_on_commit,
-				                opt_migrate_private);
+				                opt_migrate_private,
+				                opt_migrate_public);
 			}
 		}
 	}

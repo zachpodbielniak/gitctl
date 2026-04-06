@@ -652,16 +652,28 @@ build_repo_argv(
 		set_unsupported(error, GCTL_RESOURCE_KIND_REPO, verb);
 		return NULL;
 
-	case GCTL_VERB_CREATE:
+	case GCTL_VERB_CREATE: {
+		const gchar *owner;
+
 		g_ptr_array_add(argv, g_strdup("create"));
 
 		val = get_param(params, "name");
-		if (val != NULL)
-			g_ptr_array_add(argv, g_strdup(val));
+		if (val != NULL) {
+			owner = get_param(params, "owner");
+			if (owner != NULL)
+				g_ptr_array_add(argv,
+				    g_strdup_printf("%s/%s", owner, val));
+			else
+				g_ptr_array_add(argv, g_strdup(val));
+		}
 
 		val = get_param(params, "private");
 		if (val != NULL && g_strcmp0(val, "true") == 0)
 			g_ptr_array_add(argv, g_strdup("--private"));
+
+		val = get_param(params, "public");
+		if (val != NULL && g_strcmp0(val, "true") == 0)
+			g_ptr_array_add(argv, g_strdup("--public"));
 
 		val = get_param(params, "description");
 		if (val != NULL) {
@@ -669,6 +681,7 @@ build_repo_argv(
 			g_ptr_array_add(argv, g_strdup(val));
 		}
 		break;
+	}
 
 	case GCTL_VERB_FORK:
 		g_ptr_array_add(argv, g_strdup("fork"));

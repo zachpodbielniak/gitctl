@@ -593,9 +593,16 @@ cmd_mirror_add(
 				    g_str_hash, g_str_equal, g_free, g_free);
 				g_hash_table_insert(create_params,
 				    g_strdup("name"), g_strdup(dest_repo));
+				if (dest_owner != NULL)
+					g_hash_table_insert(create_params,
+					    g_strdup("owner"),
+					    g_strdup(dest_owner));
 				if (opt_private)
 					g_hash_table_insert(create_params,
 					    g_strdup("private"), g_strdup("true"));
+				if (opt_public)
+					g_hash_table_insert(create_params,
+					    g_strdup("public"), g_strdup("true"));
 
 				create_argv = gctl_forge_build_argv(
 				    dest_forge, GCTL_RESOURCE_KIND_REPO,
@@ -610,6 +617,17 @@ cmd_mirror_add(
 					    &create_error);
 					g_strfreev(create_argv);
 				}
+
+				/*
+				 * Ensure visibility matches --public/--private.
+				 * The repo may already exist with wrong visibility,
+				 * or the forge may default to private on create.
+				 */
+				if (opt_private || opt_public)
+					gctl_cmd_ensure_repo_visibility(
+					    dest_forge, dest_context, executor,
+					    dest_forge_type, opt_private,
+					    gctl_app_get_verbose(app));
 			}
 		}
 

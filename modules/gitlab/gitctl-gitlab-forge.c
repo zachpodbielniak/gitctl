@@ -734,9 +734,19 @@ build_repo_argv(
 			g_ptr_array_add(argv, g_strdup(val));
 		}
 
+		val = get_param(params, "owner");
+		if (val != NULL) {
+			g_ptr_array_add(argv, g_strdup("--group"));
+			g_ptr_array_add(argv, g_strdup(val));
+		}
+
 		val = get_param(params, "private");
 		if (val != NULL && g_strcmp0(val, "true") == 0)
 			g_ptr_array_add(argv, g_strdup("--private"));
+
+		val = get_param(params, "public");
+		if (val != NULL && g_strcmp0(val, "true") == 0)
+			g_ptr_array_add(argv, g_strdup("--public"));
 
 		val = get_param(params, "description");
 		if (val != NULL) {
