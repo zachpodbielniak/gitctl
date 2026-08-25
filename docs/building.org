@@ -1,0 +1,147 @@
+#+title: Building gitctl
+#+description: Build instructions, dependencies, and build configuration for gitctl
+#+authors: Zach Podbielniak
+#+categories: gitctl documentation
+#+created: 2026-03-22T16:56:02-04:00
+#+updated: 2026-08-25T17:58:56-04:00
+#+version: 0.1.0
+
+* Prerequisites
+** Fedora / RHEL
+#+begin_src bash
+sudo dnf install gcc make pkgconf-pkg-config \
+    glib2-devel json-glib-devel libyaml-devel
+#+end_src
+
+For GObject Introspection (optional):
+
+#+begin_src bash
+sudo dnf install gobject-introspection-devel
+#+end_src
+
+** Ubuntu / Debian
+#+begin_src bash
+sudo apt-get install gcc make pkg-config \
+    libglib2.0-dev libjson-glib-dev libyaml-dev
+#+end_src
+
+For GObject Introspection (optional):
+
+#+begin_src bash
+sudo apt-get install gobject-introspection libgirepository1.0-dev
+#+end_src
+
+** Arch Linux
+#+begin_src bash
+sudo pacman -S gcc make pkgconf \
+    glib2 json-glib libyaml
+#+end_src
+
+For GObject Introspection (optional):
+
+#+begin_src bash
+sudo pacman -S gobject-introspection
+#+end_src
+
+** Automatic Dependency Installation
+The build system can auto-detect your distribution and install dependencies:
+
+#+begin_src bash
+make install-deps
+#+end_src
+
+* Quick Start
+#+begin_src bash
+make                    # Release build
+make test               # Run tests
+sudo make install       # Install to /usr/local
+#+end_src
+
+* Build Options
+All options are passed on the command line:
+
+| Option            |      Default | Description                                  |
+|-------------------+--------------+----------------------------------------------|
+| =DEBUG=1=         |            0 | Debug build (=-g -O0 -DDEBUG=)               |
+| =ASAN=1=          |            0 | Enable AddressSanitizer (requires =DEBUG=1=) |
+| =UBSAN=1=         |            0 | Enable UndefinedBehaviorSanitizer            |
+| =BUILD_GIR=1=     |            0 | Generate GObject Introspection data          |
+| =BUILD_TESTS=0=   |            1 | Disable test building                        |
+| =BUILD_MODULES=0= |            1 | Disable module building                      |
+| =PREFIX=/path=    | =/usr/local= | Installation prefix                          |
+
+* Development Workflow
+** Debug Build with AddressSanitizer
+#+begin_src bash
+make DEBUG=1 ASAN=1
+#+end_src
+
+This enables =-g -O0= and AddressSanitizer for catching memory errors. The output goes to =build/debug/=.
+
+** Release Build
+#+begin_src bash
+make
+#+end_src
+
+Compiles with =-O2 -DNDEBUG=. Output goes to =build/release/=.
+
+** Running Tests
+#+begin_src bash
+make test
+#+end_src
+
+This builds the library and all test binaries, then runs each test. Individual tests can be run directly:
+
+#+begin_src bash
+LD_LIBRARY_PATH=build/debug ./build/debug/test-app
+LD_LIBRARY_PATH=build/debug ./build/debug/test-executor
+LD_LIBRARY_PATH=build/debug ./build/debug/test-resource
+LD_LIBRARY_PATH=build/debug ./build/debug/test-enums
+#+end_src
+
+** Checking Build Configuration
+#+begin_src bash
+make show-config
+#+end_src
+
+Displays the current version, compiler, flags, and all build options.
+
+** Verifying Dependencies
+#+begin_src bash
+make check-deps
+#+end_src
+
+Reports the status of each required pkg-config dependency and optional forge CLI tools.
+
+** Cleaning
+#+begin_src bash
+make clean              # Clean current build type (debug or release)
+make clean-all          # Remove all build directories
+#+end_src
+
+* Module Development
+Forge backend modules are shared libraries that:
+
+1. Subclass =GctlModule=
+2. Implement the =GctlForge= interface
+3. Export a =gctl_module_register()= function returning the module's =GType=
+
+Each module lives in =modules/<name>/= with its own =Makefile=. The top-level build compiles modules using the flags defined in =config.mk= (=MODULE_CFLAGS=, =MODULE_LDFLAGS=).
+
+Built modules are placed in =build/<type>/modules/= and the executable searches that directory at runtime (in addition to the system module directory).
+
+* Installation
+#+begin_src bash
+sudo make install                   # Install to /usr/local
+sudo make PREFIX=/usr install       # Install to /usr
+make DESTDIR=/tmp/pkg install       # Staged install for packaging
+#+end_src
+
+Installs:
+
+- =$BINDIR/gitctl= -- the executable
+- =$LIBDIR/libgitctl-1.0.{a,so}= -- static and shared libraries
+- =$INCLUDEDIR/gitctl/= -- header files
+- =$PKGCONFIGDIR/gitctl-1.0.pc= -- pkg-config file
+- =$MODULEDIR/*.so= -- forge backend modules (if =BUILD_MODULES=1=)
+- =$GIRDIR/=, =$TYPELIBDIR/= -- GIR data (if =BUILD_GIR=1=)

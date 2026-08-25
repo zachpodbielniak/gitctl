@@ -1,0 +1,45 @@
+#+title: gitctl
+#+description: Multi-forge git CLI for pull requests, issues, repositories, releases, and mirrors across GitHub, GitLab, Forgejo, and Gitea
+#+authors: Zach Podbielniak
+#+categories: gitctl documentation
+#+created: 2026-03-22T16:56:02-04:00
+#+updated: 2026-08-25T17:58:55-04:00
+#+version: 0.1.0
+
+A kubectl-like CLI tool and library for managing git repositories across forges (GitHub, GitLab, Forgejo, Gitea).
+
+* Features
+- Unified interface across GitHub (=gh=), GitLab (=glab=), Forgejo (=fj=), and Gitea (=tea=)
+- Auto-detects forge from git remote URL
+- =--dry-run= mode shows commands without executing
+- Multiple output formats: table, JSON, YAML, CSV
+- Extensible module system for forge backends
+
+* Quick Start
+#+begin_src bash
+make install-deps       # Install build dependencies
+make                    # Build (release)
+make test               # Run tests
+
+# List PRs
+./build/release/gitctl pr list
+
+# View an issue
+./build/release/gitctl issue get 42
+
+# Dry-run a merge
+./build/release/gitctl --dry-run pr merge 123
+
+# Mirror only some branches to another forge
+./build/release/gitctl mirror add --url https://codeberg.org/me/repo.git \
+    --branches 'master,fix/*'
+#+end_src
+
+* Building
+See [[file:docs/building.org]] for detailed instructions.
+
+* Architecture
+See [[file:docs/architecture.org]] for design details.
+
+* License
+AGPL-3.0-or-later. See [[file:LICENSE]] for details.
