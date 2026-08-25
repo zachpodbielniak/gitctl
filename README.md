@@ -26,6 +26,10 @@ make test               # Run tests
 
 # Dry-run a merge
 ./build/release/gitctl --dry-run pr merge 123
+
+# Mirror only some branches to another forge
+./build/release/gitctl mirror add --url https://codeberg.org/me/repo.git \
+    --branches 'master,fix/*'
 ```
 
 ## Building

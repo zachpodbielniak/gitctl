@@ -165,14 +165,17 @@ parse_mirror_url(
  * @token: (nullable): authentication token / password
  * @interval: the sync interval string (e.g. "8h0m0s")
  * @sync_on_commit: whether to sync on every push
+ * @branch_filter: (nullable): comma-separated branch filter, e.g.
+ *     "master,hotfix*"; %NULL mirrors every branch
  * @mask_token: if %TRUE, replaces the token with "***" (for dry-run)
  *
  * Builds a JSON request body for creating a push mirror.  The body
  * format depends on the forge type:
  *
  * - Forgejo/Gitea: uses remote_address, remote_username, remote_password,
- *   interval, sync_on_commit keys
- * - GitLab: uses url and enabled keys
+ *   interval, sync_on_commit, branch_filter keys
+ * - GitLab: uses url and enabled keys, plus mirror_branch_regex when a
+ *   branch filter is requested (GitLab matches by regex, not by glob)
  * - GitHub: returns %NULL (push mirrors not supported via API)
  *
  * Returns: (transfer full) (nullable): a JSON string, or %NULL if the
@@ -186,6 +189,7 @@ build_push_mirror_body(
 	const gchar   *token,
 	const gchar   *interval,
 	gboolean       sync_on_commit,
+	const gchar   *branch_filter,
 	gboolean       mask_token
 ){
 	g_autoptr(JsonBuilder) builder = NULL;
@@ -222,6 +226,16 @@ build_push_mirror_body(
 		json_builder_set_member_name(builder, "sync_on_commit");
 		json_builder_add_boolean_value(builder, sync_on_commit);
 
+		/*
+		 * Forgejo stores the branch filter verbatim; omitting it
+		 * leaves the mirror pushing every branch.
+		 */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			json_builder_set_member_name(builder, "branch_filter");
+			json_builder_add_string_value(builder, branch_filter);
+		}
+
 		json_builder_end_object(builder);
 	}
 	else if (forge_type == GCTL_FORGE_TYPE_GITLAB)
@@ -233,6 +247,20 @@ build_push_mirror_body(
 
 		json_builder_set_member_name(builder, "enabled");
 		json_builder_add_boolean_value(builder, TRUE);
+
+		/* GitLab filters branches by regex rather than by glob */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			g_autofree gchar *regex = NULL;
+
+			regex = gctl_cmd_branch_filter_to_regex(branch_filter);
+			if (regex != NULL)
+			{
+				json_builder_set_member_name(
+					builder, "mirror_branch_regex");
+				json_builder_add_string_value(builder, regex);
+			}
+		}
 
 		json_builder_end_object(builder);
 	}
@@ -309,6 +337,9 @@ cmd_mirror_list(
  * request body and optionally creates the destination repository first
  * when --create-repo is specified.
  *
+ * --branches restricts the mirror to a set of branch names and glob
+ * patterns (Forgejo's branch filter), e.g. --branches 'master,hotfix*'.
+ *
  * Returns: 0 on success, 1 on error
  */
 static gint
@@ -327,6 +358,8 @@ cmd_mirror_add(
 	GctlForgeType source_forge_type;
 	const gchar *default_remote;
 	gchar **mirror_urls = NULL;
+	gchar **opt_branches = NULL;
+	g_autofree gchar *branch_filter = NULL;
 	gchar *direction = NULL;
 	gchar *interval = NULL;
 	gboolean sync_on_commit = FALSE;
@@ -348,6 +381,10 @@ cmd_mirror_add(
 		  "Sync interval (default: 8h0m0s)", "INTERVAL" },
 		{ "sync-on-commit", 0, 0, G_OPTION_ARG_NONE, &sync_on_commit,
 		  "Sync on every push", NULL },
+		{ "branches", 'b', 0, G_OPTION_ARG_STRING_ARRAY, &opt_branches,
+		  "Only mirror these branches; comma-separated, globs allowed "
+		  "(e.g. 'master,fix/*'). Repeatable. Default: all branches",
+		  "LIST" },
 		{ "token", 't', 0, G_OPTION_ARG_STRING, &opt_token,
 		  "Auth token override for all destinations", "TOKEN" },
 		{ "username", 0, 0, G_OPTION_ARG_STRING, &opt_username,
@@ -374,7 +411,8 @@ cmd_mirror_add(
 	if (mirror_urls == NULL || mirror_urls[0] == NULL)
 	{
 		g_printerr("error: --url is required (may be repeated)\n");
-		g_printerr("Usage: gitctl mirror add --url <url> [--url <url2>] [options]\n");
+		g_printerr("Usage: gitctl mirror add --url <url> [--url <url2>] "
+		           "[--branches 'master,fix/*'] [options]\n");
 		ret = 1;
 		goto out;
 	}
@@ -384,6 +422,13 @@ cmd_mirror_add(
 		direction = g_strdup("push");
 	if (interval == NULL)
 		interval = g_strdup("8h0m0s");
+
+	/*
+	 * Collapse every --branches occurrence into one comma-separated
+	 * filter.  NULL means "mirror all branches", which is the forge
+	 * default when the field is omitted entirely.
+	 */
+	branch_filter = gctl_cmd_normalize_branch_filter(opt_branches);
 
 	/* Resolve the source forge context */
 	executor = gctl_app_get_executor(app);
@@ -403,6 +448,18 @@ cmd_mirror_add(
 
 	source_forge_type = gctl_forge_context_get_forge_type(context);
 	is_dry_run = gctl_executor_get_dry_run(executor);
+
+	/*
+	 * Branch filters are a Forgejo feature.  Gitea's push mirror API
+	 * has no branch_filter field, so warn rather than let the user
+	 * believe the filter took effect.
+	 */
+	if (branch_filter != NULL &&
+	    source_forge_type == GCTL_FORGE_TYPE_GITEA)
+	{
+		g_printerr("warning: Gitea's push mirror API has no branch "
+		           "filter; --branches will be ignored\n");
+	}
 
 	/*
 	 * Determine visibility for --create-repo.  Priority:
@@ -635,7 +692,7 @@ cmd_mirror_add(
 		body = build_push_mirror_body(source_forge_type, cur_url,
 		                              use_username, use_token,
 		                              interval, sync_on_commit,
-		                              is_dry_run);
+		                              branch_filter, is_dry_run);
 
 		if (body == NULL)
 		{
@@ -649,6 +706,34 @@ cmd_mirror_add(
 		                               g_free, g_free);
 		g_hash_table_insert(params, g_strdup("body"), g_strdup(body));
 
+		/*
+		 * Forges reached through the API fallback consume "body";
+		 * those with a native mirror CLI (GitLab) need the pieces
+		 * separately.  "branch_regex" carries the GitLab-flavoured
+		 * translation of the filter so the module does not have to
+		 * know about glob syntax.
+		 */
+		g_hash_table_insert(params, g_strdup("url"),
+		                    g_strdup(cur_url));
+		g_hash_table_insert(params, g_strdup("direction"),
+		                    g_strdup(direction));
+
+		if (branch_filter != NULL)
+		{
+			g_autofree gchar *branch_regex = NULL;
+
+			branch_regex = gctl_cmd_branch_filter_to_regex(
+				branch_filter);
+
+			g_hash_table_insert(params, g_strdup("branch_filter"),
+			                    g_strdup(branch_filter));
+
+			if (branch_regex != NULL)
+				g_hash_table_insert(params,
+				                    g_strdup("branch_regex"),
+				                    g_strdup(branch_regex));
+		}
+
 		url_ret = gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_MIRROR,
 		                                GCTL_VERB_CREATE, NULL, params);
 
@@ -658,6 +743,7 @@ cmd_mirror_add(
 
 out:
 	g_strfreev(mirror_urls);
+	g_strfreev(opt_branches);
 	g_free(direction);
 	g_free(interval);
 	g_free(opt_token);

@@ -297,6 +297,15 @@ cmd_repo_get(
 
 /* Mirror-to option variables (used by cmd_repo_create) */
 static gchar **opt_mirror_to = NULL;
+static gchar **opt_mirror_branches = NULL;
+
+/*
+ * Normalized form of --mirror-branches, i.e. the comma-separated branch
+ * filter applied to every push mirror this invocation configures.  It is
+ * computed once after option parsing and shared by "repo create" and
+ * "repo migrate", both of which set up mirrors through setup_mirror_to().
+ */
+static gchar *mirror_branch_filter = NULL;
 static gchar *opt_token_github = NULL;
 static gchar *opt_token_gitlab = NULL;
 static gchar *opt_token_forgejo = NULL;
@@ -422,10 +431,13 @@ repo_parse_mirror_url(
  * @url: the remote mirror URL
  * @token: (nullable): authentication token
  * @interval: the sync interval string (e.g. "8h0m0s")
+ * @branch_filter: (nullable): comma-separated branch filter, e.g.
+ *     "master,hotfix*"; %NULL mirrors every branch
  * @mask_token: if %TRUE, replaces the token with "***" (for dry-run)
  *
  * Builds a JSON request body for creating a push mirror on the source
- * forge, targeting the given URL.
+ * forge, targeting the given URL.  GitLab matches branches by regex,
+ * so the glob filter is translated before it is sent there.
  *
  * Returns: (transfer full) (nullable): a JSON string, or %NULL if the
  *     forge type does not support push mirrors
@@ -438,6 +450,7 @@ repo_build_push_mirror_body(
 	const gchar   *token,
 	const gchar   *interval,
 	gboolean       sync_on_commit,
+	const gchar   *branch_filter,
 	gboolean       mask_token
 ){
 	g_autoptr(JsonBuilder) builder = NULL;
@@ -474,6 +487,13 @@ repo_build_push_mirror_body(
 		json_builder_set_member_name(builder, "sync_on_commit");
 		json_builder_add_boolean_value(builder, sync_on_commit);
 
+		/* Omitted entirely means "mirror every branch" */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			json_builder_set_member_name(builder, "branch_filter");
+			json_builder_add_string_value(builder, branch_filter);
+		}
+
 		json_builder_end_object(builder);
 	}
 	else if (forge_type == GCTL_FORGE_TYPE_GITLAB)
@@ -485,6 +505,20 @@ repo_build_push_mirror_body(
 
 		json_builder_set_member_name(builder, "enabled");
 		json_builder_add_boolean_value(builder, TRUE);
+
+		/* GitLab filters branches by regex rather than by glob */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			g_autofree gchar *regex = NULL;
+
+			regex = gctl_cmd_branch_filter_to_regex(branch_filter);
+			if (regex != NULL)
+			{
+				json_builder_set_member_name(
+					builder, "mirror_branch_regex");
+				json_builder_add_string_value(builder, regex);
+			}
+		}
 
 		json_builder_end_object(builder);
 	}
@@ -534,6 +568,8 @@ get_token_for_forge(GctlForgeType forge_type)
  * @sync_on_commit: whether to sync on every push
  * @make_private: whether to create destination repos as private
  * @make_public: whether to create destination repos as public
+ * @branch_filter: (nullable): comma-separated branch filter, e.g.
+ *     "master,hotfix*"; %NULL mirrors every branch
  *
  * Sets up a push mirror from the source repository to the destination
  * specified by @mirror_url.  This involves:
@@ -553,7 +589,8 @@ setup_mirror_to(
 	GctlForgeContext *source_context,
 	gboolean          sync_on_commit,
 	gboolean          make_private,
-	gboolean          make_public
+	gboolean          make_public,
+	const gchar      *branch_filter
 ){
 	GctlConfig *config;
 	GctlExecutor *executor;
@@ -745,7 +782,8 @@ setup_mirror_to(
 		body = repo_build_push_mirror_body(
 		    source_forge_type, mirror_url,
 		    mirror_username, mirror_token,
-		    "8h0m0s", sync_on_commit, is_dry_run);
+		    "8h0m0s", sync_on_commit,
+		    branch_filter, is_dry_run);
 
 		if (body == NULL)
 		{
@@ -859,6 +897,8 @@ cmd_repo_create(
 
 	/* Reset mirror-to statics for safety */
 	opt_mirror_to = NULL;
+	opt_mirror_branches = NULL;
+	g_clear_pointer(&mirror_branch_filter, g_free);
 	opt_token_github = NULL;
 	opt_token_gitlab = NULL;
 	opt_token_forgejo = NULL;
@@ -880,6 +920,10 @@ cmd_repo_create(
 		  "Clone the repo after creating (SSH)", NULL },
 		{ "mirror-to", 0, 0, G_OPTION_ARG_STRING_ARRAY, &opt_mirror_to,
 		  "Push mirror to this URL after creation (repeatable)", "URL" },
+		{ "mirror-branches", 0, 0, G_OPTION_ARG_STRING_ARRAY,
+		  &opt_mirror_branches,
+		  "Only mirror these branches; comma-separated, globs allowed "
+		  "(e.g. 'master,fix/*'). Default: all branches", "LIST" },
 		{ "sync-on-commit", 0, 0, G_OPTION_ARG_NONE, &sync_on_commit,
 		  "Sync mirrors on every push", NULL },
 		{ "token-github", 0, 0, G_OPTION_ARG_STRING, &opt_token_github,
@@ -910,6 +954,11 @@ cmd_repo_create(
 	}
 
 	repo_name = argv[1];
+
+	/* Collapse every --mirror-branches occurrence into one filter */
+	mirror_branch_filter = gctl_cmd_normalize_branch_filter(
+	    opt_mirror_branches);
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	g_hash_table_insert(params, g_strdup("name"), g_strdup(repo_name));
@@ -1205,7 +1254,8 @@ cmd_repo_create(
 		for (m = 0; opt_mirror_to[m] != NULL; m++)
 		{
 			setup_mirror_to(app, opt_mirror_to[m], source_context,
-			               sync_on_commit, is_private, is_public);
+			               sync_on_commit, is_private, is_public,
+			               mirror_branch_filter);
 		}
 	}
 
@@ -1387,6 +1437,8 @@ cmd_repo_create(
 	g_free(description);
 	g_free(default_branch);
 	g_strfreev(opt_mirror_to);
+	g_strfreev(opt_mirror_branches);
+	g_clear_pointer(&mirror_branch_filter, g_free);
 	g_free(opt_token_github);
 	g_free(opt_token_gitlab);
 	g_free(opt_token_forgejo);
@@ -1394,6 +1446,7 @@ cmd_repo_create(
 
 	/* Reset statics */
 	opt_mirror_to = NULL;
+	opt_mirror_branches = NULL;
 	opt_token_github = NULL;
 	opt_token_gitlab = NULL;
 	opt_token_forgejo = NULL;
@@ -2216,7 +2269,7 @@ cmd_repo_mass_migrate(
 			    dest_forge_type, repo_source_url,
 			    mb_username, mb_token,
 			    "8h0m0s", opt_migrate_sync_on_commit,
-			    is_dry_run);
+			    mirror_branch_filter, is_dry_run);
 
 			if (mb_body != NULL)
 			{
@@ -2287,7 +2340,8 @@ cmd_repo_mass_migrate(
 				setup_mirror_to(app, per_repo_url, dest_ctx,
 				               opt_migrate_sync_on_commit,
 				               opt_migrate_private,
-				               opt_migrate_public);
+				               opt_migrate_public,
+				               mirror_branch_filter);
 			}
 		}
 	}
@@ -2363,6 +2417,8 @@ cmd_repo_migrate(
 	opt_migrate_mirror_back = FALSE;
 	opt_migrate_sync_on_commit = FALSE;
 	opt_migrate_mirror_to = NULL;
+	opt_mirror_branches = NULL;
+	g_clear_pointer(&mirror_branch_filter, g_free);
 	opt_migrate_mass = FALSE;
 
 	GOptionEntry entries[] = {
@@ -2399,6 +2455,10 @@ cmd_repo_migrate(
 		  &opt_migrate_mirror_to,
 		  "Set up push mirror to this URL after migration (repeatable)",
 		  "URL" },
+		{ "mirror-branches", 0, 0, G_OPTION_ARG_STRING_ARRAY,
+		  &opt_mirror_branches,
+		  "Only mirror these branches; comma-separated, globs allowed "
+		  "(e.g. 'master,fix/*'). Default: all branches", "LIST" },
 		{ "sync-on-commit", 0, 0, G_OPTION_ARG_NONE,
 		  &opt_migrate_sync_on_commit,
 		  "Sync mirrors on every push", NULL },
@@ -2426,6 +2486,10 @@ cmd_repo_migrate(
 		ret = 1;
 		goto cleanup;
 	}
+
+	/* Collapse every --mirror-branches occurrence into one filter */
+	mirror_branch_filter = gctl_cmd_normalize_branch_filter(
+	    opt_mirror_branches);
 
 	/* Validate required arguments */
 	if (argc < 2)
@@ -2881,6 +2945,7 @@ cmd_repo_migrate(
 			    dest_forge_type, source_url,
 			    mirror_username, mirror_token_val,
 			    "8h0m0s", opt_migrate_sync_on_commit,
+			    mirror_branch_filter,
 			    gctl_executor_get_dry_run(executor));
 
 			if (mirror_body != NULL)
@@ -2971,7 +3036,8 @@ cmd_repo_migrate(
 				                new_dest_context,
 				                opt_migrate_sync_on_commit,
 				                opt_migrate_private,
-				                opt_migrate_public);
+				                opt_migrate_public,
+				                mirror_branch_filter);
 			}
 		}
 	}
@@ -2984,6 +3050,8 @@ cleanup:
 	g_free(opt_migrate_service);
 	g_free(opt_migrate_token_src);
 	g_strfreev(opt_migrate_mirror_to);
+	g_strfreev(opt_mirror_branches);
+	g_clear_pointer(&mirror_branch_filter, g_free);
 	g_free(opt_token_github);
 	g_free(opt_token_gitlab);
 	g_free(opt_token_forgejo);
@@ -2995,6 +3063,7 @@ cleanup:
 	opt_migrate_service = NULL;
 	opt_migrate_token_src = NULL;
 	opt_migrate_mirror_to = NULL;
+	opt_mirror_branches = NULL;
 	opt_token_github = NULL;
 	opt_token_gitlab = NULL;
 	opt_token_forgejo = NULL;

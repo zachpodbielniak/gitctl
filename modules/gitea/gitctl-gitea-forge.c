@@ -1465,6 +1465,80 @@ parse_gitea_release(JsonObject *obj)
 	return res;
 }
 
+/**
+ * parse_gitea_mirror:
+ * @obj: a #JsonObject representing a Forgejo push mirror
+ *
+ * Push mirrors have no numeric identifier on Gitea: the API keys
+ * them by "remote_name" (as in
+ * /repos/{owner}/{repo}/push_mirrors/{name}), so that value is what
+ * gitctl reports as the mirror ID and what "mirror get" and
+ * "mirror remove" expect.
+ *
+ * Gitea's push mirror has no branch filter, so every branch is
+ * mirrored and the filter is always reported as "(all)".
+ *
+ * Returns: (transfer full): a newly allocated #GctlResource
+ */
+static GctlResource *
+parse_gitea_mirror(JsonObject *obj)
+{
+	GctlResource *res;
+	const gchar *val;
+
+	res = gctl_resource_new(GCTL_RESOURCE_KIND_MIRROR);
+
+	val = json_object_get_string_safe(obj, "remote_name");
+	if (val != NULL) {
+		gctl_resource_set_extra(res, "mirror_id", val);
+		gctl_resource_set_title(res, val);
+	}
+
+	val = json_object_get_string_safe(obj, "remote_address");
+	if (val != NULL)
+		gctl_resource_set_url(res, val);
+
+	/* The push_mirrors endpoints only ever describe push mirrors */
+	gctl_resource_set_extra(res, "direction", "push");
+
+	val = json_object_get_string_safe(obj, "interval");
+	if (val != NULL)
+		gctl_resource_set_extra(res, "interval", val);
+
+	/* Gitea has no branch filter: mirrors always carry every branch */
+	gctl_resource_set_extra(res, "branch_filter", "(all)");
+
+	if (json_object_has_member(obj, "sync_on_commit")) {
+		gctl_resource_set_extra(
+			res, "sync_on_commit",
+			json_object_get_boolean_member(obj, "sync_on_commit")
+				? "true" : "false"
+		);
+	}
+
+	/*
+	 * "last_error" is present but empty on a healthy mirror, so it
+	 * doubles as the state: anything in it means the last push failed.
+	 */
+	val = json_object_get_string_safe(obj, "last_error");
+	if (val != NULL && *val != '\0') {
+		gctl_resource_set_extra(res, "last_error", val);
+		gctl_resource_set_state(res, "error");
+	} else {
+		gctl_resource_set_state(res, "ok");
+	}
+
+	val = json_object_get_string_safe(obj, "created");
+	if (val != NULL)
+		gctl_resource_set_created_at(res, val);
+
+	val = json_object_get_string_safe(obj, "last_update");
+	if (val != NULL)
+		gctl_resource_set_updated_at(res, val);
+
+	return res;
+}
+
 static GctlResource *
 parse_single_object(JsonObject *obj, GctlResourceKind resource)
 {
@@ -1480,6 +1554,9 @@ parse_single_object(JsonObject *obj, GctlResourceKind resource)
 
 	case GCTL_RESOURCE_KIND_RELEASE:
 		return parse_gitea_release(obj);
+
+	case GCTL_RESOURCE_KIND_MIRROR:
+		return parse_gitea_mirror(obj);
 
 	default:
 		return gctl_resource_new(resource);

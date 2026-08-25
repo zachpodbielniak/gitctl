@@ -146,7 +146,7 @@ get_columns_for_kind(
 	static const gchar *issue_cols[]       = { "#", "TITLE", "STATE", "AUTHOR", NULL };
 	static const gchar *repo_cols[]        = { "NAME", "DESCRIPTION", "VISIBILITY", NULL };
 	static const gchar *release_cols[]     = { "TAG", "TITLE", "DATE", NULL };
-	static const gchar *mirror_cols[]      = { "ID", "URL", "DIRECTION", "INTERVAL", NULL };
+	static const gchar *mirror_cols[]      = { "ID", "URL", "DIRECTION", "INTERVAL", "BRANCHES", NULL };
 	static const gchar *ci_cols[]          = { "ID", "TITLE", "STATUS", "BRANCH", NULL };
 	static const gchar *commit_cols[]      = { "SHA", "MESSAGE", "AUTHOR", "DATE", NULL };
 	static const gchar *label_cols[]       = { "NAME", "COLOR", "DESCRIPTION", NULL };
@@ -168,7 +168,7 @@ get_columns_for_kind(
 		*n_cols = 3;
 		return release_cols;
 	case GCTL_RESOURCE_KIND_MIRROR:
-		*n_cols = 4;
+		*n_cols = 5;
 		return mirror_cols;
 	case GCTL_RESOURCE_KIND_CI:
 		*n_cols = 4;
@@ -282,6 +282,17 @@ get_resource_field(
 
 			interval = gctl_resource_get_extra(resource, "interval");
 			return interval ? interval : "";
+		}
+		case 4: {
+			const gchar *branches;
+
+			/*
+			 * Parsers report "(all)" for an unset filter, so an
+			 * empty cell here means the forge told us nothing.
+			 */
+			branches = gctl_resource_get_extra(resource,
+			                                   "branch_filter");
+			return branches ? branches : "";
 		}
 		}
 		break;
@@ -651,6 +662,110 @@ format_as_table(
 /* ── JSON formatting ──────────────────────────────────────────────── */
 
 /*
+ * yaml_scalar:
+ * @value: (nullable): the value to render
+ *
+ * Renders @value as a YAML scalar, quoting it when a plain scalar
+ * would not survive a round trip.  Values such as a mirror's
+ * "last_error" routinely contain ": ", which YAML would otherwise read
+ * as a nested mapping and reject.
+ *
+ * Single quotes are used for the common case (internal quotes doubled);
+ * values containing newlines fall back to a double-quoted scalar with
+ * the line breaks escaped.  Plain values are emitted untouched so that
+ * booleans and numbers keep their YAML types.
+ *
+ * Returns: (transfer full): the scalar, ready to append after "key: "
+ */
+static gchar *
+yaml_scalar(const gchar *value)
+{
+	static const gchar *indicators = "-?:,[]{}#&*!|>'\"%@`";
+	GString *buf;
+	const gchar *p;
+	gsize len;
+	gboolean needs_quote;
+
+	if (value == NULL || *value == '\0')
+		return g_strdup("''");
+
+	len = strlen(value);
+
+	/* Multi-line values only round trip as double-quoted scalars */
+	if (strpbrk(value, "\n\r") != NULL) {
+		buf = g_string_new("\"");
+
+		for (p = value; *p != '\0'; p++) {
+			switch (*p) {
+				case '\\': g_string_append(buf, "\\\\"); break;
+				case '"':  g_string_append(buf, "\\\""); break;
+				case '\n': g_string_append(buf, "\\n");  break;
+				case '\r': g_string_append(buf, "\\r");  break;
+				case '\t': g_string_append(buf, "\\t");  break;
+				default:   g_string_append_c(buf, *p);   break;
+			}
+		}
+
+		g_string_append_c(buf, '"');
+		return g_string_free(buf, FALSE);
+	}
+
+	/*
+	 * A plain scalar breaks on a leading indicator character, on
+	 * surrounding whitespace, on a comment marker, and on any ": "
+	 * or trailing ":" that would read as a mapping.
+	 */
+	needs_quote =
+		strchr(indicators, value[0]) != NULL ||
+		g_ascii_isspace(value[0]) ||
+		g_ascii_isspace(value[len - 1]) ||
+		value[len - 1] == ':' ||
+		strstr(value, ": ") != NULL ||
+		strstr(value, " #") != NULL;
+
+	if (!needs_quote)
+		return g_strdup(value);
+
+	buf = g_string_new("'");
+
+	for (p = value; *p != '\0'; p++) {
+		if (*p == '\'')
+			g_string_append_c(buf, '\'');
+		g_string_append_c(buf, *p);
+	}
+
+	g_string_append_c(buf, '\'');
+
+	return g_string_free(buf, FALSE);
+}
+
+/*
+ * sorted_extra_keys:
+ * @resource: the resource to inspect
+ *
+ * Returns the resource's extra-field keys in a stable (sorted) order so
+ * that JSON and YAML output does not shuffle between runs, since the
+ * extras live in a hash table.
+ *
+ * Returns: (transfer container) (element-type utf8) (nullable): the
+ *     keys, or %NULL when the resource carries no extras
+ */
+static GList *
+sorted_extra_keys(GctlResource *resource)
+{
+	GHashTable *extras;
+	GList *keys;
+
+	extras = gctl_resource_get_extra_table(resource);
+	if (extras == NULL || g_hash_table_size(extras) == 0)
+		return NULL;
+
+	keys = g_hash_table_get_keys(extras);
+
+	return g_list_sort(keys, (GCompareFunc)g_strcmp0);
+}
+
+/*
  * format_as_json:
  * @resources: array of #GctlResource pointers
  *
@@ -727,6 +842,34 @@ format_as_json(GPtrArray *resources)
 				gctl_resource_get_updated_at(res));
 		}
 
+		/*
+		 * Forge-specific fields (a mirror's interval and branch
+		 * filter, a CI run's branch, and so on) live in the extras
+		 * table.  They are nested under "extra" so the top-level
+		 * shape stays the same for existing consumers.
+		 */
+		{
+			g_autoptr(GList) keys = NULL;
+			GList *it;
+
+			keys = sorted_extra_keys(res);
+
+			if (keys != NULL) {
+				json_builder_set_member_name(builder, "extra");
+				json_builder_begin_object(builder);
+
+				for (it = keys; it != NULL; it = it->next) {
+					const gchar *key = (const gchar *)it->data;
+
+					json_builder_set_member_name(builder, key);
+					json_builder_add_string_value(builder,
+						gctl_resource_get_extra(res, key));
+				}
+
+				json_builder_end_object(builder);
+			}
+		}
+
 		json_builder_end_object(builder);
 	}
 	json_builder_end_array(builder);
@@ -777,32 +920,68 @@ format_as_yaml(GPtrArray *resources)
 				gctl_resource_get_number(res));
 		}
 
-		g_string_append_printf(buf, "title: %s\n",
-			gctl_resource_get_title(res) ? gctl_resource_get_title(res) : "");
+		{
+			g_autofree gchar *title = NULL;
+
+			title = yaml_scalar(gctl_resource_get_title(res));
+			g_string_append_printf(buf, "title: %s\n", title);
+		}
 
 		if (gctl_resource_get_state(res) != NULL) {
-			g_string_append_printf(buf, "state: %s\n",
-				gctl_resource_get_state(res));
+			g_autofree gchar *state = NULL;
+
+			state = yaml_scalar(gctl_resource_get_state(res));
+			g_string_append_printf(buf, "state: %s\n", state);
 		}
 
 		if (gctl_resource_get_author(res) != NULL) {
-			g_string_append_printf(buf, "author: %s\n",
-				gctl_resource_get_author(res));
+			g_autofree gchar *author = NULL;
+
+			author = yaml_scalar(gctl_resource_get_author(res));
+			g_string_append_printf(buf, "author: %s\n", author);
 		}
 
 		if (gctl_resource_get_url(res) != NULL) {
-			g_string_append_printf(buf, "url: %s\n",
-				gctl_resource_get_url(res));
+			g_autofree gchar *url = NULL;
+
+			url = yaml_scalar(gctl_resource_get_url(res));
+			g_string_append_printf(buf, "url: %s\n", url);
 		}
 
 		if (gctl_resource_get_created_at(res) != NULL) {
-			g_string_append_printf(buf, "created_at: %s\n",
-				gctl_resource_get_created_at(res));
+			g_autofree gchar *created = NULL;
+
+			created = yaml_scalar(gctl_resource_get_created_at(res));
+			g_string_append_printf(buf, "created_at: %s\n", created);
 		}
 
 		if (gctl_resource_get_updated_at(res) != NULL) {
-			g_string_append_printf(buf, "updated_at: %s\n",
-				gctl_resource_get_updated_at(res));
+			g_autofree gchar *updated = NULL;
+
+			updated = yaml_scalar(gctl_resource_get_updated_at(res));
+			g_string_append_printf(buf, "updated_at: %s\n", updated);
+		}
+
+		/* Forge-specific fields, nested to match the JSON shape */
+		{
+			g_autoptr(GList) keys = NULL;
+			GList *it;
+
+			keys = sorted_extra_keys(res);
+
+			if (keys != NULL) {
+				g_string_append(buf, "extra:\n");
+
+				for (it = keys; it != NULL; it = it->next) {
+					const gchar *key = (const gchar *)it->data;
+					g_autofree gchar *val = NULL;
+
+					val = yaml_scalar(
+						gctl_resource_get_extra(res, key));
+					g_string_append_printf(buf, "  %s: %s\n",
+						key, val);
+				}
+			}
 		}
 	}
 

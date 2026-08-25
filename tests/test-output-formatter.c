@@ -635,6 +635,7 @@ test_formatter_mirror_table(void)
 	gctl_resource_set_extra(mirror, "mirror_id", "3001");
 	gctl_resource_set_extra(mirror, "direction", "push");
 	gctl_resource_set_extra(mirror, "interval", "8h");
+	gctl_resource_set_extra(mirror, "branch_filter", "master,fix/*");
 	g_ptr_array_add(resources, mirror);
 
 	output = gctl_output_formatter_format_resources(fmt, resources);
@@ -644,9 +645,73 @@ test_formatter_mirror_table(void)
 	g_assert_true(strstr(output, "URL") != NULL);
 	g_assert_true(strstr(output, "DIRECTION") != NULL);
 	g_assert_true(strstr(output, "INTERVAL") != NULL);
+	g_assert_true(strstr(output, "BRANCHES") != NULL);
 	g_assert_true(strstr(output, "3001") != NULL);
 	g_assert_true(strstr(output, "push") != NULL);
 	g_assert_true(strstr(output, "8h") != NULL);
+	g_assert_true(strstr(output, "master,fix/*") != NULL);
+}
+
+/*
+ * test_formatter_yaml_quotes_colons: a value containing ": " would be
+ * read back as a nested mapping, so it must come out quoted.  Mirror
+ * errors ("fatal: could not read") hit this routinely.
+ */
+static void
+test_formatter_yaml_quotes_colons(void)
+{
+	g_autoptr(GctlOutputFormatter) fmt = NULL;
+	g_autoptr(GPtrArray) resources = NULL;
+	g_autofree gchar *output = NULL;
+	GctlResource *mirror;
+
+	fmt = gctl_output_formatter_new(GCTL_OUTPUT_FORMAT_YAML);
+	resources = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)gctl_resource_free);
+
+	mirror = gctl_resource_new(GCTL_RESOURCE_KIND_MIRROR);
+	gctl_resource_set_title(mirror, "remote_mirror_ab12");
+	gctl_resource_set_extra(mirror, "last_error",
+		"fatal: could not read Username");
+	gctl_resource_set_extra(mirror, "interval", "8h0m0s");
+	g_ptr_array_add(resources, mirror);
+
+	output = gctl_output_formatter_format_resources(fmt, resources);
+	g_assert_nonnull(output);
+
+	g_assert_true(strstr(output,
+		"last_error: 'fatal: could not read Username'") != NULL);
+
+	/* Values that need no quoting keep their plain form */
+	g_assert_true(strstr(output, "interval: 8h0m0s") != NULL);
+	g_assert_true(strstr(output, "title: remote_mirror_ab12") != NULL);
+}
+
+/*
+ * test_formatter_yaml_extras: forge-specific fields are nested under
+ * "extra:" rather than flattened into the top-level mapping.
+ */
+static void
+test_formatter_yaml_extras(void)
+{
+	g_autoptr(GctlOutputFormatter) fmt = NULL;
+	g_autoptr(GPtrArray) resources = NULL;
+	g_autofree gchar *output = NULL;
+	GctlResource *mirror;
+
+	fmt = gctl_output_formatter_new(GCTL_OUTPUT_FORMAT_YAML);
+	resources = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)gctl_resource_free);
+
+	mirror = gctl_resource_new(GCTL_RESOURCE_KIND_MIRROR);
+	gctl_resource_set_extra(mirror, "branch_filter", "master");
+	g_ptr_array_add(resources, mirror);
+
+	output = gctl_output_formatter_format_resources(fmt, resources);
+	g_assert_nonnull(output);
+
+	g_assert_true(strstr(output, "extra:\n") != NULL);
+	g_assert_true(strstr(output, "  branch_filter: master") != NULL);
 }
 
 /*
@@ -818,6 +883,10 @@ main(
 
 	/* Empty resources in all formats */
 	g_test_add_func("/output-formatter/empty-csv", test_formatter_empty_csv);
+	g_test_add_func("/output-formatter/yaml-quotes-colons",
+		test_formatter_yaml_quotes_colons);
+	g_test_add_func("/output-formatter/yaml-extras",
+		test_formatter_yaml_extras);
 	g_test_add_func("/output-formatter/empty-json", test_formatter_empty_json);
 	g_test_add_func("/output-formatter/empty-yaml", test_formatter_empty_yaml);
 	g_test_add_func("/output-formatter/null-fields-all-formats", test_formatter_null_fields_all_formats);

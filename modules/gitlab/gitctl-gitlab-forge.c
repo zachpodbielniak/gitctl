@@ -1054,8 +1054,10 @@ build_release_argv(
  * @error: return location for errors
  *
  * Builds glab CLI argv for mirror operations.  CREATE uses the
- * `glab repo mirror` subcommand.  LIST, GET, DELETE, and SYNC
- * use `glab api` against the GitLab remote-mirrors REST API,
+ * `glab repo mirror` subcommand, except when a branch filter is
+ * requested: that flag does not exist on the subcommand, so the
+ * remote-mirrors REST API is used instead.  LIST, GET, DELETE, and
+ * SYNC use `glab api` against the GitLab remote-mirrors REST API,
  * where `:id` is auto-resolved by glab to the current project.
  *
  * Returns: (transfer full) (array zero-terminated=1) (nullable): argv
@@ -1070,11 +1072,59 @@ build_mirror_argv(
 {
 	g_autoptr(GPtrArray) argv = NULL;
 	const gchar *val = NULL;
+	const gchar *branch_regex = NULL;
 
 	argv = g_ptr_array_new_with_free_func(g_free);
 
 	switch (verb) {
 	case GCTL_VERB_CREATE:
+		/*
+		 * A branch filter has no equivalent flag on
+		 * `glab repo mirror`, so fall back to the remote-mirrors
+		 * REST API.  "branch_regex" is supplied by the command
+		 * layer, already translated from the glob syntax the
+		 * user typed into the regex GitLab matches against.
+		 */
+		branch_regex = get_param(params, "branch_regex");
+
+		if (branch_regex != NULL && *branch_regex != '\0') {
+			g_ptr_array_add(argv, g_strdup("glab"));
+			g_ptr_array_add(argv, g_strdup("api"));
+			g_ptr_array_add(argv, g_strdup(
+				"/projects/:id/remote_mirrors"
+			));
+			g_ptr_array_add(argv, g_strdup("-X"));
+			g_ptr_array_add(argv, g_strdup("POST"));
+
+			val = get_param(params, "url");
+			if (val == NULL) {
+				set_unsupported(error,
+					GCTL_RESOURCE_KIND_MIRROR, verb);
+				return NULL;
+			}
+
+			g_ptr_array_add(argv, g_strdup("-f"));
+			g_ptr_array_add(argv,
+				g_strdup_printf("url=%s", val));
+
+			g_ptr_array_add(argv, g_strdup("-F"));
+			g_ptr_array_add(argv, g_strdup("enabled=true"));
+
+			/*
+			 * mirror_branch_regex is rejected while
+			 * only_protected_branches is on, so pin it off.
+			 */
+			g_ptr_array_add(argv, g_strdup("-F"));
+			g_ptr_array_add(argv,
+				g_strdup("only_protected_branches=false"));
+
+			g_ptr_array_add(argv, g_strdup("-f"));
+			g_ptr_array_add(argv, g_strdup_printf(
+				"mirror_branch_regex=%s", branch_regex));
+
+			break;
+		}
+
 		/*
 		 * `glab repo mirror` creates a push mirror.
 		 * --direction defaults to "push".
@@ -1721,6 +1771,97 @@ parse_gitlab_release(JsonObject *obj)
 }
 
 /**
+ * parse_gitlab_mirror:
+ * @obj: a #JsonObject representing a GitLab remote mirror
+ *
+ * GitLab keys remote mirrors by a numeric "id" and filters branches by
+ * regex rather than by glob, so "mirror_branch_regex" is reported in
+ * the branch filter column verbatim.  An absent regex means every
+ * branch is mirrored, except when only_protected_branches is set.
+ *
+ * The "url" GitLab returns is already scrubbed of any credentials it
+ * was created with.
+ *
+ * Returns: (transfer full): a newly allocated #GctlResource
+ */
+static GctlResource *
+parse_gitlab_mirror(JsonObject *obj)
+{
+	GctlResource *res;
+	const gchar *val;
+
+	res = gctl_resource_new(GCTL_RESOURCE_KIND_MIRROR);
+
+	if (json_object_has_member(obj, "id")) {
+		g_autofree gchar *id_str = NULL;
+
+		id_str = g_strdup_printf(
+			"%" G_GINT64_FORMAT,
+			json_object_get_int_safe(obj, "id"));
+		gctl_resource_set_extra(res, "mirror_id", id_str);
+		gctl_resource_set_title(res, id_str);
+	}
+
+	val = json_object_get_string_safe(obj, "url");
+	if (val != NULL)
+		gctl_resource_set_url(res, val);
+
+	/* The remote_mirrors endpoints only ever describe push mirrors */
+	gctl_resource_set_extra(res, "direction", "push");
+
+	/*
+	 * GitLab pushes on a schedule it manages itself, so there is no
+	 * interval to report; "enabled" is the closest equivalent to a
+	 * mirror being live.
+	 */
+	if (json_object_has_member(obj, "enabled")) {
+		gctl_resource_set_extra(
+			res, "enabled",
+			json_object_get_boolean_member(obj, "enabled")
+				? "true" : "false"
+		);
+	}
+
+	/*
+	 * Branch selection is either a regex or the protected-branches
+	 * switch; report whichever one is actually in force.
+	 */
+	val = json_object_get_string_safe(obj, "mirror_branch_regex");
+	if (val != NULL && *val != '\0') {
+		gctl_resource_set_extra(res, "branch_filter", val);
+	} else if (json_object_has_member(obj, "only_protected_branches") &&
+	           json_object_get_boolean_member(
+	               obj, "only_protected_branches")) {
+		gctl_resource_set_extra(res, "branch_filter", "(protected)");
+	} else {
+		gctl_resource_set_extra(res, "branch_filter", "(all)");
+	}
+
+	if (json_object_has_member(obj, "keep_divergent_refs")) {
+		gctl_resource_set_extra(
+			res, "keep_divergent_refs",
+			json_object_get_boolean_member(
+				obj, "keep_divergent_refs")
+				? "true" : "false"
+		);
+	}
+
+	val = json_object_get_string_safe(obj, "update_status");
+	if (val != NULL)
+		gctl_resource_set_state(res, val);
+
+	val = json_object_get_string_safe(obj, "last_error");
+	if (val != NULL && *val != '\0')
+		gctl_resource_set_extra(res, "last_error", val);
+
+	val = json_object_get_string_safe(obj, "last_update_at");
+	if (val != NULL)
+		gctl_resource_set_updated_at(res, val);
+
+	return res;
+}
+
+/**
  * parse_single_object:
  * @obj: a #JsonObject
  * @resource: the resource kind
@@ -1744,6 +1885,9 @@ parse_single_object(JsonObject *obj, GctlResourceKind resource)
 
 	case GCTL_RESOURCE_KIND_RELEASE:
 		return parse_gitlab_release(obj);
+
+	case GCTL_RESOURCE_KIND_MIRROR:
+		return parse_gitlab_mirror(obj);
 
 	default:
 		return gctl_resource_new(resource);

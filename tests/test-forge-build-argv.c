@@ -514,6 +514,149 @@ test_gitlab_edit_visibility(void)
 	g_strfreev(argv);
 }
 
+/* ── GitLab: mirror CREATE branch filter ──────────────────── */
+
+/*
+ * test_gitlab_mirror_create_no_branch_filter:
+ *
+ * Without a branch filter the mirror is created through the
+ * `glab repo mirror` subcommand.
+ */
+static void
+test_gitlab_mirror_create_no_branch_filter(void)
+{
+	GctlForge *forge;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar **argv;
+	gint idx;
+
+	forge = get_forge(GCTL_FORGE_TYPE_GITLAB);
+	if (forge == NULL) return;
+
+	ctx = gctl_forge_context_new(
+		GCTL_FORGE_TYPE_GITLAB, NULL,
+		"mygroup", "myrepo", "gitlab.com", NULL);
+
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("url"),
+		g_strdup("https://example.com/o/r.git"));
+	g_hash_table_insert(params, g_strdup("direction"), g_strdup("push"));
+
+	argv = gctl_forge_build_argv(
+		forge, GCTL_RESOURCE_KIND_MIRROR,
+		GCTL_VERB_CREATE, ctx, params, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(argv);
+
+	g_assert_cmpstr(argv[0], ==, "glab");
+	g_assert_cmpstr(argv[1], ==, "repo");
+	g_assert_cmpstr(argv[2], ==, "mirror");
+
+	idx = argv_index(argv, "--url");
+	g_assert_cmpint(idx, !=, -1);
+	g_assert_cmpstr(argv[idx + 1], ==, "https://example.com/o/r.git");
+
+	g_assert_false(argv_contains(argv, "api"));
+
+	g_strfreev(argv);
+}
+
+/*
+ * test_gitlab_mirror_create_branch_filter:
+ *
+ * `glab repo mirror` has no branch-filter flag, so a filtered mirror
+ * must go through the remote-mirrors REST API carrying
+ * mirror_branch_regex.
+ */
+static void
+test_gitlab_mirror_create_branch_filter(void)
+{
+	GctlForge *forge;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar **argv;
+	gint idx;
+
+	forge = get_forge(GCTL_FORGE_TYPE_GITLAB);
+	if (forge == NULL) return;
+
+	ctx = gctl_forge_context_new(
+		GCTL_FORGE_TYPE_GITLAB, NULL,
+		"mygroup", "myrepo", "gitlab.com", NULL);
+
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("url"),
+		g_strdup("https://example.com/o/r.git"));
+	g_hash_table_insert(params, g_strdup("branch_filter"),
+		g_strdup("master,fix/*"));
+	g_hash_table_insert(params, g_strdup("branch_regex"),
+		g_strdup("^(master|fix/.*)$"));
+
+	argv = gctl_forge_build_argv(
+		forge, GCTL_RESOURCE_KIND_MIRROR,
+		GCTL_VERB_CREATE, ctx, params, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(argv);
+
+	g_assert_cmpstr(argv[0], ==, "glab");
+	g_assert_cmpstr(argv[1], ==, "api");
+	g_assert_cmpstr(argv[2], ==, "/projects/:id/remote_mirrors");
+
+	idx = argv_index(argv, "-X");
+	g_assert_cmpint(idx, !=, -1);
+	g_assert_cmpstr(argv[idx + 1], ==, "POST");
+
+	g_assert_true(argv_contains(argv,
+		"url=https://example.com/o/r.git"));
+	g_assert_true(argv_contains(argv, "enabled=true"));
+	g_assert_true(argv_contains(argv, "only_protected_branches=false"));
+	g_assert_true(argv_contains(argv,
+		"mirror_branch_regex=^(master|fix/.*)$"));
+
+	g_strfreev(argv);
+}
+
+/*
+ * test_gitlab_mirror_create_branch_filter_no_url:
+ *
+ * The REST path cannot POST without a target URL.
+ */
+static void
+test_gitlab_mirror_create_branch_filter_no_url(void)
+{
+	GctlForge *forge;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar **argv;
+
+	forge = get_forge(GCTL_FORGE_TYPE_GITLAB);
+	if (forge == NULL) return;
+
+	ctx = gctl_forge_context_new(
+		GCTL_FORGE_TYPE_GITLAB, NULL,
+		"mygroup", "myrepo", "gitlab.com", NULL);
+
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("branch_regex"),
+		g_strdup("^(master)$"));
+
+	argv = gctl_forge_build_argv(
+		forge, GCTL_RESOURCE_KIND_MIRROR,
+		GCTL_VERB_CREATE, ctx, params, &error);
+
+	g_assert_null(argv);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_UNSUPPORTED);
+}
+
 /* ── Forgejo: repo CREATE ────────────────────────────────────────── */
 
 static void
@@ -1083,6 +1226,14 @@ main(
 	/* GitLab EDIT */
 	g_test_add_func("/forge-build-argv/gitlab/edit-visibility",
 		test_gitlab_edit_visibility);
+
+	/* GitLab mirror CREATE */
+	g_test_add_func("/forge-build-argv/gitlab/mirror-create-plain",
+		test_gitlab_mirror_create_no_branch_filter);
+	g_test_add_func("/forge-build-argv/gitlab/mirror-create-branch-filter",
+		test_gitlab_mirror_create_branch_filter);
+	g_test_add_func("/forge-build-argv/gitlab/mirror-create-branch-filter-no-url",
+		test_gitlab_mirror_create_branch_filter_no_url);
 
 	/* Forgejo CREATE */
 	g_test_add_func("/forge-build-argv/forgejo/create-with-owner",

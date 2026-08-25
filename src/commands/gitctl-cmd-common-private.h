@@ -129,6 +129,152 @@ gctl_cmd_print_verb_table(
 	           noun);
 }
 
+/**
+ * gctl_cmd_normalize_branch_filter:
+ * @branches: (nullable) (array zero-terminated=1): raw --branches values as
+ *     collected by #G_OPTION_ARG_STRING_ARRAY
+ *
+ * Normalizes the user-supplied branch filter into the single
+ * comma-separated form Forgejo stores in a push mirror's
+ * "branch_filter" field.
+ *
+ * The flag may be repeated and each occurrence may itself be a
+ * comma-separated list, so "--branches master --branches 'hotfix*,dev'"
+ * and "--branches 'master, hotfix*, dev'" both normalize to
+ * "master,hotfix*".  Surrounding whitespace is trimmed and empty
+ * entries are dropped, matching Forgejo's documented behaviour.
+ * Patterns may contain slashes, as in a "fix" directory followed by
+ * a wildcard.
+ *
+ * Returns: (transfer full) (nullable): the normalized filter, or %NULL
+ *     when no usable branch pattern was supplied
+ */
+static inline gchar *
+gctl_cmd_normalize_branch_filter(
+	gchar **branches
+){
+	g_autoptr(GPtrArray) items = NULL;
+	gint i;
+
+	if (branches == NULL || branches[0] == NULL)
+		return NULL;
+
+	items = g_ptr_array_new_with_free_func(g_free);
+
+	/* Flatten every occurrence of the flag into a single list */
+	for (i = 0; branches[i] != NULL; i++)
+	{
+		g_auto(GStrv) parts = NULL;
+		gint j;
+
+		parts = g_strsplit(branches[i], ",", -1);
+
+		for (j = 0; parts[j] != NULL; j++)
+		{
+			gchar *entry;
+
+			entry = g_strstrip(parts[j]);
+			if (*entry != '\0')
+				g_ptr_array_add(items, g_strdup(entry));
+		}
+	}
+
+	if (items->len == 0)
+		return NULL;
+
+	g_ptr_array_add(items, NULL);
+
+	return g_strjoinv(",", (gchar **)items->pdata);
+}
+
+/**
+ * gctl_cmd_branch_filter_to_regex:
+ * @filter: (nullable): a normalized branch filter (see
+ *     gctl_cmd_normalize_branch_filter())
+ *
+ * Translates a Forgejo-style glob branch filter into the anchored
+ * regular expression GitLab expects in "mirror_branch_regex", since
+ * GitLab matches branch names by regex rather than by glob.
+ *
+ * "master,hotfix*" becomes "^(master|hotfix.*)$".  Glob wildcards are
+ * expanded ("*" to ".*", "?" to ".") and every other regex
+ * metacharacter is escaped so branch names such as "release-1.0"
+ * match literally.
+ *
+ * Returns: (transfer full) (nullable): a newly allocated regex, or
+ *     %NULL when @filter is empty
+ */
+static inline gchar *
+gctl_cmd_branch_filter_to_regex(
+	const gchar *filter
+){
+	g_auto(GStrv) items = NULL;
+	g_autoptr(GString) regex = NULL;
+	guint n_patterns;
+	gint i;
+
+	if (filter == NULL || *filter == '\0')
+		return NULL;
+
+	items = g_strsplit(filter, ",", -1);
+	regex = g_string_new("^(");
+	n_patterns = 0;
+
+	for (i = 0; items[i] != NULL; i++)
+	{
+		const gchar *p;
+
+		if (items[i][0] == '\0')
+			continue;
+
+		if (n_patterns > 0)
+			g_string_append_c(regex, '|');
+		n_patterns++;
+
+		for (p = items[i]; *p != '\0'; p++)
+		{
+			switch (*p)
+			{
+				/* Glob wildcards */
+				case '*':
+					g_string_append(regex, ".*");
+					break;
+				case '?':
+					g_string_append_c(regex, '.');
+					break;
+
+				/* Regex metacharacters must match literally */
+				case '.':
+				case '+':
+				case '(':
+				case ')':
+				case '[':
+				case ']':
+				case '{':
+				case '}':
+				case '^':
+				case '$':
+				case '|':
+				case '\\':
+					g_string_append_c(regex, '\\');
+					g_string_append_c(regex, *p);
+					break;
+
+				default:
+					g_string_append_c(regex, *p);
+					break;
+			}
+		}
+	}
+
+	if (n_patterns == 0)
+		return NULL;
+
+	g_string_append(regex, ")$");
+
+	return g_string_free(g_steal_pointer(&regex), FALSE);
+}
+
 /*
  * gctl_str_replace:
  * @haystack: the input string

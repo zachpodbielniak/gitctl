@@ -71,6 +71,25 @@ The `GctlForge` GInterface defines the contract that all forge backends must imp
 
 Each forge backend is a `GctlModule` subclass that also implements `GctlForge`. This allows backends to be loaded dynamically from shared libraries at runtime.
 
+## Resource Model
+
+Parsed output is normalized into `GctlResource`, which carries a small
+set of common fields -- kind, number, title, state, author, description,
+url, created_at, updated_at -- plus an `extra` hash table for anything
+forge- or kind-specific (a mirror's `interval`, `branch_filter` and
+`mirror_id`, a CI run's `branch`, a release's `tag`).
+
+`GctlOutputFormatter` reads both:
+
+- `table` and `csv` render a fixed column list per resource kind, pulling
+  each cell from either a common field or a named extra
+- `json` and `yaml` emit the common fields at the top level and nest the
+  extras under `extra`, sorted by key so output is stable
+
+A forge backend that adds a new field should therefore put it in the
+extras table; it shows up in `json`/`yaml` immediately, and in `table`
+once a column is added for it.
+
 ## Module System
 
 Modules are loaded in two phases:
