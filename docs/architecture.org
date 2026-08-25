@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-08-25T17:58:55-04:00
+#+updated: 2026-08-25T18:12:33-04:00
 #+version: 0.1.0
 
 * Overview
@@ -84,7 +84,7 @@ Parsed output is normalized into =GctlResource=, which carries a small set of co
 A forge backend that adds a new field should therefore put it in the extras table; it shows up in =json=/=yaml= immediately, and in =table= once a column is added for it.
 
 * Module System
-Modules are loaded in two phases:
+Modules are loaded in three phases:
 
 1. *Discovery*: =GctlModuleManager= scans a directory for =.so= files
 2. *Registration*: Each =.so= must export a =gctl_module_register()= symbol that returns a =GType=
