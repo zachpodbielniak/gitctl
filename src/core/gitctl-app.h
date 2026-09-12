@@ -171,7 +171,8 @@ gctl_app_get_output_format(GctlApp *self);
  * @self: a #GctlApp
  * @format: the desired #GctlOutputFormat
  *
- * Sets the output format used by the formatter.
+ * Sets the output format used by the formatter.  When a formatter
+ * already exists it is updated in place.
  */
 void
 gctl_app_set_output_format(
@@ -195,7 +196,8 @@ gctl_app_get_verbose(GctlApp *self);
  * @self: a #GctlApp
  * @verbose: whether to enable verbose logging
  *
- * Sets the verbose flag on the application.
+ * Sets the verbose flag on the application.  When an executor is
+ * present its verbose state is kept in sync.
  */
 void
 gctl_app_set_verbose(

@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include <gitctl.h>
+#include <string.h>
 
 /* test_executor_new: create executor, verify type */
 static void
@@ -249,6 +250,93 @@ test_executor_set_timeout(void)
 	g_assert_cmpint(gctl_executor_get_timeout(exec), ==, 30);
 }
 
+/*
+ * test_executor_run_timeout: a sleep longer than the timeout must
+ * fail with GCTL_ERROR_EXECUTOR_TIMEOUT rather than blocking.
+ */
+static void
+test_executor_run_timeout(void)
+{
+	g_autoptr(GctlExecutor) exec = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = { "sleep", "5", NULL };
+
+	{
+		g_autofree gchar *sleep_path = NULL;
+
+		sleep_path = g_find_program_in_path("sleep");
+		if (sleep_path == NULL) {
+			g_test_skip("sleep not in PATH");
+			return;
+		}
+	}
+
+	exec = gctl_executor_new();
+	gctl_executor_set_timeout(exec, 1);
+	result = gctl_executor_run(exec, argv, &error);
+
+	g_assert_null(result);
+	g_assert_nonnull(error);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_EXECUTOR_TIMEOUT);
+}
+
+/*
+ * test_executor_run_timeout_disabled: timeout 0 must not kill a
+ * short-lived process.
+ */
+static void
+test_executor_run_timeout_disabled(void)
+{
+	g_autoptr(GctlExecutor) exec = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = { "true", NULL };
+
+	exec = gctl_executor_new();
+	gctl_executor_set_timeout(exec, 0);
+	result = gctl_executor_run(exec, argv, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(gctl_command_result_get_exit_code(result), ==, 0);
+}
+
+/*
+ * test_executor_run_invalid_utf8: non-UTF-8 stdout must not fail
+ * communicate(); invalid bytes are replaced.
+ */
+static void
+test_executor_run_invalid_utf8(void)
+{
+	g_autoptr(GctlExecutor) exec = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = { "printf", "\xffhello", NULL };
+	const gchar *stdout_text;
+
+	{
+		g_autofree gchar *printf_path = NULL;
+
+		printf_path = g_find_program_in_path("printf");
+		if (printf_path == NULL) {
+			g_test_skip("printf not in PATH");
+			return;
+		}
+	}
+
+	exec = gctl_executor_new();
+	result = gctl_executor_run(exec, argv, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(gctl_command_result_get_exit_code(result), ==, 0);
+
+	stdout_text = gctl_command_result_get_stdout(result);
+	g_assert_nonnull(stdout_text);
+	g_assert_true(strstr(stdout_text, "hello") != NULL);
+}
+
 int
 main(
 	int     argc,
@@ -269,6 +357,9 @@ main(
 	g_test_add_func("/executor/run-nonexistent-command", test_executor_run_nonexistent_command);
 	g_test_add_func("/executor/dry-run-preserves-argv", test_executor_dry_run_preserves_argv);
 	g_test_add_func("/executor/set-timeout", test_executor_set_timeout);
+	g_test_add_func("/executor/run-timeout", test_executor_run_timeout);
+	g_test_add_func("/executor/run-timeout-disabled", test_executor_run_timeout_disabled);
+	g_test_add_func("/executor/run-invalid-utf8", test_executor_run_invalid_utf8);
 
 	return g_test_run();
 }

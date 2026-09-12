@@ -47,11 +47,16 @@ gctl_executor_new(void);
  * returned without spawning a process.
  *
  * On spawn failure, @error is set to %GCTL_ERROR_EXECUTOR_SPAWN and
- * %NULL is returned.  On non-zero exit the result is still returned so
- * the caller can inspect it.
+ * %NULL is returned.  If the process exceeds the configured timeout,
+ * it is killed and @error is set to %GCTL_ERROR_EXECUTOR_TIMEOUT.
+ * On non-zero exit the result is still returned so the caller can
+ * inspect it.
+ *
+ * Captured stdout and stderr are coerced to valid UTF-8; invalid
+ * sequences are replaced rather than failing the whole call.
  *
  * Returns: (transfer full) (nullable): a #GctlCommandResult, or %NULL on
- *     spawn failure
+ *     spawn or timeout failure
  */
 GctlCommandResult *
 gctl_executor_run(
@@ -108,9 +113,10 @@ gctl_executor_get_dry_run(GctlExecutor *self);
 /**
  * gctl_executor_set_timeout:
  * @self: a #GctlExecutor
- * @seconds: timeout in seconds (must be > 0)
+ * @seconds: timeout in seconds, or 0 to disable
  *
- * Sets the subprocess timeout in seconds.
+ * Sets the subprocess timeout in seconds.  A value of 0 means the
+ * process is allowed to run indefinitely.
  */
 void
 gctl_executor_set_timeout(

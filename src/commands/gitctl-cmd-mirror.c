@@ -23,6 +23,7 @@
 
 #include "commands/gitctl-cmd-common-private.h"
 #include "commands/gitctl-cmd-mirror.h"
+#include "core/gitctl-remote-url-private.h"
 
 /* ── Verb dispatch table ─────────────────────────────────────────────── */
 
@@ -72,16 +73,17 @@ parse_mirror_url(
 	gchar       **owner,
 	gchar       **repo
 ){
-	/* HTTPS / HTTP URLs */
+	/* HTTPS / HTTP / ssh:// URLs — GUri handles ports correctly */
 	if (g_str_has_prefix(url, "https://") ||
-	    g_str_has_prefix(url, "http://"))
+	    g_str_has_prefix(url, "http://") ||
+	    g_str_has_prefix(url, "ssh://"))
 	{
 		g_autoptr(GUri) uri = NULL;
 		const gchar *uri_host;
 		const gchar *path;
 		g_auto(GStrv) segments = NULL;
-		guint count;
-		gchar *repo_name;
+		gchar *owner_name = NULL;
+		gchar *repo_name = NULL;
 
 		uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
 		if (uri == NULL)
@@ -97,30 +99,24 @@ parse_mirror_url(
 			path++;
 
 		segments = g_strsplit(path, "/", 0);
-		count = g_strv_length(segments);
-
-		if (count < 2)
+		if (!gctl_split_owner_repo(segments, &owner_name, &repo_name))
 			return FALSE;
 
-		repo_name = g_strdup(segments[1]);
-		if (g_str_has_suffix(repo_name, ".git"))
-			repo_name[strlen(repo_name) - 4] = '\0';
-
 		*host  = g_strdup(uri_host);
-		*owner = g_strdup(segments[0]);
+		*owner = owner_name;
 		*repo  = repo_name;
 
 		return TRUE;
 	}
 
-	/* SSH URLs: git@host:owner/repo.git */
+	/* SCP-style SSH URLs: git@host:owner/repo.git */
 	if (g_str_has_prefix(url, "git@") || strchr(url, ':') != NULL)
 	{
 		const gchar *at_sign;
 		const gchar *colon;
 		g_auto(GStrv) parts = NULL;
-		guint count;
-		gchar *repo_name;
+		gchar *owner_name = NULL;
+		gchar *repo_name = NULL;
 
 		at_sign = strchr(url, '@');
 		if (at_sign == NULL)
@@ -133,20 +129,14 @@ parse_mirror_url(
 		*host = g_strndup(at_sign + 1, (gsize)(colon - at_sign - 1));
 
 		parts = g_strsplit(colon + 1, "/", 0);
-		count = g_strv_length(parts);
-
-		if (count < 2)
+		if (!gctl_split_owner_repo(parts, &owner_name, &repo_name))
 		{
 			g_free(*host);
 			*host = NULL;
 			return FALSE;
 		}
 
-		repo_name = g_strdup(parts[1]);
-		if (g_str_has_suffix(repo_name, ".git"))
-			repo_name[strlen(repo_name) - 4] = '\0';
-
-		*owner = g_strdup(parts[0]);
+		*owner = owner_name;
 		*repo  = repo_name;
 
 		return TRUE;

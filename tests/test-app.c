@@ -120,6 +120,42 @@ test_version(void)
 	gctl_get_version(NULL, NULL, &micro);
 }
 
+/*
+ * test_app_flags_sync_after_initialize: --verbose and --output must
+ * reach the executor and formatter.  Both checks share one
+ * initialize() because forge modules register GTypes that cannot be
+ * loaded twice in the same process.
+ */
+static void
+test_app_flags_sync_after_initialize(void)
+{
+	g_autoptr(GctlApp) app = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlExecutor *exec;
+	GctlOutputFormatter *fmt;
+
+	app = gctl_app_new();
+	gctl_app_set_verbose(app, TRUE);
+
+	if (!gctl_app_initialize(app, &error)) {
+		g_test_skip("gctl_app_initialize failed");
+		return;
+	}
+
+	exec = gctl_app_get_executor(app);
+	g_assert_nonnull(exec);
+	g_assert_true(gctl_executor_get_verbose(exec));
+
+	gctl_app_set_verbose(app, FALSE);
+	g_assert_false(gctl_executor_get_verbose(exec));
+
+	gctl_app_set_output_format(app, GCTL_OUTPUT_FORMAT_JSON);
+	fmt = gctl_app_get_formatter(app);
+	g_assert_nonnull(fmt);
+	g_assert_cmpint(gctl_output_formatter_get_format(fmt), ==,
+	                GCTL_OUTPUT_FORMAT_JSON);
+}
+
 int
 main(
 	int     argc,
@@ -134,6 +170,8 @@ main(
 	g_test_add_func("/app/output-format-property", test_app_output_format_property);
 	g_test_add_func("/app/verbose-property", test_app_verbose_property);
 	g_test_add_func("/app/version", test_version);
+	g_test_add_func("/app/flags-sync-after-initialize",
+	                test_app_flags_sync_after_initialize);
 
 	return g_test_run();
 }

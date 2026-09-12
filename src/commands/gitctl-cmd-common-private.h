@@ -296,6 +296,56 @@ gctl_str_replace(
 	return g_strjoinv(replacement, parts);
 }
 
+/**
+ * gctl_json_escape:
+ * @s: (nullable): raw string
+ *
+ * Escapes @s for embedding in a JSON string value (quotes, backslashes,
+ * and control characters).  %NULL becomes an empty string.
+ *
+ * Returns: (transfer full): a newly allocated escaped string
+ */
+static inline gchar *
+gctl_json_escape(const gchar *s)
+{
+	GString *out;
+	const guchar *p;
+
+	out = g_string_new(NULL);
+	if (s == NULL)
+		return g_string_free(out, FALSE);
+
+	for (p = (const guchar *)s; *p != '\0'; p++)
+	{
+		switch (*p)
+		{
+		case '"':
+			g_string_append(out, "\\\"");
+			break;
+		case '\\':
+			g_string_append(out, "\\\\");
+			break;
+		case '\n':
+			g_string_append(out, "\\n");
+			break;
+		case '\r':
+			g_string_append(out, "\\r");
+			break;
+		case '\t':
+			g_string_append(out, "\\t");
+			break;
+		default:
+			if (*p < 0x20)
+				g_string_append_printf(out, "\\u%04x", (guint)*p);
+			else
+				g_string_append_c(out, (gchar)*p);
+			break;
+		}
+	}
+
+	return g_string_free(out, FALSE);
+}
+
 typedef struct
 {
 	GctlResourceKind  kind;
@@ -821,17 +871,27 @@ gctl_cmd_execute_verb(
 						g_string_append_c(auto_body, ',');
 					first = FALSE;
 
-					/* Boolean values */
-					if (g_strcmp0(val, "true") == 0 ||
-					    g_strcmp0(val, "false") == 0)
 					{
-						g_string_append_printf(auto_body,
-							"\"%s\":%s", key, val);
-					}
-					else
-					{
-						g_string_append_printf(auto_body,
-							"\"%s\":\"%s\"", key, val);
+						g_autofree gchar *esc_key = NULL;
+
+						esc_key = gctl_json_escape(key);
+
+						/* Boolean values */
+						if (g_strcmp0(val, "true") == 0 ||
+						    g_strcmp0(val, "false") == 0)
+						{
+							g_string_append_printf(auto_body,
+								"\"%s\":%s", esc_key, val);
+						}
+						else
+						{
+							g_autofree gchar *esc_val = NULL;
+
+							esc_val = gctl_json_escape(val);
+							g_string_append_printf(auto_body,
+								"\"%s\":\"%s\"",
+								esc_key, esc_val);
+						}
 					}
 				}
 

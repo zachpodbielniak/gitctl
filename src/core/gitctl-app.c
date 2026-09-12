@@ -347,6 +347,7 @@ gctl_app_initialize(
 	/* 2. Executor (subprocess runner) */
 	priv->executor = gctl_executor_new();
 	gctl_executor_set_dry_run(priv->executor, priv->dry_run);
+	gctl_executor_set_verbose(priv->executor, priv->verbose);
 
 	/* 3. Context resolver (forge detection) */
 	priv->resolver = gctl_context_resolver_new(priv->config);
@@ -569,7 +570,8 @@ gctl_app_get_output_format(GctlApp *self)
  * @self: a #GctlApp
  * @format: the desired #GctlOutputFormat
  *
- * Sets the output format used by the formatter.
+ * Sets the output format used by the formatter.  When a formatter
+ * already exists it is updated in place.
  */
 void
 gctl_app_set_output_format(
@@ -586,6 +588,11 @@ gctl_app_set_output_format(
 		return;
 
 	priv->output_format = format;
+
+	/* Keep the formatter in sync when initialize() has already run */
+	if (priv->formatter != NULL)
+		gctl_output_formatter_set_format(priv->formatter, format);
+
 	g_object_notify_by_pspec(G_OBJECT(self), props[PROP_OUTPUT_FORMAT]);
 }
 
@@ -613,7 +620,9 @@ gctl_app_get_verbose(GctlApp *self)
  * @self: a #GctlApp
  * @verbose: whether to enable verbose logging
  *
- * Sets the verbose flag on the application.
+ * Sets the verbose flag on the application.  When an executor is
+ * present its verbose state is kept in sync so `--verbose` prints
+ * `[exec]` lines.
  */
 void
 gctl_app_set_verbose(
@@ -631,5 +640,9 @@ gctl_app_set_verbose(
 		return;
 
 	priv->verbose = verbose;
+
+	if (priv->executor != NULL)
+		gctl_executor_set_verbose(priv->executor, verbose);
+
 	g_object_notify_by_pspec(G_OBJECT(self), props[PROP_VERBOSE]);
 }

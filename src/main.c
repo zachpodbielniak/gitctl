@@ -26,6 +26,7 @@
 #include "core/gitctl-app.h"
 #include "core/gitctl-config.h"
 #include "core/gitctl-context-resolver.h"
+#include "core/gitctl-remote-url-private.h"
 #include "commands/gitctl-cmd-pr.h"
 #include "commands/gitctl-cmd-issue.h"
 #include "commands/gitctl-cmd-repo.h"
@@ -355,16 +356,19 @@ main(
 		gctl_context_resolver_set_forced_forge(resolver, forge_type);
 	}
 
-	/* If --repo was specified, override owner/repo on the resolver */
+	/* If --repo was specified, override owner/repo on the resolver.
+	 * Nested namespaces (group/sub/repo) keep everything before the
+	 * last slash as the owner, matching remote URL parsing. */
 	if (opt_repo) {
-		g_auto(GStrv) parts = g_strsplit(opt_repo, "/", 2);
+		g_autofree gchar *owner = NULL;
+		g_autofree gchar *repo = NULL;
 
-		if (g_strv_length(parts) == 2) {
+		if (gctl_split_owner_repo_slug(opt_repo, &owner, &repo)) {
 			GctlContextResolver *resolver;
 
 			resolver = gctl_app_get_resolver(app);
 			gctl_context_resolver_set_forced_repo(
-				resolver, parts[0], parts[1]);
+				resolver, owner, repo);
 		} else {
 			g_printerr("Error: --repo must be in owner/repo format\n");
 			return 1;

@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
 #include <string.h>
@@ -139,8 +140,8 @@ parse_https_url(
 	const gchar *host;
 	const gchar *path;
 	g_auto(GStrv) segments = NULL;
-	guint count;
-	gchar *repo_name;
+	gchar *owner = NULL;
+	gchar *repo_name = NULL;
 
 	uri = g_uri_parse(url, G_URI_FLAGS_NONE, error);
 	if (uri == NULL)
@@ -156,29 +157,22 @@ parse_https_url(
 	}
 
 	/*
-	 * path looks like "/owner/repo" or "/owner/repo.git".
-	 * Skip the leading '/' then split on '/'.
+	 * path looks like "/owner/repo", "/group/sub/repo.git", or
+	 * the same with a trailing slash.  Skip the leading '/' then
+	 * split; the last segment is the repo and the rest is owner.
 	 */
 	if (*path == '/')
 		path++;
 
 	segments = g_strsplit(path, "/", 0);
-	count = g_strv_length(segments);
-
-	if (count < 2) {
+	if (!gctl_split_owner_repo(segments, &owner, &repo_name)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
 		            "URL path has fewer than 2 segments: %s", url);
 		return FALSE;
 	}
 
-	/* Strip .git suffix from repo name */
-	repo_name = g_strdup(segments[1]);
-	if (g_str_has_suffix(repo_name, ".git")) {
-		repo_name[strlen(repo_name) - 4] = '\0';
-	}
-
 	*out_host  = g_strdup(host);
-	*out_owner = g_strdup(segments[0]);
+	*out_owner = owner;
 	*out_repo  = repo_name;
 
 	return TRUE;
@@ -209,8 +203,8 @@ parse_ssh_url(
 	const gchar *at_sign;
 	const gchar *colon;
 	g_auto(GStrv) parts = NULL;
-	guint count;
-	gchar *repo_name;
+	gchar *owner = NULL;
+	gchar *repo_name = NULL;
 
 	/* Find the '@' and ':' that delimit host and path */
 	at_sign = strchr(url, '@');
@@ -232,9 +226,7 @@ parse_ssh_url(
 
 	/* Extract path after ':' and split on '/' */
 	parts = g_strsplit(colon + 1, "/", 0);
-	count = g_strv_length(parts);
-
-	if (count < 2) {
+	if (!gctl_split_owner_repo(parts, &owner, &repo_name)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
 		            "SSH URL path has fewer than 2 segments: %s", url);
 		g_free(*out_host);
@@ -242,13 +234,7 @@ parse_ssh_url(
 		return FALSE;
 	}
 
-	/* Strip .git suffix from repo name */
-	repo_name = g_strdup(parts[1]);
-	if (g_str_has_suffix(repo_name, ".git")) {
-		repo_name[strlen(repo_name) - 4] = '\0';
-	}
-
-	*out_owner = g_strdup(parts[0]);
+	*out_owner = owner;
 	*out_repo  = repo_name;
 
 	return TRUE;
@@ -281,8 +267,8 @@ parse_ssh_scheme_url(
 	const gchar *host;
 	const gchar *path;
 	g_auto(GStrv) segments = NULL;
-	guint count;
-	gchar *repo_name;
+	gchar *owner = NULL;
+	gchar *repo_name = NULL;
 
 	uri = g_uri_parse(url, G_URI_FLAGS_NONE, error);
 	if (uri == NULL)
@@ -298,28 +284,21 @@ parse_ssh_scheme_url(
 	}
 
 	/*
-	 * path looks like "/owner/repo" or "/owner/repo.git".
+	 * path looks like "/owner/repo" or "/group/sub/repo.git".
 	 * Skip the leading '/' then split on '/'.
 	 */
 	if (*path == '/')
 		path++;
 
 	segments = g_strsplit(path, "/", 0);
-	count = g_strv_length(segments);
-
-	if (count < 2) {
+	if (!gctl_split_owner_repo(segments, &owner, &repo_name)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
 		            "SSH URL path has fewer than 2 segments: %s", url);
 		return FALSE;
 	}
 
-	/* Strip .git suffix from repo name */
-	repo_name = g_strdup(segments[1]);
-	if (g_str_has_suffix(repo_name, ".git"))
-		repo_name[strlen(repo_name) - 4] = '\0';
-
 	*out_host  = g_strdup(host);
-	*out_owner = g_strdup(segments[0]);
+	*out_owner = owner;
 	*out_repo  = repo_name;
 
 	return TRUE;

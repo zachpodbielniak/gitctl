@@ -69,6 +69,81 @@ format_argv(const gchar * const *argv)
 	return g_string_free(buf, FALSE);
 }
 
+/**
+ * TimeoutKill:
+ * @cancellable: cancellable passed to g_subprocess_communicate()
+ * @proc: the running subprocess
+ * @deadline_us: monotonic deadline in microseconds
+ * @done: set when communicate() has returned (stop the watcher)
+ * @fired: %TRUE if the watcher cancelled the child
+ *
+ * g_subprocess_communicate() iterates a private GMainContext, so a
+ * timeout source on the default context never fires.  A watcher
+ * thread polls until the deadline or @done.
+ */
+typedef struct
+{
+	GCancellable *cancellable;
+	GSubprocess  *proc;
+	gint64        deadline_us;
+	gint          done;
+	gint          fired;
+} TimeoutKill;
+
+/**
+ * timeout_watch_thread:
+ * @user_data: a #TimeoutKill
+ *
+ * Polls until the deadline.  If communicate() has not finished,
+ * cancels it and force-exits the child.
+ *
+ * Returns: %NULL
+ */
+static gpointer
+timeout_watch_thread(gpointer user_data)
+{
+	TimeoutKill *data = (TimeoutKill *)user_data;
+
+	while (!g_atomic_int_get(&data->done)) {
+		if (g_get_monotonic_time() >= data->deadline_us) {
+			g_atomic_int_set(&data->fired, TRUE);
+			g_cancellable_cancel(data->cancellable);
+			if (data->proc != NULL)
+				g_subprocess_force_exit(data->proc);
+			break;
+		}
+		g_usleep(20 * 1000);
+	}
+
+	return NULL;
+}
+
+/**
+ * bytes_to_text:
+ * @bytes: (nullable): captured subprocess output
+ *
+ * Converts @bytes to a NUL-terminated string, replacing any invalid
+ * UTF-8 so callers never see a communicate() failure for binary noise
+ * in CLI output.
+ *
+ * Returns: (transfer full): text, never %NULL
+ */
+static gchar *
+bytes_to_text(GBytes *bytes)
+{
+	gconstpointer data;
+	gsize len;
+
+	if (bytes == NULL)
+		return g_strdup("");
+
+	data = g_bytes_get_data(bytes, &len);
+	if (data == NULL || len == 0)
+		return g_strdup("");
+
+	return g_utf8_make_valid((const gchar *)data, (gssize)len);
+}
+
 /* ── GObject vfuncs ────────────────────────────────────────────────── */
 
 static void
@@ -212,11 +287,15 @@ gctl_executor_new(void)
  * process.
  *
  * On spawn failure @error is set to %GCTL_ERROR_EXECUTOR_SPAWN and
- * %NULL is returned.  On non-zero exit the result is still returned so
- * the caller can inspect it.
+ * %NULL is returned.  If the process exceeds the configured timeout,
+ * it is killed and @error is set to %GCTL_ERROR_EXECUTOR_TIMEOUT.
+ * On non-zero exit the result is still returned so the caller can
+ * inspect it.
+ *
+ * Captured stdout and stderr are coerced to valid UTF-8.
  *
  * Returns: (transfer full) (nullable): a #GctlCommandResult, or %NULL on
- *     spawn failure
+ *     spawn or timeout failure
  */
 GctlCommandResult *
 gctl_executor_run(
@@ -226,10 +305,15 @@ gctl_executor_run(
 ){
 	g_autofree gchar *cmd_str = NULL;
 	g_autoptr(GSubprocess) proc = NULL;
+	g_autoptr(GCancellable) cancellable = NULL;
+	g_autoptr(GBytes) out_bytes = NULL;
+	g_autoptr(GBytes) err_bytes = NULL;
 	g_autofree gchar *out_text = NULL;
 	g_autofree gchar *err_text = NULL;
 	GSubprocessFlags flags;
 	GTimer *timer = NULL;
+	TimeoutKill kill_data;
+	GThread *timeout_thread;
 	gdouble elapsed;
 	gint exit_code;
 
@@ -268,18 +352,72 @@ gctl_executor_run(
 		return NULL;
 	}
 
-	/* Communicate: capture stdout and stderr */
+	/*
+	 * Enforce timeout_seconds.  0 means no timeout.  communicate()
+	 * uses a private main context, so a GSource on the default
+	 * context would never run — watch from a helper thread.
+	 */
+	timeout_thread = NULL;
+	kill_data.cancellable = NULL;
+	kill_data.proc = proc;
+	kill_data.deadline_us = 0;
+	kill_data.done = FALSE;
+	kill_data.fired = FALSE;
+	if (self->timeout_seconds > 0) {
+		cancellable = g_cancellable_new();
+		kill_data.cancellable = cancellable;
+		kill_data.deadline_us = g_get_monotonic_time() +
+			((gint64)self->timeout_seconds * G_USEC_PER_SEC);
+		timeout_thread = g_thread_new(
+			"gctl-exec-timeout",
+			timeout_watch_thread,
+			&kill_data);
+	}
+
+	/* Communicate: capture stdout and stderr as raw bytes */
 	timer = g_timer_new();
 
-	if (!g_subprocess_communicate_utf8(proc, NULL, NULL,
-	                                   &out_text, &err_text, error))
 	{
-		g_timer_destroy(timer);
-		return NULL;
+		gboolean communicated;
+
+		communicated = g_subprocess_communicate(
+			proc, NULL, cancellable,
+			&out_bytes, &err_bytes, error);
+
+		g_atomic_int_set(&kill_data.done, TRUE);
+		if (timeout_thread != NULL)
+			g_thread_join(timeout_thread);
+
+		/*
+		 * force_exit() can make communicate() succeed with EOF
+		 * instead of G_IO_ERROR_CANCELLED.  Either way the
+		 * watcher fired, so report TIMEOUT.
+		 */
+		if (g_atomic_int_get(&kill_data.fired)) {
+			g_timer_destroy(timer);
+			g_clear_error(error);
+			g_set_error(
+				error,
+				GCTL_ERROR,
+				GCTL_ERROR_EXECUTOR_TIMEOUT,
+				"Command '%s' timed out after %d seconds",
+				argv[0],
+				self->timeout_seconds
+			);
+			return NULL;
+		}
+
+		if (!communicated) {
+			g_timer_destroy(timer);
+			return NULL;
+		}
 	}
 
 	elapsed = g_timer_elapsed(timer, NULL);
 	g_timer_destroy(timer);
+
+	out_text = bytes_to_text(out_bytes);
+	err_text = bytes_to_text(err_bytes);
 
 	/* Check for user interruption.
 	 * g_interrupted is defined in main.c and exported via --export-dynamic.
@@ -296,7 +434,12 @@ gctl_executor_run(
 		}
 	}
 
-	exit_code = g_subprocess_get_exit_status(proc);
+	if (g_subprocess_get_if_signaled(proc))
+		exit_code = 128 + g_subprocess_get_term_sig(proc);
+	else if (g_subprocess_get_if_exited(proc))
+		exit_code = g_subprocess_get_exit_status(proc);
+	else
+		exit_code = -1;
 
 	/*
 	 * Build the result.  Even on non-zero exit we return the result

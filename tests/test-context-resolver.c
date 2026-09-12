@@ -588,6 +588,84 @@ test_resolver_unknown_host(void)
 	cleanup_temp_repo(tmpdir);
 }
 
+/*
+ * test_resolver_https_nested_namespace: GitLab-style group/sub/repo
+ * must keep group/sub as owner, not drop the real repo name.
+ */
+static void
+test_resolver_https_nested_namespace(void)
+{
+	g_autofree gchar *tmpdir = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!setup_temp_repo(
+	        "https://gitlab.com/group/sub/tools.git",
+	        &tmpdir, &git_dir))
+	{
+		g_test_skip("Could not create temp git repo");
+		return;
+	}
+
+	g_setenv("GIT_DIR", git_dir, TRUE);
+
+	config = gctl_config_new();
+	resolver = gctl_context_resolver_new(config);
+	ctx = gctl_context_resolver_resolve(resolver, "origin", &error);
+
+	g_unsetenv("GIT_DIR");
+
+	g_assert_no_error(error);
+	g_assert_nonnull(ctx);
+	g_assert_cmpstr(gctl_forge_context_get_host(ctx), ==, "gitlab.com");
+	g_assert_cmpstr(gctl_forge_context_get_owner(ctx), ==, "group/sub");
+	g_assert_cmpstr(gctl_forge_context_get_repo_name(ctx), ==, "tools");
+	g_assert_cmpint(gctl_forge_context_get_forge_type(ctx),
+	                ==, GCTL_FORGE_TYPE_GITLAB);
+
+	cleanup_temp_repo(tmpdir);
+}
+
+/*
+ * test_resolver_ssh_nested_namespace: SCP-style nested group path.
+ */
+static void
+test_resolver_ssh_nested_namespace(void)
+{
+	g_autofree gchar *tmpdir = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!setup_temp_repo(
+	        "git@gitlab.com:group/sub/tools.git",
+	        &tmpdir, &git_dir))
+	{
+		g_test_skip("Could not create temp git repo");
+		return;
+	}
+
+	g_setenv("GIT_DIR", git_dir, TRUE);
+
+	config = gctl_config_new();
+	resolver = gctl_context_resolver_new(config);
+	ctx = gctl_context_resolver_resolve(resolver, "origin", &error);
+
+	g_unsetenv("GIT_DIR");
+
+	g_assert_no_error(error);
+	g_assert_nonnull(ctx);
+	g_assert_cmpstr(gctl_forge_context_get_owner(ctx), ==, "group/sub");
+	g_assert_cmpstr(gctl_forge_context_get_repo_name(ctx), ==, "tools");
+
+	cleanup_temp_repo(tmpdir);
+}
+
 int
 main(
 	int     argc,
@@ -612,6 +690,10 @@ main(
 	g_test_add_func("/context-resolver/https-gitlab-url", test_resolver_https_gitlab_url);
 	g_test_add_func("/context-resolver/invalid-remote", test_resolver_invalid_remote);
 	g_test_add_func("/context-resolver/unknown-host", test_resolver_unknown_host);
+	g_test_add_func("/context-resolver/https-nested-namespace",
+	                test_resolver_https_nested_namespace);
+	g_test_add_func("/context-resolver/ssh-nested-namespace",
+	                test_resolver_ssh_nested_namespace);
 
 	return g_test_run();
 }

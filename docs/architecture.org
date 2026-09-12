@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-08-25T18:12:33-04:00
+#+updated: 2026-09-12T00:00:00-04:00
 #+version: 0.1.0
 
 * Overview
@@ -133,6 +133,26 @@ main()
         ├── Parse output (GctlForge.parse_*_output)
         └── Format and print (GctlOutputFormatter)
 #+end_example
+
+* Remote URL Parsing
+=GctlContextResolver= (and the mirror/repo URL helpers) treat the last path segment as the repository name and everything before it as the owner/namespace. That matches GitLab, Forgejo, and Gitea nested groups:
+
+| URL | owner | repo |
+|-----+-------+------|
+| =https://github.com/alice/tools.git= | alice | tools |
+| =https://gitlab.com/group/sub/tools.git= | group/sub | tools |
+| =git@codeberg.org:group/sub/tools.git= | group/sub | tools |
+| =ssh://git@host:2222/group/sub/tools.git= | group/sub | tools |
+
+=--repo= uses the same rule: =gitctl -R group/sub/tools pr list= sets owner to =group/sub=.
+
+* Executor
+=GctlExecutor= runs forge CLI subprocesses.
+
+- Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=.
+- =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning.
+- =--output= / =gctl_app_set_output_format()= is forwarded to the formatter even after =gctl_app_initialize()=.
+- Subprocess output that is not valid UTF-8 is replaced rather than failing the call.
 
 * Configuration System
 Configuration is loaded from YAML with the following precedence:
