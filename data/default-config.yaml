@@ -9,21 +9,20 @@ forges:
   github:
     hosts:
       - github.com
-    cli: gh
-    # ssh_host: github.com  # same as default, no override needed
+    # api_url: https://api.github.com
+    # token_file: ~/.config/gitctl/github.token
+    # token is also read from GITCTL_GITHUB_TOKEN, GITHUB_TOKEN, or GH_TOKEN
   gitlab:
     hosts:
       - gitlab.com
-    cli: glab
-    # ssh_host: gitlab.com  # same as default
+    # token_file: ~/.config/gitctl/gitlab.token
   forgejo:
     hosts:
       - codeberg.org
-    cli: fj
-    # ssh_host: codeberg.org  # override if SSH host differs from HTTPS
+    # ssh_host: git-ssh.example.com  # when SSH host differs from HTTPS
+    # api_url: https://codeberg.org/api/v1
   gitea:
     hosts: []
-    cli: tea
 
 aliases:
   prl: "pr list"

@@ -99,7 +99,6 @@ gctl_cmd_api(
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GctlForgeContext) context = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
-	GctlExecutor *executor;
 	GctlContextResolver *resolver;
 	GctlModuleManager *module_manager;
 	GctlConfig *config;
@@ -108,7 +107,6 @@ gctl_cmd_api(
 	const gchar *method;
 	const gchar *endpoint;
 	const gchar *default_remote;
-	gchar **api_argv;
 
 	GOptionEntry entries[] = {
 		{ "body", 'b', 0, G_OPTION_ARG_STRING, &body,
@@ -162,12 +160,11 @@ gctl_cmd_api(
 	}
 
 	/* Get subsystems from app */
-	executor = gctl_app_get_executor(app);
 	resolver = gctl_app_get_resolver(app);
 	module_manager = gctl_app_get_module_manager(app);
 	config = gctl_app_get_config(app);
 
-	if (executor == NULL || resolver == NULL ||
+	if (resolver == NULL ||
 	    module_manager == NULL || config == NULL)
 	{
 		g_printerr("error: application not properly initialized\n");
@@ -201,23 +198,9 @@ gctl_cmd_api(
 		return 1;
 	}
 
-	/* Build the API argv */
-	api_argv = gctl_forge_build_api_argv(forge, method, endpoint,
-	                                     body, context, &error);
+	result = gctl_cmd_api_call(
+		app, forge, context, method, endpoint, body, &error);
 	g_free(body);
-
-	if (api_argv == NULL)
-	{
-		g_printerr("error: failed to build API command: %s\n",
-		           error->message);
-		return 1;
-	}
-
-	/* Execute the command */
-	result = gctl_executor_run(executor,
-	                           (const gchar * const *)api_argv,
-	                           &error);
-	g_strfreev(api_argv);
 
 	if (result == NULL)
 	{

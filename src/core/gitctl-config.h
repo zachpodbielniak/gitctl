@@ -189,6 +189,38 @@ gctl_config_get_cli_path(
 );
 
 /**
+ * gctl_config_get_api_url:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType to look up
+ *
+ * Returns a configured REST API origin override such as
+ * `https://git.example/api/v1`.
+ *
+ * Returns: (transfer none) (nullable): the API origin, or %NULL
+ */
+const gchar *
+gctl_config_get_api_url(
+	GctlConfig    *self,
+	GctlForgeType  forge_type
+);
+
+/**
+ * gctl_config_get_token:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType to look up
+ *
+ * Returns an API token from the config file or from `token_file`.
+ * Environment variables are not consulted here.
+ *
+ * Returns: (transfer none) (nullable): the token, or %NULL
+ */
+const gchar *
+gctl_config_get_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type
+);
+
+/**
  * gctl_config_set_default_remote:
  * @self: a #GctlConfig
  * @remote: the new default remote name

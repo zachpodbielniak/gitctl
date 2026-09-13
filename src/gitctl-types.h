@@ -23,6 +23,7 @@ typedef struct _GctlApp                  GctlApp;
 typedef struct _GctlAppClass             GctlAppClass;
 
 typedef struct _GctlExecutor             GctlExecutor;
+typedef struct _GctlHttpClient           GctlHttpClient;
 typedef struct _GctlContextResolver      GctlContextResolver;
 typedef struct _GctlConfig               GctlConfig;
 typedef struct _GctlOutputFormatter      GctlOutputFormatter;
@@ -32,6 +33,7 @@ typedef struct _GctlOutputFormatter      GctlOutputFormatter;
 typedef struct _GctlCommandResult        GctlCommandResult;
 typedef struct _GctlForgeContext         GctlForgeContext;
 typedef struct _GctlResource             GctlResource;
+typedef struct _GctlHttpRequest          GctlHttpRequest;
 
 /* ---- Interface forward declarations ---- */
 

@@ -508,5 +508,13 @@ gctl_context_resolver_resolve(
 		host,
 		cli_path);
 
+	{
+		const gchar *api_url;
+
+		api_url = gctl_config_get_api_url(self->config, forge_type);
+		if (api_url != NULL)
+			gctl_forge_context_set_api_base(ctx, api_url);
+	}
+
 	return ctx;
 }

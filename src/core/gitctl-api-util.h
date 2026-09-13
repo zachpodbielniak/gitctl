@@ -1,0 +1,108 @@
+/*
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* gitctl-api-util.h - Shared REST URL, JSON body, and resource parsers */
+
+#ifndef GCTL_API_UTIL_H
+#define GCTL_API_UTIL_H
+
+#if !defined(GCTL_INSIDE) && !defined(GCTL_COMPILATION)
+#error "Only <gitctl.h> can be included directly."
+#endif
+
+#include <glib.h>
+#include "gitctl-enums.h"
+#include "gitctl-types.h"
+
+G_BEGIN_DECLS
+
+/**
+ * GctlApiDialect:
+ * @GCTL_API_DIALECT_GITHUB: GitHub REST field names (number, user.login, html_url)
+ * @GCTL_API_DIALECT_GITLAB: GitLab REST field names (iid, author.username, web_url)
+ * @GCTL_API_DIALECT_GITEA: Gitea/Forgejo REST field names (GitHub-like)
+ *
+ * JSON field dialect used when parsing forge REST responses.
+ */
+typedef enum
+{
+	GCTL_API_DIALECT_GITHUB = 0,
+	GCTL_API_DIALECT_GITLAB,
+	GCTL_API_DIALECT_GITEA
+} GctlApiDialect;
+
+gchar *
+gctl_api_url_join(
+	const gchar *base,
+	const gchar *path
+);
+
+gchar *
+gctl_api_percent_encode(const gchar *value);
+
+gchar *
+gctl_api_expand_path(
+	const gchar      *tmpl,
+	GctlForgeContext *context,
+	GHashTable       *params
+);
+
+void
+gctl_api_append_query(
+	GString      *url,
+	const gchar  *key,
+	const gchar  *value
+);
+
+gchar *
+gctl_api_json_object_from_params(
+	GHashTable          *params,
+	const gchar * const *keys
+);
+
+gchar *
+gctl_api_json_literal(const gchar *json);
+
+gchar *
+gctl_api_default_base(
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+GPtrArray *
+gctl_api_parse_list(
+	GctlApiDialect     dialect,
+	GctlResourceKind   kind,
+	const gchar       *raw_output,
+	GError           **error
+);
+
+GctlResource *
+gctl_api_parse_get(
+	GctlApiDialect     dialect,
+	GctlResourceKind   kind,
+	const gchar       *raw_output,
+	GError           **error
+);
+
+const gchar *
+gctl_api_param(
+	GHashTable   *params,
+	const gchar  *key
+);
+
+GctlHttpRequest *
+gctl_api_make_request(
+	GctlForgeType      forge_type,
+	GctlForgeContext  *context,
+	const gchar       *method,
+	const gchar       *path_tmpl,
+	GHashTable        *params,
+	const gchar       *body
+);
+
+G_END_DECLS
+
+#endif /* GCTL_API_UTIL_H */

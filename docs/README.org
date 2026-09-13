@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-08-25T17:58:55-04:00
-#+version: 0.1.0
+#+updated: 2026-09-13T00:00:00-04:00
+#+version: 0.2.0
 
 * Contents
 - [[file:architecture.org][Architecture]] -- High-level design and directory structure

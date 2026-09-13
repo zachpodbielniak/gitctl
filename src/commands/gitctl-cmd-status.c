@@ -61,30 +61,19 @@ count_open_resources(
 	GctlForge        *forge,
 	GctlForgeContext *context
 ){
-	GctlExecutor *executor;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
-	gchar **argv;
 	const gchar *stdout_text;
 	gchar **lines;
 	gint count;
-
-	executor = gctl_app_get_executor(app);
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("state"), g_strdup("open"));
 	g_hash_table_insert(params, g_strdup("limit"), g_strdup("100"));
 
-	argv = gctl_forge_build_argv(forge, kind, GCTL_VERB_LIST,
-	                              context, params, &error);
-	if (argv == NULL)
-		return -1;
-
-	result = gctl_executor_run(executor,
-	                           (const gchar * const *)argv,
-	                           &error);
-	g_strfreev(argv);
+	result = gctl_cmd_forge_call(
+		app, forge, context, kind, GCTL_VERB_LIST, params, &error);
 
 	if (result == NULL ||
 	    gctl_command_result_get_exit_code(result) != 0)

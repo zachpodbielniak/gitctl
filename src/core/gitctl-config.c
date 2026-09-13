@@ -27,6 +27,9 @@ struct _GctlConfig
 	GHashTable       *default_hosts; /* gchar* forge key -> gchar* default hostname */
 	GHashTable       *ssh_hosts;    /* gchar* forge key -> gchar* SSH hostname */
 	GHashTable       *aliases;       /* gchar* alias -> gchar* expanded */
+	GHashTable       *tokens;        /* gchar* forge key -> gchar* token */
+	GHashTable       *token_files;   /* gchar* forge key -> gchar* path */
+	GHashTable       *api_urls;      /* gchar* forge key -> gchar* API origin */
 };
 
 G_DEFINE_TYPE(GctlConfig, gctl_config, G_TYPE_OBJECT)
@@ -241,12 +244,38 @@ apply_forges_override(
 		if (forge_map == NULL)
 			continue;
 
-		/* cli override */
+		/* cli override (kept for older configs; unused at runtime) */
 		cli_val = yaml_mapping_get_string_member(forge_map, "cli");
 		if (cli_val != NULL) {
 			g_hash_table_insert(self->cli_paths,
 			                    g_strdup(forge_type_key(ft)),
 			                    g_strdup(cli_val));
+		}
+
+		{
+			const gchar *token;
+			const gchar *token_file;
+			const gchar *api_url;
+
+			token = yaml_mapping_get_string_member(forge_map, "token");
+			if (token != NULL)
+				g_hash_table_insert(self->tokens,
+					g_strdup(forge_type_key(ft)),
+					g_strdup(token));
+
+			token_file = yaml_mapping_get_string_member(
+				forge_map, "token_file");
+			if (token_file != NULL)
+				g_hash_table_insert(self->token_files,
+					g_strdup(forge_type_key(ft)),
+					g_strdup(token_file));
+
+			api_url = yaml_mapping_get_string_member(
+				forge_map, "api_url");
+			if (api_url != NULL)
+				g_hash_table_insert(self->api_urls,
+					g_strdup(forge_type_key(ft)),
+					g_strdup(api_url));
 		}
 
 		/* default_host explicit override */
@@ -372,6 +401,9 @@ gctl_config_finalize(GObject *object)
 	g_clear_pointer(&self->default_hosts, g_hash_table_unref);
 	g_clear_pointer(&self->ssh_hosts, g_hash_table_unref);
 	g_clear_pointer(&self->aliases, g_hash_table_unref);
+	g_clear_pointer(&self->tokens, g_hash_table_unref);
+	g_clear_pointer(&self->token_files, g_hash_table_unref);
+	g_clear_pointer(&self->api_urls, g_hash_table_unref);
 
 	G_OBJECT_CLASS(gctl_config_parent_class)->finalize(object);
 }
@@ -399,6 +431,12 @@ gctl_config_init(GctlConfig *self)
 	self->ssh_hosts     = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, g_free);
 	self->aliases       = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                            g_free, g_free);
+	self->tokens        = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                            g_free, g_free);
+	self->token_files   = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                            g_free, g_free);
+	self->api_urls      = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, g_free);
 
 	populate_defaults(self);
@@ -640,6 +678,97 @@ gctl_config_get_cli_path(
 
 	return (const gchar *)g_hash_table_lookup(
 		self->cli_paths, forge_type_key(forge_type));
+}
+
+/**
+ * gctl_config_get_api_url:
+ * @self: a #GctlConfig
+ * @forge_type: forge to look up
+ *
+ * Returns a configured REST API origin override, or %NULL.
+ *
+ * Returns: (transfer none) (nullable): the API origin
+ */
+const gchar *
+gctl_config_get_api_url(
+	GctlConfig    *self,
+	GctlForgeType  forge_type
+){
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	return (const gchar *)g_hash_table_lookup(
+		self->api_urls, forge_type_key(forge_type));
+}
+
+/**
+ * read_token_file:
+ * @path: path that may start with ~
+ *
+ * Returns: (transfer full) (nullable): trimmed file contents
+ */
+static gchar *
+read_token_file(const gchar *path)
+{
+	g_autofree gchar *expanded = NULL;
+	g_autofree gchar *contents = NULL;
+	gsize len;
+
+	if (path == NULL || path[0] == '\0')
+		return NULL;
+
+	if (path[0] == '~')
+		expanded = g_build_filename(g_get_home_dir(), path + 1, NULL);
+	else
+		expanded = g_strdup(path);
+
+	if (!g_file_get_contents(expanded, &contents, &len, NULL))
+		return NULL;
+
+	g_strstrip(contents);
+	if (contents[0] == '\0')
+		return NULL;
+
+	return g_steal_pointer(&contents);
+}
+
+/**
+ * gctl_config_get_token:
+ * @self: a #GctlConfig
+ * @forge_type: forge to look up
+ *
+ * Returns a token from the config file or from token_file.  Environment
+ * variables are resolved by #GctlHttpClient, not here.
+ *
+ * Returns: (transfer none) (nullable): the token
+ */
+const gchar *
+gctl_config_get_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type
+){
+	const gchar *token;
+	const gchar *path;
+	const gchar *key;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	key = forge_type_key(forge_type);
+	token = (const gchar *)g_hash_table_lookup(self->tokens, key);
+	if (token != NULL && token[0] != '\0')
+		return token;
+
+	path = (const gchar *)g_hash_table_lookup(self->token_files, key);
+	if (path != NULL) {
+		gchar *loaded;
+
+		loaded = read_token_file(path);
+		if (loaded != NULL) {
+			g_hash_table_insert(self->tokens, g_strdup(key), loaded);
+			return (const gchar *)g_hash_table_lookup(self->tokens, key);
+		}
+	}
+
+	return NULL;
 }
 
 /**

@@ -19,10 +19,10 @@ G_BEGIN_DECLS
 /**
  * GctlForgeType:
  * @GCTL_FORGE_TYPE_UNKNOWN: Unknown or undetected forge type.
- * @GCTL_FORGE_TYPE_GITHUB: GitHub (uses `gh` CLI).
- * @GCTL_FORGE_TYPE_GITLAB: GitLab (uses `glab` CLI).
- * @GCTL_FORGE_TYPE_FORGEJO: Forgejo (uses `fj` CLI).
- * @GCTL_FORGE_TYPE_GITEA: Gitea (uses `tea` CLI).
+ * @GCTL_FORGE_TYPE_GITHUB: GitHub (REST API).
+ * @GCTL_FORGE_TYPE_GITLAB: GitLab (REST API).
+ * @GCTL_FORGE_TYPE_FORGEJO: Forgejo (REST API).
+ * @GCTL_FORGE_TYPE_GITEA: Gitea (REST API).
  *
  * Identifies the type of git forge a repository is hosted on.
  */

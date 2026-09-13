@@ -1,0 +1,380 @@
+/*
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/*
+ * gitctl-cmd-dispatch.c - Shared forge REST dispatch for command handlers
+ */
+
+#define GCTL_COMPILATION
+
+#include "commands/gitctl-cmd-common-private.h"
+
+#include <gio/gio.h>
+#include <string.h>
+
+/**
+ * gctl_cmd_ensure_repo_visibility:
+ * @forge: forge module
+ * @context: owner/repo context
+ * @http: REST client
+ * @forge_type: selects visibility field names
+ * @want_private: %TRUE for private
+ * @verbose: print a note
+ *
+ * Best-effort PATCH of repository visibility.  Errors are ignored.
+ */
+void
+gctl_cmd_ensure_repo_visibility(
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	GctlHttpClient   *http,
+	GctlForgeType     forge_type,
+	gboolean          want_private,
+	gboolean          verbose
+){
+	g_autoptr(GHashTable) edit_params = NULL;
+	g_autoptr(GError) edit_error = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GctlCommandResult) edit_result = NULL;
+
+	if (http == NULL || forge == NULL || context == NULL)
+		return;
+
+	edit_params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:
+	case GCTL_FORGE_TYPE_GITLAB:
+		g_hash_table_insert(edit_params,
+			g_strdup("visibility"),
+			g_strdup(want_private ? "private" : "public"));
+		break;
+	default:
+		g_hash_table_insert(edit_params,
+			g_strdup("private"),
+			g_strdup(want_private ? "true" : "false"));
+		break;
+	}
+
+	req = gctl_forge_build_request(
+		forge, GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT,
+		context, edit_params, &edit_error);
+	if (req == NULL)
+		return;
+
+	if (verbose)
+		g_printerr("note: setting %s/%s visibility to %s\n",
+			gctl_forge_context_get_owner(context),
+			gctl_forge_context_get_repo_name(context),
+			want_private ? "private" : "public");
+
+	edit_result = gctl_http_client_send(
+		http, req, forge_type, &edit_error);
+}
+
+/**
+ * run_git:
+ * @app: application
+ * @argv: git argv
+ *
+ * Runs a local git subprocess through #GctlExecutor.
+ *
+ * Returns: 0 on success
+ */
+static gint
+run_git(
+	GctlApp               *app,
+	const gchar * const   *argv
+){
+	GctlExecutor *executor;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	executor = gctl_app_get_executor(app);
+	result = gctl_executor_run(executor, argv, &error);
+	if (result == NULL) {
+		g_printerr("error: %s\n",
+			error != NULL ? error->message : "git failed");
+		return 1;
+	}
+	if (gctl_command_result_get_exit_code(result) != 0) {
+		const gchar *err;
+
+		err = gctl_command_result_get_stderr(result);
+		if (err != NULL && err[0] != '\0')
+			g_printerr("error: %s\n", err);
+		else
+			g_printerr("error: git exited with status %d\n",
+				gctl_command_result_get_exit_code(result));
+		return 1;
+	}
+
+	return 0;
+}
+
+/**
+ * handle_local_verb:
+ * @app: application
+ * @kind: resource kind
+ * @verb: CHECKOUT, CLONE, or BROWSE
+ * @context: forge context
+ * @id: (nullable): PR/issue number or similar
+ *
+ * Local git / browser operations that do not go through the REST API.
+ *
+ * Returns: 0 on success, 1 on error, -1 if @verb is not local
+ */
+static gint
+handle_local_verb(
+	GctlApp          *app,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	GctlForgeContext *context,
+	const gchar      *id
+){
+	const gchar *host;
+	const gchar *owner;
+	const gchar *repo;
+	GctlForgeType ft;
+
+	host = gctl_forge_context_get_host(context);
+	owner = gctl_forge_context_get_owner(context);
+	repo = gctl_forge_context_get_repo_name(context);
+	ft = gctl_forge_context_get_forge_type(context);
+
+	if (verb == GCTL_VERB_BROWSE) {
+		g_autofree gchar *url = NULL;
+		g_autoptr(GError) error = NULL;
+
+		if (host == NULL || owner == NULL || repo == NULL) {
+			g_printerr("error: cannot build browse URL without host/owner/repo\n");
+			return 1;
+		}
+
+		if (kind == GCTL_RESOURCE_KIND_PR && id != NULL) {
+			if (ft == GCTL_FORGE_TYPE_GITLAB)
+				url = g_strdup_printf("https://%s/%s/%s/-/merge_requests/%s",
+					host, owner, repo, id);
+			else if (ft == GCTL_FORGE_TYPE_GITHUB)
+				url = g_strdup_printf("https://%s/%s/%s/pull/%s",
+					host, owner, repo, id);
+			else
+				url = g_strdup_printf("https://%s/%s/%s/pulls/%s",
+					host, owner, repo, id);
+		} else if (kind == GCTL_RESOURCE_KIND_ISSUE && id != NULL) {
+			if (ft == GCTL_FORGE_TYPE_GITLAB)
+				url = g_strdup_printf("https://%s/%s/%s/-/issues/%s",
+					host, owner, repo, id);
+			else
+				url = g_strdup_printf("https://%s/%s/%s/issues/%s",
+					host, owner, repo, id);
+		} else {
+			url = g_strdup_printf("https://%s/%s/%s", host, owner, repo);
+		}
+
+		if (gctl_app_get_dry_run(app)) {
+			g_printerr("[dry-run] open %s\n", url);
+			return 0;
+		}
+
+		if (!g_app_info_launch_default_for_uri(url, NULL, &error)) {
+			g_print("%s\n", url);
+			if (error != NULL)
+				g_printerr("note: could not open browser: %s\n",
+					error->message);
+		}
+
+		return 0;
+	}
+
+	if (verb == GCTL_VERB_CLONE) {
+		g_autofree gchar *url = NULL;
+		const gchar *argv[4];
+
+		if (gctl_forge_context_get_remote_url(context) != NULL)
+			url = g_strdup(gctl_forge_context_get_remote_url(context));
+		else if (host != NULL && owner != NULL && repo != NULL)
+			url = g_strdup_printf("https://%s/%s/%s.git", host, owner, repo);
+		else {
+			g_printerr("error: cannot clone without a repository URL\n");
+			return 1;
+		}
+
+		argv[0] = "git";
+		argv[1] = "clone";
+		argv[2] = url;
+		argv[3] = NULL;
+		return run_git(app, argv);
+	}
+
+	if (verb == GCTL_VERB_CHECKOUT) {
+		g_autofree gchar *branch = NULL;
+		g_autofree gchar *refspec = NULL;
+		const gchar *fetch[5];
+		const gchar *checkout[4];
+
+		if (id == NULL) {
+			g_printerr("error: checkout requires a pull request number\n");
+			return 1;
+		}
+
+		if (ft == GCTL_FORGE_TYPE_GITLAB) {
+			branch = g_strdup_printf("mr-%s", id);
+			refspec = g_strdup_printf("merge-requests/%s/head:%s", id, branch);
+		} else {
+			branch = g_strdup_printf("pr-%s", id);
+			refspec = g_strdup_printf("pull/%s/head:%s", id, branch);
+		}
+
+		fetch[0] = "git";
+		fetch[1] = "fetch";
+		fetch[2] = "origin";
+		fetch[3] = refspec;
+		fetch[4] = NULL;
+		if (run_git(app, fetch) != 0)
+			return 1;
+
+		checkout[0] = "git";
+		checkout[1] = "checkout";
+		checkout[2] = branch;
+		checkout[3] = NULL;
+		return run_git(app, checkout);
+	}
+
+	return -1;
+}
+
+/**
+ * gctl_cmd_execute_verb:
+ * @app: the #GctlApp instance
+ * @kind: resource kind
+ * @verb: action
+ * @id: (nullable): resource identifier
+ * @params: (nullable): extra parameters
+ *
+ * Resolves the forge, builds a REST request, sends it, and formats
+ * list/get output.
+ *
+ * Returns: 0 on success, 1 on error
+ */
+gint
+gctl_cmd_execute_verb(
+	GctlApp          *app,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	const gchar      *id,
+	GHashTable       *params
+){
+	GctlHttpClient *http;
+	GctlContextResolver *resolver;
+	GctlOutputFormatter *formatter;
+	GctlModuleManager *module_manager;
+	GctlConfig *config;
+	g_autoptr(GctlForgeContext) context = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+	const gchar *default_remote;
+	gint local_ret;
+
+	http = gctl_app_get_http_client(app);
+	resolver = gctl_app_get_resolver(app);
+	formatter = gctl_app_get_formatter(app);
+	module_manager = gctl_app_get_module_manager(app);
+	config = gctl_app_get_config(app);
+
+	if (http == NULL || resolver == NULL ||
+	    formatter == NULL || module_manager == NULL || config == NULL)
+	{
+		g_printerr("error: application not properly initialized\n");
+		return 1;
+	}
+
+	if (params != NULL && g_hash_table_lookup(params, "pager") != NULL)
+		gctl_cmd_setup_pager();
+
+	default_remote = gctl_config_get_default_remote(config);
+	context = gctl_context_resolver_resolve(resolver, default_remote, &error);
+	if (context == NULL) {
+		g_printerr("error: failed to resolve forge context: %s\n",
+			error ? error->message : "unknown error");
+		return 1;
+	}
+
+	forge = gctl_module_manager_find_forge(
+		module_manager, gctl_forge_context_get_forge_type(context));
+	if (forge == NULL) {
+		g_printerr("error: no forge module available for %s\n",
+			gctl_forge_type_to_string(
+				gctl_forge_context_get_forge_type(context)));
+		return 1;
+	}
+
+	local_ret = handle_local_verb(app, kind, verb, context, id);
+	if (local_ret >= 0)
+		return local_ret;
+
+	if (id != NULL && params != NULL) {
+		g_hash_table_insert(params, g_strdup("number"), g_strdup(id));
+		if (g_hash_table_lookup(params, "tag") == NULL)
+			g_hash_table_insert(params, g_strdup("tag"), g_strdup(id));
+	}
+
+	result = gctl_cmd_forge_call(
+		app, forge, context, kind, verb, params, &error);
+	if (result == NULL) {
+		g_printerr("error: %s\n",
+			error ? error->message : "request failed");
+		return 1;
+	}
+
+	if (gctl_command_result_get_exit_code(result) != 0) {
+		const gchar *stderr_text;
+
+		stderr_text = gctl_command_result_get_stderr(result);
+		if (stderr_text != NULL && stderr_text[0] != '\0')
+			g_printerr("error: %s\n", stderr_text);
+		else
+			g_printerr("error: request failed with status %d\n",
+				gctl_command_result_get_exit_code(result));
+		return 1;
+	}
+
+	if (gctl_http_client_get_dry_run(http))
+		return 0;
+
+	if (verb == GCTL_VERB_LIST) {
+		g_autoptr(GPtrArray) resources = NULL;
+
+		resources = gctl_forge_parse_list_output(
+			forge, kind, gctl_command_result_get_stdout(result), &error);
+		if (resources == NULL) {
+			g_printerr("error: failed to parse output: %s\n",
+				error ? error->message : "unknown error");
+			return 1;
+		}
+		gctl_output_formatter_print_resources(formatter, resources);
+	} else if (verb == GCTL_VERB_GET) {
+		g_autoptr(GctlResource) resource = NULL;
+
+		resource = gctl_forge_parse_get_output(
+			forge, kind, gctl_command_result_get_stdout(result), &error);
+		if (resource == NULL) {
+			g_printerr("error: failed to parse output: %s\n",
+				error ? error->message : "unknown error");
+			return 1;
+		}
+		gctl_output_formatter_print_resource(formatter, resource);
+	} else {
+		const gchar *stdout_text;
+
+		stdout_text = gctl_command_result_get_stdout(result);
+		if (stdout_text != NULL && stdout_text[0] != '\0')
+			g_print("%s", stdout_text);
+	}
+
+	return 0;
+}

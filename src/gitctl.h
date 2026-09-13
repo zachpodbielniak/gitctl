@@ -30,14 +30,17 @@
 /* Core types */
 #include "core/gitctl-app.h"
 #include "core/gitctl-executor.h"
+#include "core/gitctl-http-client.h"
 #include "core/gitctl-context-resolver.h"
 #include "core/gitctl-config.h"
 #include "core/gitctl-output-formatter.h"
+#include "core/gitctl-api-util.h"
 
 /* Boxed types */
 #include "boxed/gitctl-command-result.h"
 #include "boxed/gitctl-forge-context.h"
 #include "boxed/gitctl-resource.h"
+#include "boxed/gitctl-http-request.h"
 
 /* Interfaces */
 #include "interfaces/gitctl-forge.h"

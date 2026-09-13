@@ -52,6 +52,7 @@ gctl_forge_context_new(
 	self->repo_name   = g_strdup(repo_name);
 	self->host        = g_strdup(host);
 	self->cli_tool    = g_strdup(cli_tool);
+	self->api_base    = NULL;
 
 	return self;
 }
@@ -69,9 +70,11 @@ gctl_forge_context_new(
 GctlForgeContext *
 gctl_forge_context_copy(const GctlForgeContext *src)
 {
+	GctlForgeContext *copy;
+
 	g_return_val_if_fail(src != NULL, NULL);
 
-	return gctl_forge_context_new(
+	copy = gctl_forge_context_new(
 		src->forge_type,
 		src->remote_url,
 		src->owner,
@@ -79,6 +82,8 @@ gctl_forge_context_copy(const GctlForgeContext *src)
 		src->host,
 		src->cli_tool
 	);
+	gctl_forge_context_set_api_base(copy, src->api_base);
+	return copy;
 }
 
 /**
@@ -99,6 +104,7 @@ gctl_forge_context_free(GctlForgeContext *self)
 	g_free(self->repo_name);
 	g_free(self->host);
 	g_free(self->cli_tool);
+	g_free(self->api_base);
 	g_free(self);
 }
 
@@ -217,4 +223,23 @@ gctl_forge_context_get_owner_repo(const GctlForgeContext *self)
 	return g_strdup_printf("%s/%s",
 	                       self->owner != NULL ? self->owner : "",
 	                       self->repo_name != NULL ? self->repo_name : "");
+}
+
+const gchar *
+gctl_forge_context_get_api_base(const GctlForgeContext *self)
+{
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return self->api_base;
+}
+
+void
+gctl_forge_context_set_api_base(
+	GctlForgeContext *self,
+	const gchar      *api_base
+){
+	g_return_if_fail(self != NULL);
+
+	g_free(self->api_base);
+	self->api_base = g_strdup(api_base);
 }

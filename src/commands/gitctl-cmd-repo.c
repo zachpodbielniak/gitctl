@@ -635,7 +635,6 @@ setup_mirror_to(
 		g_autoptr(GError) create_error = NULL;
 		g_autoptr(GctlCommandResult) create_result = NULL;
 		const gchar *dest_cli;
-		gchar **create_argv;
 
 		dest_cli = gctl_config_get_cli_path(config, dest_forge_type);
 
@@ -663,33 +662,23 @@ setup_mirror_to(
 			           dest_owner, dest_repo,
 			           gctl_forge_type_to_string(dest_forge_type));
 
-		create_argv = gctl_forge_build_argv(
-		    dest_forge, GCTL_RESOURCE_KIND_REPO,
-		    GCTL_VERB_CREATE, dest_context,
+		create_result = gctl_cmd_forge_call(
+		    app, dest_forge, dest_context,
+		    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE,
 		    create_params, &create_error);
 
-		if (create_argv == NULL)
+		if (create_result == NULL)
 		{
 			g_printerr("warning: could not build repo create command for "
 			           "%s: %s\n",
 			           gctl_forge_type_to_string(dest_forge_type),
 			           create_error ? create_error->message : "unknown error");
 		}
-		else
+		else if (gctl_command_result_get_exit_code(create_result) != 0)
 		{
-			create_result = gctl_executor_run(
-			    executor,
-			    (const gchar * const *)create_argv,
-			    &create_error);
-			g_strfreev(create_argv);
-
-			if (create_result == NULL ||
-			    gctl_command_result_get_exit_code(create_result) != 0)
-			{
-				g_printerr("warning: repo creation on %s failed "
-				           "(may already exist), continuing\n",
-				           gctl_forge_type_to_string(dest_forge_type));
-			}
+			g_printerr("warning: repo creation on %s failed "
+			           "(may already exist), continuing\n",
+			           gctl_forge_type_to_string(dest_forge_type));
 		}
 	}
 
@@ -706,7 +695,7 @@ setup_mirror_to(
 		    dest_host, vis_cli);
 
 		gctl_cmd_ensure_repo_visibility(
-		    dest_forge, vis_context, executor,
+		    dest_forge, vis_context, gctl_app_get_http_client(app),
 		    dest_forge_type, make_private, verbose);
 	}
 
@@ -727,7 +716,6 @@ setup_mirror_to(
 		g_autofree gchar *endpoint = NULL;
 		g_autoptr(GError) mirror_err = NULL;
 		g_autoptr(GctlCommandResult) mirror_result = NULL;
-		gchar **mirror_argv;
 		const gchar *mirror_username;
 		const gchar *mirror_token;
 		const gchar *env_token;
@@ -808,22 +796,16 @@ setup_mirror_to(
 		if (verbose)
 			g_printerr("note: adding push mirror: POST %s\n", endpoint);
 
-		mirror_argv = gctl_forge_build_api_argv(
-		    source_forge, "POST", endpoint, body,
-		    source_context, &mirror_err);
+		mirror_result = gctl_cmd_api_call(
+		    app, source_forge, source_context,
+		    "POST", endpoint, body, &mirror_err);
 
-		if (mirror_argv == NULL)
+		if (mirror_result == NULL)
 		{
 			g_printerr("warning: could not build mirror API call: %s\n",
 			           mirror_err ? mirror_err->message : "unknown error");
 			return;
 		}
-
-		mirror_result = gctl_executor_run(
-		    executor,
-		    (const gchar * const *)mirror_argv,
-		    &mirror_err);
-		g_strfreev(mirror_argv);
 
 		if (mirror_result == NULL ||
 		    gctl_command_result_get_exit_code(mirror_result) != 0)
@@ -1010,7 +992,7 @@ cmd_repo_create(
 			g_autoptr(GctlForgeContext) bctx = NULL;
 			g_autoptr(GError) br_err = NULL;
 			g_autoptr(GctlCommandResult) br_result = NULL;
-			gchar **br_argv;
+
 
 			bcfg = gctl_app_get_config(app);
 			res = gctl_app_get_resolver(app);
@@ -1049,18 +1031,9 @@ cmd_repo_create(
 				endpoint = g_strdup_printf(
 				    "/repos/%s/%s", bowner, repo_name);
 
-				br_argv = gctl_forge_build_api_argv(
-				    forge, "PATCH", endpoint, body,
-				    bctx, &br_err);
-
-				if (br_argv != NULL)
-				{
-					br_result = gctl_executor_run(
-					    gctl_app_get_executor(app),
-					    (const gchar * const *)br_argv,
-					    &br_err);
-					g_strfreev(br_argv);
-				}
+				br_result = gctl_cmd_api_call(
+				    app, forge, bctx,
+				    "PATCH", endpoint, body, &br_err);
 			}
 		}
 	}
@@ -1148,7 +1121,7 @@ cmd_repo_create(
 			    gctl_config_get_cli_path(vcfg, vft));
 
 			gctl_cmd_ensure_repo_visibility(
-			    vforge, vctx, gctl_app_get_executor(app),
+			    vforge, vctx, gctl_app_get_http_client(app),
 			    vft, is_private,
 			    gctl_app_get_verbose(app));
 		}
@@ -1938,7 +1911,7 @@ cmd_repo_mass_migrate(
 		g_autoptr(GHashTable) list_params = NULL;
 		g_autoptr(GctlCommandResult) list_result = NULL;
 		const gchar *src_cli;
-		gchar **list_argv;
+
 
 		src_cli = gctl_config_get_cli_path(config, source_forge_type);
 		src_context = gctl_forge_context_new(
@@ -1952,45 +1925,17 @@ cmd_repo_mass_migrate(
 		g_hash_table_insert(list_params, g_strdup("limit"),
 		                    g_strdup("100"));
 
-		list_argv = gctl_forge_build_argv(
-		    source_forge, GCTL_RESOURCE_KIND_REPO,
-		    GCTL_VERB_LIST, src_context, list_params, &error);
+		list_result = gctl_cmd_forge_call(
+		    app, source_forge, src_context,
+		    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_LIST,
+		    list_params, &error);
 
-		/*
-		 * If the forge doesn't support CLI list, try API fallback.
-		 * Build a direct API call to list repos for the owner.
-		 */
-		if (list_argv == NULL &&
-		    error != NULL &&
-		    error->domain == GCTL_ERROR &&
-		    error->code == GCTL_ERROR_FORGE_UNSUPPORTED)
-		{
-			g_autofree gchar *endpoint = NULL;
-
-			g_clear_error(&error);
-
-			endpoint = g_strdup_printf(
-			    "/users/%s/repos?limit=100", source_owner);
-
-			if (verbose)
-				g_printerr("note: listing repos via API: "
-				           "GET %s\n", endpoint);
-
-			list_argv = gctl_forge_build_api_argv(
-			    source_forge, "GET", endpoint, NULL,
-			    src_context, &error);
-		}
-
-		if (list_argv == NULL)
+		if (list_result == NULL)
 		{
 			g_printerr("error: could not list repos: %s\n",
 			           error ? error->message : "unknown");
 			return 1;
 		}
-
-		list_result = gctl_executor_run(
-		    executor, (const gchar * const *)list_argv, &error);
-		g_strfreev(list_argv);
 
 		if (list_result == NULL ||
 		    gctl_command_result_get_exit_code(list_result) != 0)
@@ -2081,7 +2026,7 @@ cmd_repo_mass_migrate(
 		g_autoptr(GctlForgeContext) dest_ctx = NULL;
 		g_autoptr(GError) mig_err = NULL;
 		g_autoptr(GctlCommandResult) mig_result = NULL;
-		gchar **mig_argv;
+
 		const gchar *owner_on_dest;
 
 		r = (GctlResource *)g_ptr_array_index(repos, i);
@@ -2183,21 +2128,18 @@ cmd_repo_mass_migrate(
 		    dest_host, dest_cli);
 
 		/* Try forge-native migrate */
-		mig_argv = gctl_forge_build_argv(
-		    dest_forge, GCTL_RESOURCE_KIND_REPO,
-		    GCTL_VERB_MIGRATE, dest_ctx, params, &mig_err);
+		mig_result = gctl_cmd_forge_call(
+		    app, dest_forge, dest_ctx,
+		    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_MIGRATE,
+		    params, &mig_err);
 
-		if (mig_argv == NULL)
+		if (mig_result == NULL)
 		{
 			g_printerr("  error: %s -- skipping\n",
 			           mig_err ? mig_err->message : "unsupported");
 			failed++;
 			continue;
 		}
-
-		mig_result = gctl_executor_run(
-		    executor, (const gchar * const *)mig_argv, &mig_err);
-		g_strfreev(mig_argv);
 
 		if (mig_result == NULL ||
 		    gctl_command_result_get_exit_code(mig_result) != 0)
@@ -2258,7 +2200,7 @@ cmd_repo_mass_migrate(
 			{
 				g_autoptr(GError) mb_err = NULL;
 				g_autoptr(GctlCommandResult) mb_result = NULL;
-				gchar **mb_argv;
+
 				GctlForge *dest_forge_mod;
 
 				mb_endpoint = g_strdup_printf(
@@ -2271,19 +2213,10 @@ cmd_repo_mass_migrate(
 
 				if (dest_forge_mod != NULL)
 				{
-					mb_argv = gctl_forge_build_api_argv(
-					    dest_forge_mod, "POST",
-					    mb_endpoint, mb_body,
-					    dest_ctx, &mb_err);
-
-					if (mb_argv != NULL)
-					{
-						mb_result = gctl_executor_run(
-						    executor,
-						    (const gchar * const *)mb_argv,
-						    &mb_err);
-						g_strfreev(mb_argv);
-					}
+					mb_result = gctl_cmd_api_call(
+					    app, dest_forge_mod, dest_ctx,
+					    "POST", mb_endpoint, mb_body,
+					    &mb_err);
 				}
 
 				if (verbose)
@@ -2690,7 +2623,7 @@ cmd_repo_migrate(
 		g_autoptr(GctlForgeContext) dest_context = NULL;
 		g_autoptr(GctlCommandResult) migrate_result = NULL;
 		g_autoptr(GError) build_err = NULL;
-		gchar **migrate_argv;
+
 
 		dest_context = gctl_forge_context_new(
 		    dest_forge_type,
@@ -2700,16 +2633,7 @@ cmd_repo_migrate(
 		    dest_host,
 		    dest_cli);
 
-		/* Try the forge's native migrate command */
-		migrate_argv = gctl_forge_build_argv(
-		    dest_forge, GCTL_RESOURCE_KIND_REPO,
-		    GCTL_VERB_MIGRATE, dest_context,
-		    params, &build_err);
-
-		if (migrate_argv == NULL &&
-		    build_err != NULL &&
-		    build_err->domain == GCTL_ERROR &&
-		    build_err->code == GCTL_ERROR_FORGE_UNSUPPORTED)
+		/* REST backends do not implement a native migrate verb. */
 		{
 			/*
 			 * Fallback for forges without native migrate:
@@ -2719,7 +2643,7 @@ cmd_repo_migrate(
 			g_autoptr(GHashTable) create_params = NULL;
 			g_autoptr(GError) create_err = NULL;
 			g_autoptr(GctlCommandResult) create_result = NULL;
-			gchar **create_argv;
+
 
 			g_printerr("note: %s does not support native migration; "
 			           "creating blank repo and using clone+push\n",
@@ -2742,12 +2666,12 @@ cmd_repo_migrate(
 				                    g_strdup("public"),
 				                    g_strdup("true"));
 
-			create_argv = gctl_forge_build_argv(
-			    dest_forge, GCTL_RESOURCE_KIND_REPO,
-			    GCTL_VERB_CREATE, dest_context,
+			create_result = gctl_cmd_forge_call(
+			    app, dest_forge, dest_context,
+			    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE,
 			    create_params, &create_err);
 
-			if (create_argv == NULL)
+			if (create_result == NULL)
 			{
 				g_printerr("error: could not build repo create "
 				           "command for %s: %s\n",
@@ -2758,12 +2682,6 @@ cmd_repo_migrate(
 				ret = 1;
 				goto cleanup;
 			}
-
-			create_result = gctl_executor_run(
-			    executor,
-			    (const gchar * const *)create_argv,
-			    &create_err);
-			g_strfreev(create_argv);
 
 			if (create_result == NULL ||
 			    gctl_command_result_get_exit_code(
@@ -2791,7 +2709,7 @@ cmd_repo_migrate(
 			 */
 			if (opt_migrate_private || opt_migrate_public)
 				gctl_cmd_ensure_repo_visibility(
-				    dest_forge, dest_context, executor,
+				    dest_forge, dest_context, gctl_app_get_http_client(app),
 				    dest_forge_type, opt_migrate_private,
 				    verbose);
 
@@ -2813,60 +2731,6 @@ cmd_repo_migrate(
 			g_printerr("  cd /tmp/%s.git\n", repo_name);
 			g_printerr("  git push --mirror <dest-remote-url>\n");
 			g_printerr("  rm -rf /tmp/%s.git\n", repo_name);
-
-			ret = 0;
-		}
-		else if (migrate_argv == NULL)
-		{
-			g_printerr("error: failed to build migrate command: "
-			           "%s\n",
-			           build_err ? build_err->message
-			                     : "unknown error");
-			ret = 1;
-			goto cleanup;
-		}
-		else
-		{
-			/* Execute the native migrate command */
-			migrate_result = gctl_executor_run(
-			    executor,
-			    (const gchar * const *)migrate_argv,
-			    &error);
-			g_strfreev(migrate_argv);
-
-			if (migrate_result == NULL ||
-			    gctl_command_result_get_exit_code(
-			        migrate_result) != 0)
-			{
-				const gchar *stderr_text = NULL;
-				if (migrate_result != NULL)
-					stderr_text =
-					    gctl_command_result_get_stderr(
-					        migrate_result);
-				g_printerr("error: migration failed");
-				if (stderr_text != NULL &&
-				    stderr_text[0] != '\0')
-					g_printerr(": %s", stderr_text);
-				g_printerr("\n");
-				ret = 1;
-				goto cleanup;
-			}
-
-			if (verbose)
-				g_printerr("note: migration to %s completed "
-				           "successfully\n",
-				           gctl_forge_type_to_string(
-				               dest_forge_type));
-
-			/*
-			 * Ensure visibility matches --public/--private.
-			 * Native migrate may not honour our visibility flag.
-			 */
-			if (opt_migrate_private || opt_migrate_public)
-				gctl_cmd_ensure_repo_visibility(
-				    dest_forge, dest_context, executor,
-				    dest_forge_type, opt_migrate_private,
-				    verbose);
 
 			ret = 0;
 		}
@@ -2935,7 +2799,6 @@ cmd_repo_migrate(
 			{
 				g_autoptr(GError) mirror_err = NULL;
 				g_autoptr(GctlCommandResult) mirror_result = NULL;
-				gchar **mirror_argv;
 				const gchar *own;
 				const gchar *rname;
 
@@ -2956,23 +2819,14 @@ cmd_repo_migrate(
 
 					if (src_forge_mod != NULL)
 					{
-						mirror_argv =
-						    gctl_forge_build_api_argv(
-						        src_forge_mod, "POST",
+						mirror_result =
+						    gctl_cmd_api_call(
+						        app, src_forge_mod,
+						        new_dest_context,
+						        "POST",
 						        mirror_endpoint,
 						        mirror_body,
-						        new_dest_context,
 						        &mirror_err);
-
-						if (mirror_argv != NULL)
-						{
-							mirror_result =
-							    gctl_executor_run(
-							        executor,
-							        (const gchar * const *)mirror_argv,
-							        &mirror_err);
-							g_strfreev(mirror_argv);
-						}
 					}
 				}
 

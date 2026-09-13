@@ -12,7 +12,7 @@
 # ── Project info ──────────────────────────────────────────────────────
 PROJECT_NAME := gitctl
 VERSION_MAJOR := 0
-VERSION_MINOR := 1
+VERSION_MINOR := 2
 VERSION_MICRO := 0
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 API_VERSION := 1.0
@@ -113,7 +113,7 @@ ifeq ($(UBSAN),1)
 endif
 
 # ── Dependencies (pkg-config) ────────────────────────────────────────
-DEPS_REQUIRED := glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0 json-glib-1.0
+DEPS_REQUIRED := glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0 json-glib-1.0 libsoup-3.0
 
 # Check for required dependencies
 define check_dep
@@ -187,15 +187,15 @@ show-config:
 # ── Package names for install-deps ───────────────────────────────────
 
 FEDORA_DEPS_TOOLS := gcc make pkgconf-pkg-config
-FEDORA_DEPS_REQUIRED := glib2-devel json-glib-devel libyaml-devel
+FEDORA_DEPS_REQUIRED := glib2-devel json-glib-devel libyaml-devel libsoup3-devel
 FEDORA_DEPS_GIR := gobject-introspection-devel
 
 UBUNTU_DEPS_TOOLS := gcc make pkg-config
-UBUNTU_DEPS_REQUIRED := libglib2.0-dev libjson-glib-dev libyaml-dev
+UBUNTU_DEPS_REQUIRED := libglib2.0-dev libjson-glib-dev libyaml-dev libsoup-3.0-dev
 UBUNTU_DEPS_GIR := gobject-introspection libgirepository1.0-dev
 
 ARCH_DEPS_TOOLS := gcc make pkgconf
-ARCH_DEPS_REQUIRED := glib2 json-glib libyaml
+ARCH_DEPS_REQUIRED := glib2 json-glib libyaml libsoup3
 ARCH_DEPS_GIR := gobject-introspection
 
 .PHONY: install-deps

@@ -30,7 +30,8 @@ make install-deps       # Auto-install dependencies
 - Noun-verb command pattern: `gitctl <noun> <verb> [args] [flags]`
 - Forge backends are loadable modules (.so) in modules/
 - Each module extends GctlModule and implements GctlForge interface
-- GctlExecutor handles all subprocess execution with dry-run support
+- GctlHttpClient sends forge REST requests with dry-run support
+- GctlExecutor still runs local git (clone, checkout, commit)
 - GctlContextResolver auto-detects forge from git remote URL
 
 ## Key Files

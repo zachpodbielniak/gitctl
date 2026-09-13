@@ -1,0 +1,912 @@
+/*
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* gitctl-api-util.c - Shared REST URL, JSON body, and resource parsers */
+
+#define GCTL_COMPILATION
+#include "gitctl.h"
+
+#include <json-glib/json-glib.h>
+#include <string.h>
+
+/**
+ * gctl_api_param:
+ * @params: (nullable): string-to-string table
+ * @key: lookup key
+ *
+ * Returns: (transfer none) (nullable): the value, or %NULL
+ */
+const gchar *
+gctl_api_param(
+	GHashTable   *params,
+	const gchar  *key
+){
+	if (params == NULL)
+		return NULL;
+
+	return (const gchar *)g_hash_table_lookup(params, key);
+}
+
+/**
+ * gctl_api_percent_encode:
+ * @value: (nullable): raw string
+ *
+ * Percent-encodes @value including slashes, for GitLab project paths.
+ *
+ * Returns: (transfer full): encoded string, empty when @value is %NULL
+ */
+gchar *
+gctl_api_percent_encode(const gchar *value)
+{
+	if (value == NULL)
+		return g_strdup("");
+
+	return g_uri_escape_string(value, NULL, FALSE);
+}
+
+/**
+ * gctl_str_replace:
+ * @haystack: input
+ * @needle: substring
+ * @replacement: (nullable): replacement; %NULL becomes empty
+ *
+ * Returns: (transfer full): newly allocated string
+ */
+static gchar *
+gctl_str_replace(
+	const gchar *haystack,
+	const gchar *needle,
+	const gchar *replacement
+){
+	g_auto(GStrv) parts = NULL;
+
+	parts = g_strsplit(haystack, needle, -1);
+	return g_strjoinv(replacement != NULL ? replacement : "", parts);
+}
+
+/**
+ * gctl_api_expand_path:
+ * @tmpl: path template with {owner}, {repo}, {number}, {mirror_id}, {project}
+ * @context: forge context
+ * @params: (nullable): operation parameters
+ *
+ * Expands template variables.  {project} is the percent-encoded
+ * owner/repo slug used by GitLab.  Missing values become empty
+ * strings rather than the literal "(null)".
+ *
+ * Returns: (transfer full): the expanded path
+ */
+gchar *
+gctl_api_expand_path(
+	const gchar      *tmpl,
+	GctlForgeContext *context,
+	GHashTable       *params
+){
+	g_autofree gchar *s1 = NULL;
+	g_autofree gchar *s2 = NULL;
+	g_autofree gchar *s3 = NULL;
+	g_autofree gchar *s4 = NULL;
+	g_autofree gchar *project = NULL;
+	g_autofree gchar *enc_owner = NULL;
+	g_autofree gchar *enc_repo = NULL;
+	const gchar *owner;
+	const gchar *repo;
+	const gchar *number;
+	const gchar *mirror_id;
+	const gchar *tag;
+	gchar *result;
+
+	g_return_val_if_fail(tmpl != NULL, NULL);
+
+	owner = (context != NULL) ? gctl_forge_context_get_owner(context) : NULL;
+	repo = (context != NULL) ? gctl_forge_context_get_repo_name(context) : NULL;
+
+	if (owner == NULL)
+		owner = gctl_api_param(params, "owner");
+	if (repo == NULL)
+		repo = gctl_api_param(params, "repo");
+	if (repo == NULL)
+		repo = gctl_api_param(params, "name");
+
+	enc_owner = gctl_api_percent_encode(owner);
+	enc_repo = gctl_api_percent_encode(repo);
+
+	if (owner != NULL && repo != NULL) {
+		g_autofree gchar *slug = NULL;
+
+		slug = g_strdup_printf("%s/%s", owner, repo);
+		project = gctl_api_percent_encode(slug);
+	} else {
+		project = g_strdup("");
+	}
+
+	s1 = gctl_str_replace(tmpl, "{owner}", enc_owner);
+	s2 = gctl_str_replace(s1, "{repo}", enc_repo);
+	s3 = gctl_str_replace(s2, "{project}", project);
+
+	number = gctl_api_param(params, "number");
+	if (number == NULL)
+		number = gctl_api_param(params, "tag");
+	{
+		g_autofree gchar *enc_number = NULL;
+
+		enc_number = gctl_api_percent_encode(number);
+		s4 = gctl_str_replace(s3, "{number}", enc_number);
+	}
+
+	tag = gctl_api_param(params, "tag");
+	{
+		g_autofree gchar *s5 = NULL;
+		g_autofree gchar *enc_tag = NULL;
+
+		enc_tag = gctl_api_percent_encode(tag);
+		s5 = gctl_str_replace(s4, "{tag}", enc_tag);
+		g_free(s4);
+		s4 = g_steal_pointer(&s5);
+	}
+
+	mirror_id = gctl_api_param(params, "mirror_id");
+	{
+		g_autofree gchar *enc_mirror = NULL;
+
+		enc_mirror = gctl_api_percent_encode(mirror_id);
+		result = gctl_str_replace(s4, "{mirror_id}", enc_mirror);
+	}
+
+	return result;
+}
+
+/**
+ * gctl_api_url_join:
+ * @base: API base such as https://api.github.com
+ * @path: path beginning with /
+ *
+ * Joins @base and @path, stripping a trailing slash on @base.
+ *
+ * Returns: (transfer full): the full URL
+ */
+gchar *
+gctl_api_url_join(
+	const gchar *base,
+	const gchar *path
+){
+	gsize len;
+
+	g_return_val_if_fail(base != NULL, NULL);
+	g_return_val_if_fail(path != NULL, NULL);
+
+	len = strlen(base);
+	while (len > 0 && base[len - 1] == '/')
+		len--;
+
+	if (path[0] == '/')
+		return g_strdup_printf("%.*s%s", (gint)len, base, path);
+
+	return g_strdup_printf("%.*s/%s", (gint)len, base, path);
+}
+
+/**
+ * gctl_api_append_query:
+ * @url: URL being built
+ * @key: query key
+ * @value: (nullable): query value; skipped when %NULL or empty
+ *
+ * Appends `?key=value` or `&key=value` with percent-encoded values.
+ */
+void
+gctl_api_append_query(
+	GString      *url,
+	const gchar  *key,
+	const gchar  *value
+){
+	g_autofree gchar *enc = NULL;
+	gboolean has_query;
+
+	g_return_if_fail(url != NULL);
+	g_return_if_fail(key != NULL);
+
+	if (value == NULL || value[0] == '\0')
+		return;
+
+	has_query = (strchr(url->str, '?') != NULL);
+	enc = g_uri_escape_string(value, NULL, FALSE);
+	g_string_append_c(url, has_query ? '&' : '?');
+	g_string_append(url, key);
+	g_string_append_c(url, '=');
+	g_string_append(url, enc);
+}
+
+/**
+ * gctl_api_json_escape:
+ * @s: (nullable): raw string
+ *
+ * Returns: (transfer full): JSON-escaped string
+ */
+static gchar *
+gctl_api_json_escape(const gchar *s)
+{
+	GString *out;
+	const guchar *p;
+
+	out = g_string_new(NULL);
+	if (s == NULL)
+		return g_string_free(out, FALSE);
+
+	for (p = (const guchar *)s; *p != '\0'; p++) {
+		switch (*p) {
+		case '"':
+			g_string_append(out, "\\\"");
+			break;
+		case '\\':
+			g_string_append(out, "\\\\");
+			break;
+		case '\n':
+			g_string_append(out, "\\n");
+			break;
+		case '\r':
+			g_string_append(out, "\\r");
+			break;
+		case '\t':
+			g_string_append(out, "\\t");
+			break;
+		default:
+			if (*p < 0x20)
+				g_string_append_printf(out, "\\u%04x", (guint)*p);
+			else
+				g_string_append_c(out, (gchar)*p);
+			break;
+		}
+	}
+
+	return g_string_free(out, FALSE);
+}
+
+/**
+ * gctl_api_json_object_from_params:
+ * @params: (nullable): source table
+ * @keys: (array zero-terminated=1) (nullable): keys to copy
+ *
+ * Builds a JSON object from selected @keys.  Values "true"/"false"
+ * are emitted as JSON booleans.  Internal keys (number, mirror_id,
+ * pager, confirm, body when it is a full JSON object) are skipped
+ * unless listed.  Returns %NULL when no keys produced a member.
+ *
+ * Returns: (transfer full) (nullable): JSON object text
+ */
+gchar *
+gctl_api_json_object_from_params(
+	GHashTable          *params,
+	const gchar * const *keys
+){
+	GString *out;
+	gboolean first;
+	gint i;
+
+	if (params == NULL || keys == NULL)
+		return NULL;
+
+	out = g_string_new("{");
+	first = TRUE;
+
+	for (i = 0; keys[i] != NULL; i++) {
+		const gchar *val;
+		g_autofree gchar *esc_key = NULL;
+
+		val = gctl_api_param(params, keys[i]);
+		if (val == NULL)
+			continue;
+
+		if (!first)
+			g_string_append_c(out, ',');
+		first = FALSE;
+
+		esc_key = gctl_api_json_escape(keys[i]);
+		if (g_strcmp0(val, "true") == 0 || g_strcmp0(val, "false") == 0) {
+			g_string_append_printf(out, "\"%s\":%s", esc_key, val);
+		} else {
+			g_autofree gchar *esc_val = NULL;
+
+			esc_val = gctl_api_json_escape(val);
+			g_string_append_printf(out, "\"%s\":\"%s\"", esc_key, esc_val);
+		}
+	}
+
+	if (first) {
+		g_string_free(out, TRUE);
+		return NULL;
+	}
+
+	g_string_append_c(out, '}');
+	return g_string_free(out, FALSE);
+}
+
+gchar *
+gctl_api_json_literal(const gchar *json)
+{
+	return g_strdup(json);
+}
+
+/**
+ * gctl_api_default_base:
+ * @forge_type: forge
+ * @host: (nullable): hostname from the git remote
+ *
+ * Returns the REST API origin for @forge_type.  github.com maps to
+ * api.github.com; GitHub Enterprise uses https://HOST/api/v3.
+ *
+ * Returns: (transfer full): API base URL
+ */
+gchar *
+gctl_api_default_base(
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:
+		if (host == NULL || host[0] == '\0' ||
+		    g_strcmp0(host, "github.com") == 0)
+			return g_strdup("https://api.github.com");
+		return g_strdup_printf("https://%s/api/v3", host);
+
+	case GCTL_FORGE_TYPE_GITLAB:
+		if (host == NULL || host[0] == '\0')
+			host = "gitlab.com";
+		return g_strdup_printf("https://%s/api/v4", host);
+
+	case GCTL_FORGE_TYPE_FORGEJO:
+	case GCTL_FORGE_TYPE_GITEA:
+		if (host == NULL || host[0] == '\0')
+			host = (forge_type == GCTL_FORGE_TYPE_FORGEJO)
+				? "codeberg.org"
+				: "gitea.com";
+		return g_strdup_printf("https://%s/api/v1", host);
+
+	default:
+		if (host == NULL || host[0] == '\0')
+			return g_strdup("https://api.github.com");
+		return g_strdup_printf("https://%s", host);
+	}
+}
+
+/* ── JSON node helpers ────────────────────────────────────────────── */
+
+static const gchar *
+json_string_member(
+	JsonObject   *obj,
+	const gchar  *member
+){
+	JsonNode *node;
+
+	if (obj == NULL || !json_object_has_member(obj, member))
+		return NULL;
+
+	node = json_object_get_member(obj, member);
+	if (JSON_NODE_HOLDS_VALUE(node) &&
+	    json_node_get_value_type(node) == G_TYPE_STRING)
+		return json_node_get_string(node);
+
+	return NULL;
+}
+
+static gint64
+json_int_member(
+	JsonObject   *obj,
+	const gchar  *member
+){
+	JsonNode *node;
+
+	if (obj == NULL || !json_object_has_member(obj, member))
+		return 0;
+
+	node = json_object_get_member(obj, member);
+	if (JSON_NODE_HOLDS_VALUE(node))
+		return json_node_get_int(node);
+
+	return 0;
+}
+
+static gboolean
+json_bool_member(
+	JsonObject   *obj,
+	const gchar  *member,
+	gboolean     *out
+){
+	JsonNode *node;
+
+	if (obj == NULL || !json_object_has_member(obj, member))
+		return FALSE;
+
+	node = json_object_get_member(obj, member);
+	if (!JSON_NODE_HOLDS_VALUE(node))
+		return FALSE;
+
+	if (out != NULL)
+		*out = json_node_get_boolean(node);
+	return TRUE;
+}
+
+static JsonObject *
+json_object_member(
+	JsonObject   *obj,
+	const gchar  *member
+){
+	JsonNode *node;
+
+	if (obj == NULL || !json_object_has_member(obj, member))
+		return NULL;
+
+	node = json_object_get_member(obj, member);
+	if (!JSON_NODE_HOLDS_OBJECT(node))
+		return NULL;
+
+	return json_node_get_object(node);
+}
+
+static const gchar *
+nested_string(
+	JsonObject   *obj,
+	const gchar  *child,
+	const gchar  *member
+){
+	JsonObject *inner;
+
+	inner = json_object_member(obj, child);
+	if (inner == NULL)
+		return NULL;
+
+	return json_string_member(inner, member);
+}
+
+static const gchar *
+first_string(
+	JsonObject          *obj,
+	const gchar * const *names
+){
+	gint i;
+
+	for (i = 0; names[i] != NULL; i++) {
+		const gchar *val;
+
+		val = json_string_member(obj, names[i]);
+		if (val != NULL)
+			return val;
+	}
+
+	return NULL;
+}
+
+/**
+ * parse_resource:
+ * @obj: JSON object from a REST response
+ * @kind: resource kind
+ * @dialect: field-name dialect
+ *
+ * Maps REST JSON onto #GctlResource, accepting both snake_case REST
+ * names and camelCase leftovers from older CLI parsers.
+ *
+ * Returns: (transfer full): a resource
+ */
+static GctlResource *
+parse_resource(
+	JsonObject        *obj,
+	GctlResourceKind   kind,
+	GctlApiDialect     dialect
+){
+	GctlResource *res;
+	const gchar *val;
+	gboolean flag;
+	static const gchar *title_keys[] = { "title", "name", "tag_name", "tagName", NULL };
+	static const gchar *url_keys[] = { "html_url", "web_url", "url", NULL };
+	static const gchar *created_keys[] = { "created_at", "createdAt", "published_at", "publishedAt", NULL };
+	static const gchar *updated_keys[] = { "updated_at", "updatedAt", NULL };
+	static const gchar *body_keys[] = { "body", "description", NULL };
+	static const gchar *state_keys[] = { "state", "status", "visibility", NULL };
+
+	res = gctl_resource_new(kind);
+
+	if (dialect == GCTL_API_DIALECT_GITLAB)
+		res->number = (gint)json_int_member(obj, "iid");
+	if (res->number == 0)
+		res->number = (gint)json_int_member(obj, "number");
+	if (res->number == 0)
+		res->number = (gint)json_int_member(obj, "id");
+
+	val = first_string(obj, title_keys);
+	if (val != NULL)
+		gctl_resource_set_title(res, val);
+
+	val = first_string(obj, state_keys);
+	if (val != NULL)
+		gctl_resource_set_state(res, val);
+
+	val = nested_string(obj, "user", "login");
+	if (val == NULL)
+		val = nested_string(obj, "author", "username");
+	if (val == NULL)
+		val = nested_string(obj, "author", "login");
+	if (val == NULL)
+		val = nested_string(obj, "actor", "login");
+	if (val != NULL)
+		gctl_resource_set_author(res, val);
+
+	val = first_string(obj, url_keys);
+	if (val != NULL)
+		gctl_resource_set_url(res, val);
+
+	val = first_string(obj, created_keys);
+	if (val != NULL)
+		gctl_resource_set_created_at(res, val);
+
+	val = first_string(obj, updated_keys);
+	if (val != NULL)
+		gctl_resource_set_updated_at(res, val);
+
+	val = first_string(obj, body_keys);
+	if (val != NULL)
+		gctl_resource_set_description(res, val);
+
+	val = json_string_member(obj, "tag_name");
+	if (val == NULL)
+		val = json_string_member(obj, "tagName");
+	if (val != NULL)
+		gctl_resource_set_extra(res, "tag", val);
+
+	val = json_string_member(obj, "head_branch");
+	if (val == NULL)
+		val = nested_string(obj, "head", "ref");
+	if (val != NULL)
+		gctl_resource_set_extra(res, "branch", val);
+
+	val = json_string_member(obj, "interval");
+	if (val != NULL)
+		gctl_resource_set_extra(res, "interval", val);
+
+	val = json_string_member(obj, "branch_filter");
+	if (val == NULL)
+		val = json_string_member(obj, "mirror_branch_regex");
+	if (val != NULL && val[0] != '\0')
+		gctl_resource_set_extra(res, "branch_filter", val);
+
+	val = json_string_member(obj, "remote_address");
+	if (val == NULL)
+		val = json_string_member(obj, "url");
+	if (val != NULL)
+		gctl_resource_set_url(res, val);
+
+	val = json_string_member(obj, "remote_name");
+	if (val != NULL) {
+		if (gctl_resource_get_title(res) == NULL)
+			gctl_resource_set_title(res, val);
+		gctl_resource_set_extra(res, "mirror_id", val);
+	}
+
+	if (json_object_has_member(obj, "id")) {
+		g_autofree gchar *id_str = NULL;
+
+		id_str = g_strdup_printf("%" G_GINT64_FORMAT,
+			json_int_member(obj, "id"));
+		gctl_resource_set_extra(res, "id", id_str);
+		if (gctl_resource_get_extra(res, "mirror_id") == NULL)
+			gctl_resource_set_extra(res, "mirror_id", id_str);
+	}
+
+	if (kind == GCTL_RESOURCE_KIND_MIRROR) {
+		const gchar *err;
+		gboolean flag;
+
+		gctl_resource_set_extra(res, "direction", "push");
+
+		val = json_string_member(obj, "created");
+		if (val != NULL && gctl_resource_get_created_at(res) == NULL)
+			gctl_resource_set_created_at(res, val);
+
+		val = json_string_member(obj, "last_update");
+		if (val == NULL)
+			val = json_string_member(obj, "last_update_at");
+		if (val != NULL && gctl_resource_get_updated_at(res) == NULL)
+			gctl_resource_set_updated_at(res, val);
+
+		if (json_bool_member(obj, "sync_on_commit", &flag))
+			gctl_resource_set_extra(res, "sync_on_commit",
+				flag ? "true" : "false");
+
+		if (json_bool_member(obj, "enabled", &flag))
+			gctl_resource_set_extra(res, "enabled",
+				flag ? "true" : "false");
+
+		err = json_string_member(obj, "last_error");
+		if (err != NULL && err[0] != '\0') {
+			gctl_resource_set_extra(res, "last_error", err);
+			if (dialect == GCTL_API_DIALECT_GITLAB)
+				gctl_resource_set_state(res,
+					json_string_member(obj, "update_status") != NULL
+						? json_string_member(obj, "update_status")
+						: "error");
+			else
+				gctl_resource_set_state(res, "error");
+		} else {
+			val = json_string_member(obj, "update_status");
+			if (val != NULL)
+				gctl_resource_set_state(res, val);
+			else
+				gctl_resource_set_state(res, "ok");
+		}
+
+		if (dialect == GCTL_API_DIALECT_GITEA) {
+			gctl_resource_set_extra(res, "branch_filter", "(all)");
+		} else if (dialect == GCTL_API_DIALECT_GITLAB) {
+			val = json_string_member(obj, "mirror_branch_regex");
+			if (val != NULL && val[0] != '\0')
+				gctl_resource_set_extra(res, "branch_filter", val);
+			else if (json_bool_member(obj, "only_protected_branches", &flag)
+			         && flag)
+				gctl_resource_set_extra(res, "branch_filter", "(protected)");
+			else
+				gctl_resource_set_extra(res, "branch_filter", "(all)");
+		} else {
+			val = json_string_member(obj, "branch_filter");
+			if (val == NULL || val[0] == '\0')
+				gctl_resource_set_extra(res, "branch_filter", "(all)");
+			else
+				gctl_resource_set_extra(res, "branch_filter", val);
+		}
+	}
+
+	if (json_bool_member(obj, "draft", &flag) ||
+	    json_bool_member(obj, "isDraft", &flag))
+		gctl_resource_set_extra(res, "isDraft", flag ? "true" : "false");
+
+	if (json_bool_member(obj, "prerelease", &flag) ||
+	    json_bool_member(obj, "isPrerelease", &flag))
+		gctl_resource_set_extra(res, "isPrerelease", flag ? "true" : "false");
+
+	if (json_bool_member(obj, "private", &flag) &&
+	    gctl_resource_get_state(res) == NULL)
+		gctl_resource_set_state(res, flag ? "private" : "public");
+
+	return res;
+}
+
+static JsonArray *
+unwrap_array(JsonNode *root)
+{
+	JsonObject *obj;
+	const gchar *wrappers[] = {
+		"workflow_runs", "jobs", "items", "values", "data",
+		"notifications", NULL
+	};
+	gint i;
+
+	if (JSON_NODE_HOLDS_ARRAY(root))
+		return json_node_get_array(root);
+
+	if (!JSON_NODE_HOLDS_OBJECT(root))
+		return NULL;
+
+	obj = json_node_get_object(root);
+	for (i = 0; wrappers[i] != NULL; i++) {
+		JsonNode *node;
+
+		if (!json_object_has_member(obj, wrappers[i]))
+			continue;
+
+		node = json_object_get_member(obj, wrappers[i]);
+		if (JSON_NODE_HOLDS_ARRAY(node))
+			return json_node_get_array(node);
+	}
+
+	return NULL;
+}
+
+static gboolean
+is_github_pr_issue(JsonObject *obj)
+{
+	return json_object_has_member(obj, "pull_request");
+}
+
+/**
+ * gctl_api_parse_list:
+ * @dialect: JSON dialect
+ * @kind: resource kind
+ * @raw_output: REST response body
+ * @error: (nullable): error location
+ *
+ * Parses a JSON array or a wrapped object into resources.  Empty or
+ * non-JSON output yields an empty array.  GitHub's issues endpoint
+ * also returns pull requests; those entries are dropped when @kind
+ * is %GCTL_RESOURCE_KIND_ISSUE.
+ *
+ * Returns: (transfer full) (element-type GctlResource) (nullable): array
+ */
+GPtrArray *
+gctl_api_parse_list(
+	GctlApiDialect     dialect,
+	GctlResourceKind   kind,
+	const gchar       *raw_output,
+	GError           **error
+){
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	JsonArray *array;
+	GPtrArray *results;
+	guint i;
+	guint len;
+	const gchar *p;
+
+	results = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)gctl_resource_free);
+
+	if (raw_output == NULL || raw_output[0] == '\0')
+		return results;
+
+	p = raw_output;
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+		p++;
+	if (*p != '[' && *p != '{')
+		return results;
+
+	parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, raw_output, -1, error)) {
+		g_ptr_array_unref(results);
+		return NULL;
+	}
+
+	root = json_parser_get_root(parser);
+	array = unwrap_array(root);
+
+	if (array == NULL) {
+		if (JSON_NODE_HOLDS_OBJECT(root)) {
+			GctlResource *res;
+
+			res = parse_resource(
+				json_node_get_object(root), kind, dialect);
+			g_ptr_array_add(results, res);
+			return results;
+		}
+
+		g_set_error_literal(
+			error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+			"Expected a JSON array in list output");
+		g_ptr_array_unref(results);
+		return NULL;
+	}
+
+	len = json_array_get_length(array);
+	for (i = 0; i < len; i++) {
+		JsonObject *obj;
+		GctlResource *res;
+
+		obj = json_array_get_object_element(array, i);
+		if (obj == NULL)
+			continue;
+
+		if (kind == GCTL_RESOURCE_KIND_ISSUE &&
+		    dialect != GCTL_API_DIALECT_GITLAB &&
+		    is_github_pr_issue(obj))
+			continue;
+
+		res = parse_resource(obj, kind, dialect);
+		g_ptr_array_add(results, res);
+	}
+
+	return results;
+}
+
+/**
+ * gctl_api_make_request:
+ * @forge_type: forge (selects default API origin)
+ * @context: (nullable): supplies host, owner, repo, and optional api_base
+ * @method: HTTP method
+ * @path_tmpl: path template, possibly with a query string
+ * @params: (nullable): expansion parameters
+ * @body: (nullable): JSON body
+ *
+ * Expands @path_tmpl and joins it to the forge API origin.  When
+ * @context carries an api_base override that origin is used instead
+ * of the built-in default.
+ *
+ * Returns: (transfer full): a #GctlHttpRequest
+ */
+GctlHttpRequest *
+gctl_api_make_request(
+	GctlForgeType      forge_type,
+	GctlForgeContext  *context,
+	const gchar       *method,
+	const gchar       *path_tmpl,
+	GHashTable        *params,
+	const gchar       *body
+){
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *url = NULL;
+	const gchar *host;
+	const gchar *override;
+
+	g_return_val_if_fail(method != NULL, NULL);
+	g_return_val_if_fail(path_tmpl != NULL, NULL);
+
+	host = (context != NULL) ? gctl_forge_context_get_host(context) : NULL;
+	override = (context != NULL)
+		? gctl_forge_context_get_api_base(context)
+		: NULL;
+
+	if (override != NULL && override[0] != '\0')
+		base = g_strdup(override);
+	else
+		base = gctl_api_default_base(forge_type, host);
+
+	path = gctl_api_expand_path(path_tmpl, context, params);
+	url = gctl_api_url_join(base, path);
+
+	return gctl_http_request_new(method, url, body);
+}
+
+/**
+ * gctl_api_parse_get:
+ * @dialect: JSON dialect
+ * @kind: resource kind
+ * @raw_output: REST response body
+ * @error: (nullable): error location
+ *
+ * Parses a single JSON object.  A one-element array is accepted.
+ *
+ * Returns: (transfer full) (nullable): the resource
+ */
+GctlResource *
+gctl_api_parse_get(
+	GctlApiDialect     dialect,
+	GctlResourceKind   kind,
+	const gchar       *raw_output,
+	GError           **error
+){
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	const gchar *p;
+
+	if (raw_output == NULL || raw_output[0] == '\0') {
+		g_set_error_literal(
+			error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+			"Empty API response");
+		return NULL;
+	}
+
+	p = raw_output;
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+		p++;
+	if (*p != '[' && *p != '{') {
+		g_set_error(
+			error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+			"Unexpected API output: %.*s", 80, raw_output);
+		return NULL;
+	}
+
+	parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, raw_output, -1, error))
+		return NULL;
+
+	root = json_parser_get_root(parser);
+	if (JSON_NODE_HOLDS_OBJECT(root))
+		return parse_resource(json_node_get_object(root), kind, dialect);
+
+	if (JSON_NODE_HOLDS_ARRAY(root)) {
+		JsonArray *array;
+
+		array = json_node_get_array(root);
+		if (json_array_get_length(array) == 0) {
+			g_set_error_literal(
+				error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+				"Empty JSON array in get output");
+			return NULL;
+		}
+
+		return parse_resource(
+			json_array_get_object_element(array, 0), kind, dialect);
+	}
+
+	g_set_error_literal(
+		error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+		"Expected a JSON object in get output");
+	return NULL;
+}

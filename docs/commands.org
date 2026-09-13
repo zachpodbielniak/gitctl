@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-09-12T00:00:00-04:00
-#+version: 0.1.0
+#+updated: 2026-09-13T00:00:00-04:00
+#+version: 0.2.0
 
 * Global Options
 These options apply to all commands:
@@ -14,8 +14,8 @@ These options apply to all commands:
 | =--help=          | =-h=  | Show help                                           |
 | =--version=       | =-v=  | Show version                                        |
 | =--license=       |       | Show AGPLv3 license text                            |
-| =--dry-run=       | =-n=  | Print commands without executing                    |
-| =--verbose=       |       | Print =[exec]= lines and extra notes to stderr      |
+| =--dry-run=       | =-n=  | Print HTTP method and URL without sending           |
+| =--verbose=       |       | Print =[http]= / =[exec]= lines to stderr           |
 | =--output FORMAT= | =-o=  | Output format: =table=, =json=, =yaml=, =csv=       |
 | =--forge TYPE=    | =-f=  | Force forge: =github=, =gitlab=, =forgejo=, =gitea= |
 | =--remote NAME=   | =-r=  | Git remote to use (default: =origin=)               |
@@ -275,7 +275,7 @@ gitctl --dry-run mirror add --url <url> --branches master
 #+end_src
 
 * api -- Raw API Requests
-The =api= command does not use the verb dispatch pattern. Instead it passes a raw HTTP method and endpoint directly to the forge CLI's API interface.
+The =api= command does not use the verb dispatch pattern. Instead it sends a raw HTTP method and endpoint to the detected forge's REST API.
 
 ** Usage
 #+begin_example

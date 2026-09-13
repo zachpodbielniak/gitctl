@@ -38,6 +38,7 @@ struct _GctlForgeContext
 	gchar         *repo_name;
 	gchar         *host;
 	gchar         *cli_tool;
+	gchar         *api_base;
 };
 
 /**
@@ -159,6 +160,32 @@ gctl_forge_context_get_host(const GctlForgeContext *self);
  */
 const gchar *
 gctl_forge_context_get_cli_tool(const GctlForgeContext *self);
+
+/**
+ * gctl_forge_context_get_api_base:
+ * @self: a #GctlForgeContext
+ *
+ * Returns an explicit REST API origin override (for example
+ * `https://git.example/api/v1`), or %NULL to use the built-in
+ * host mapping.
+ *
+ * Returns: (transfer none) (nullable): the API base URL
+ */
+const gchar *
+gctl_forge_context_get_api_base(const GctlForgeContext *self);
+
+/**
+ * gctl_forge_context_set_api_base:
+ * @self: a #GctlForgeContext
+ * @api_base: (nullable): REST API origin, or %NULL to clear
+ *
+ * Overrides the REST API origin used by forge backends.
+ */
+void
+gctl_forge_context_set_api_base(
+	GctlForgeContext *self,
+	const gchar      *api_base
+);
 
 /**
  * gctl_forge_context_get_owner_repo:

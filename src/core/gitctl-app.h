@@ -79,6 +79,18 @@ GctlExecutor *
 gctl_app_get_executor(GctlApp *self);
 
 /**
+ * gctl_app_get_http_client:
+ * @self: a #GctlApp
+ *
+ * Retrieves the REST client owned by @self.
+ *
+ * Returns: (transfer none) (nullable): the #GctlHttpClient, or %NULL
+ *   if the app has not been initialized
+ */
+GctlHttpClient *
+gctl_app_get_http_client(GctlApp *self);
+
+/**
  * gctl_app_get_resolver:
  * @self: a #GctlApp
  *

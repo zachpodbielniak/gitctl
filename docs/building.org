@@ -3,14 +3,16 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-08-25T17:58:56-04:00
-#+version: 0.1.0
+#+updated: 2026-09-13T00:00:00-04:00
+#+version: 0.2.0
 
 * Prerequisites
+Fedora packages: =gcc=, =make=, =pkgconf-pkg-config=, =glib2-devel=, =json-glib-devel=, =libyaml-devel=, =libsoup3-devel=.
+
 ** Fedora / RHEL
 #+begin_src bash
 sudo dnf install gcc make pkgconf-pkg-config \
-    glib2-devel json-glib-devel libyaml-devel
+    glib2-devel json-glib-devel libyaml-devel libsoup3-devel
 #+end_src
 
 For GObject Introspection (optional):
@@ -22,7 +24,7 @@ sudo dnf install gobject-introspection-devel
 ** Ubuntu / Debian
 #+begin_src bash
 sudo apt-get install gcc make pkg-config \
-    libglib2.0-dev libjson-glib-dev libyaml-dev
+    libglib2.0-dev libjson-glib-dev libyaml-dev libsoup-3.0-dev
 #+end_src
 
 For GObject Introspection (optional):
@@ -34,7 +36,7 @@ sudo apt-get install gobject-introspection libgirepository1.0-dev
 ** Arch Linux
 #+begin_src bash
 sudo pacman -S gcc make pkgconf \
-    glib2 json-glib libyaml
+    glib2 json-glib libyaml libsoup3
 #+end_src
 
 For GObject Introspection (optional):

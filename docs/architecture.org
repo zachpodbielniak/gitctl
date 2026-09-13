@@ -3,11 +3,11 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-09-12T00:00:00-04:00
-#+version: 0.1.0
+#+updated: 2026-09-13T00:00:00-04:00
+#+version: 0.2.0
 
 * Overview
-gitctl is a kubectl-like CLI tool and GObject library for managing git repositories across multiple forges (GitHub, GitLab, Forgejo, Gitea). It provides a unified noun-verb command interface that delegates to forge-specific CLI tools (=gh=, =glab=, =fj=, =tea=).
+gitctl is a kubectl-like CLI tool and GObject library for managing git repositories across multiple forges (GitHub, GitLab, Forgejo, Gitea). It provides a unified noun-verb command interface that talks to each forge's REST API over libsoup. Local git is still used for clone, checkout, and commit.
 
 * Directory Structure
 | Path                      | Description                                              |
@@ -25,10 +25,10 @@ gitctl is a kubectl-like CLI tool and GObject library for managing git repositor
 | =src/module/=             | Module system (GctlModule base class, GctlModuleManager) |
 | =src/main.c=              | Entry point and global option parsing                    |
 | =modules/=                | Forge backend module implementations (.so)               |
-| =modules/github/=         | GitHub forge backend (uses =gh=)                         |
-| =modules/gitlab/=         | GitLab forge backend (uses =glab=)                       |
-| =modules/forgejo/=        | Forgejo forge backend (uses =fj=)                        |
-| =modules/gitea/=          | Gitea forge backend (uses =tea=)                         |
+| =modules/github/=         | GitHub forge backend (REST)                              |
+| =modules/gitlab/=         | GitLab forge backend (REST)                              |
+| =modules/forgejo/=        | Forgejo forge backend (REST)                             |
+| =modules/gitea/=          | Gitea forge backend (REST)                               |
 | =tests/=                  | GLib GTest test files                                    |
 | =docs/=                   | Documentation                                            |
 | =data/=                   | Default configuration and examples                       |
@@ -41,7 +41,8 @@ gitctl is a kubectl-like CLI tool and GObject library for managing git repositor
 #+begin_example
 GObject
 ├── GctlApp              (derivable)     -- Main application object
-├── GctlExecutor         (final)         -- Subprocess execution with dry-run
+├── GctlExecutor         (final)         -- Local git subprocesses with dry-run
+├── GctlHttpClient       (final)         -- libsoup REST client with dry-run
 ├── GctlContextResolver  (final)         -- Forge detection from git remotes
 ├── GctlConfig           (final)         -- YAML configuration loader
 ├── GctlOutputFormatter  (final)         -- Multi-format resource rendering
@@ -56,20 +57,21 @@ GInterface
 └── GctlForge            -- Interface for forge backend operations
 
 Boxed Types (GType-registered, not GObject)
-├── GctlCommandResult    -- Subprocess result (exit code, stdout, stderr)
-├── GctlForgeContext     -- Resolved forge info (type, owner, repo, URL)
+├── GctlCommandResult    -- Subprocess or HTTP result (exit code, stdout, stderr)
+├── GctlHttpRequest      -- REST method, URL, and optional JSON body
+├── GctlForgeContext     -- Resolved forge info (type, owner, repo, URL, API base)
 └── GctlResource         -- Normalized forge resource (PR, issue, repo, release)
 #+end_example
 
 * Forge Abstraction Layer
 The =GctlForge= GInterface defines the contract that all forge backends must implement:
 
-- *Identity*: =get_name()=, =get_cli_tool()=, =get_forge_type()=
+- *Identity*: =get_name()=, =get_cli_tool()= (historical name only), =get_forge_type()=
 - *Detection*: =can_handle_url()= -- returns TRUE if the forge recognizes a remote URL
-- *Availability*: =is_available()= -- checks if the CLI tool is in PATH
-- *Command building*: =build_argv()= -- constructs a subprocess argv for a given resource/verb combination
-- *Output parsing*: =parse_list_output()=, =parse_get_output()= -- parses CLI JSON into normalized =GctlResource= objects
-- *API passthrough*: =build_api_argv()= -- constructs argv for raw REST API calls
+- *Availability*: =is_available()= -- REST backends always return TRUE; missing tokens fail at request time
+- *Request building*: =build_request()= -- constructs a =GctlHttpRequest= for a resource/verb pair
+- *Output parsing*: =parse_list_output()=, =parse_get_output()= -- parses REST JSON into normalized =GctlResource= objects
+- *API passthrough*: =build_api_request()= -- constructs a request for a raw REST path
 
 Each forge backend is a =GctlModule= subclass that also implements =GctlForge=. This allows backends to be loaded dynamically from shared libraries at runtime.
 
@@ -128,8 +130,8 @@ main()
         ├── Parse verb from argv[0]
         ├── Resolve forge context (GctlContextResolver)
         ├── Find matching forge module (GctlModuleManager)
-        ├── Build argv (GctlForge.build_argv)
-        ├── Execute (GctlExecutor.run) -- or print in dry-run mode
+        ├── Build REST request (GctlForge.build_request)
+        ├── Send (GctlHttpClient.send) -- or print in dry-run mode
         ├── Parse output (GctlForge.parse_*_output)
         └── Format and print (GctlOutputFormatter)
 #+end_example
@@ -146,8 +148,18 @@ main()
 
 =--repo= uses the same rule: =gitctl -R group/sub/tools pr list= sets owner to =group/sub=.
 
+* HTTP client
+=GctlHttpClient= sends forge REST requests through libsoup.
+
+- Default timeout is 30 seconds. =0= disables the timeout.
+- Auth headers depend on forge type: GitHub =Authorization: Bearer=, GitLab =PRIVATE-TOKEN=, Forgejo/Gitea =Authorization: token=.
+- Tokens come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=.
+- =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
+- =--verbose= prints =[http] METHOD URL=.
+- HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
+
 * Executor
-=GctlExecutor= runs forge CLI subprocesses.
+=GctlExecutor= still runs local git (clone, checkout, commit).
 
 - Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=.
 - =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning.
@@ -167,5 +179,6 @@ The configuration controls:
 - Default git remote name (default: =origin=)
 - Default forge type (default: =github=)
 - Forge-to-host mappings (e.g. =github.com= -> GitHub)
-- CLI tool paths per forge (e.g. GitHub -> =gh=)
+- Optional REST API origin override per forge (=api_url=)
+- Optional API token or =token_file= per forge
 - Command aliases (e.g. =prl= -> =pr list=)

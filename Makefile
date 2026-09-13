@@ -32,13 +32,17 @@ LIB_SRCS := \
 	src/gitctl-enums.c \
 	src/core/gitctl-app.c \
 	src/core/gitctl-executor.c \
+	src/core/gitctl-http-client.c \
+	src/core/gitctl-api-util.c \
 	src/core/gitctl-context-resolver.c \
 	src/core/gitctl-config.c \
 	src/core/gitctl-output-formatter.c \
 	src/boxed/gitctl-command-result.c \
 	src/boxed/gitctl-forge-context.c \
 	src/boxed/gitctl-resource.c \
+	src/boxed/gitctl-http-request.c \
 	src/interfaces/gitctl-forge.c \
+	src/commands/gitctl-cmd-dispatch.c \
 	src/commands/gitctl-cmd-pr.c \
 	src/commands/gitctl-cmd-issue.c \
 	src/commands/gitctl-cmd-repo.c \
@@ -179,14 +183,7 @@ check-deps:
 		fi; \
 	done
 	@echo ""
-	@echo "Checking forge CLI tools..."
-	@for tool in gh glab fj tea; do \
-		if command -v $$tool >/dev/null 2>&1; then \
-			echo "  $$tool: OK ($$(command -v $$tool))"; \
-		else \
-			echo "  $$tool: not found (optional)"; \
-		fi; \
-	done
+	@echo "Forge operations use libsoup REST calls; gh/glab/fj/tea are not required."
 
 # ── Help ─────────────────────────────────────────────────────────────
 

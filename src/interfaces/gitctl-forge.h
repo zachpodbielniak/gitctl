@@ -19,6 +19,7 @@ G_BEGIN_DECLS
 /* Forward declarations — defined in boxed/ headers */
 typedef struct _GctlForgeContext  GctlForgeContext;
 typedef struct _GctlResource      GctlResource;
+typedef struct _GctlHttpRequest   GctlHttpRequest;
 
 #define GCTL_TYPE_FORGE (gctl_forge_get_type())
 
@@ -28,14 +29,14 @@ G_DECLARE_INTERFACE(GctlForge, gctl_forge, GCTL, FORGE, GObject)
  * GctlForgeInterface:
  * @parent_iface: the parent interface
  * @get_name: returns the human-readable forge name
- * @get_cli_tool: returns the CLI binary name (e.g. "gh", "glab")
+ * @get_cli_tool: historical name; unused for execution
  * @get_forge_type: returns the #GctlForgeType for this forge
  * @can_handle_url: returns %TRUE if this forge can handle @remote_url
- * @is_available: returns %TRUE if the CLI tool is found in PATH
- * @build_argv: builds a NULL-terminated argv array for the given operation
- * @parse_list_output: parses CLI JSON output into a #GPtrArray of #GctlResource
- * @parse_get_output: parses CLI JSON output into a single #GctlResource
- * @build_api_argv: builds argv for a raw API passthrough call
+ * @is_available: returns %TRUE if this backend can make REST calls
+ * @build_request: builds a REST request for the given operation
+ * @parse_list_output: parses REST JSON into a #GPtrArray of #GctlResource
+ * @parse_get_output: parses REST JSON into a single #GctlResource
+ * @build_api_request: builds a REST request for a raw API passthrough call
  *
  * The virtual function table that all forge backend implementations must
  * provide.  Each method corresponds to a public wrapper function in the
@@ -54,15 +55,15 @@ struct _GctlForgeInterface
 	gboolean          (*can_handle_url)     (GctlForge    *self,
 	                                         const gchar  *remote_url);
 
-	/* Check if the CLI tool is available in PATH */
+	/* Check if this backend can issue REST calls */
 	gboolean          (*is_available)       (GctlForge *self);
 
 	/*
-	 * Build command argv for a given operation.
+	 * Build a REST request for a given operation.
 	 * @params is a string->string GHashTable of operation parameters.
-	 * Returns a NULL-terminated argv array, or NULL + GError.
+	 * Returns a #GctlHttpRequest, or NULL + GError.
 	 */
-	gchar           **(*build_argv)         (GctlForge          *self,
+	GctlHttpRequest  *(*build_request)      (GctlForge          *self,
 	                                         GctlResourceKind    resource,
 	                                         GctlVerb            verb,
 	                                         GctlForgeContext   *context,
@@ -80,8 +81,8 @@ struct _GctlForgeInterface
 	                                         const gchar        *raw_output,
 	                                         GError            **error);
 
-	/* API passthrough — build argv for raw API call */
-	gchar           **(*build_api_argv)     (GctlForge          *self,
+	/* API passthrough — build a REST request for a raw path */
+	GctlHttpRequest  *(*build_api_request)  (GctlForge          *self,
 	                                         const gchar        *method,
 	                                         const gchar        *endpoint,
 	                                         const gchar        *body,
@@ -108,8 +109,8 @@ gctl_forge_get_name(GctlForge *self);
  * gctl_forge_get_cli_tool:
  * @self: a #GctlForge
  *
- * Returns the name of the CLI binary this forge delegates to (e.g. "gh",
- * "glab").
+ * Returns a historical CLI binary name.  gitctl talks to the REST API
+ * directly and does not spawn this tool.
  *
  * Returns: (transfer none): the CLI tool name
  */
@@ -147,8 +148,8 @@ gctl_forge_can_handle_url(
  * gctl_forge_is_available:
  * @self: a #GctlForge
  *
- * Checks whether the CLI tool required by this forge (as returned by
- * gctl_forge_get_cli_tool()) is present in the user's PATH.
+ * Checks whether this forge backend can make REST calls.  Token
+ * lookup happens at request time.
  *
  * Returns: %TRUE if the CLI tool is available
  */
@@ -156,7 +157,7 @@ gboolean
 gctl_forge_is_available(GctlForge *self);
 
 /**
- * gctl_forge_build_argv:
+ * gctl_forge_build_request:
  * @self: a #GctlForge
  * @resource: the kind of resource to operate on
  * @verb: the action to perform
@@ -164,18 +165,16 @@ gctl_forge_is_available(GctlForge *self);
  * @params: (element-type utf8 utf8) (nullable): operation-specific parameters
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Builds a NULL-terminated argument vector suitable for passing to
- * gctl_executor_run().  The returned array and its strings are owned by
- * the caller.
+ * Builds a REST request for @resource/@verb.  The caller owns the
+ * returned #GctlHttpRequest.
  *
  * If the forge implementation does not support the requested operation,
  * @error is set to %GCTL_ERROR_FORGE_UNSUPPORTED and %NULL is returned.
  *
- * Returns: (transfer full) (array zero-terminated=1) (nullable): the argv
- *     array, or %NULL on error
+ * Returns: (transfer full) (nullable): the request, or %NULL on error
  */
-gchar **
-gctl_forge_build_argv(
+GctlHttpRequest *
+gctl_forge_build_request(
 	GctlForge          *self,
 	GctlResourceKind    resource,
 	GctlVerb            verb,
@@ -191,8 +190,8 @@ gctl_forge_build_argv(
  * @raw_output: the raw JSON output from the CLI tool
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Parses the JSON output produced by a list command and returns a
- * #GPtrArray of #GctlResource instances.
+ * Parses REST JSON list output and returns a #GPtrArray of
+ * #GctlResource instances.
  *
  * Returns: (transfer full) (element-type GctlResource) (nullable): an array
  *     of resources, or %NULL on error
@@ -212,8 +211,7 @@ gctl_forge_parse_list_output(
  * @raw_output: the raw JSON output from the CLI tool
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Parses the JSON output produced by a get/view command and returns a
- * single #GctlResource.
+ * Parses REST JSON get output and returns a single #GctlResource.
  *
  * Returns: (transfer full) (nullable): the parsed resource, or %NULL on error
  */
@@ -226,7 +224,7 @@ gctl_forge_parse_get_output(
 );
 
 /**
- * gctl_forge_build_api_argv:
+ * gctl_forge_build_api_request:
  * @self: a #GctlForge
  * @method: the HTTP method (e.g. "GET", "POST")
  * @endpoint: the API endpoint path
@@ -234,17 +232,15 @@ gctl_forge_parse_get_output(
  * @context: (transfer none) (nullable): the forge context (owner, repo, host, etc.)
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Builds a NULL-terminated argument vector for a raw API passthrough
- * call to the forge's REST API.
+ * Builds a REST request for a raw API passthrough call.
  *
  * If the forge implementation does not support raw API calls, @error is
  * set to %GCTL_ERROR_FORGE_UNSUPPORTED and %NULL is returned.
  *
- * Returns: (transfer full) (array zero-terminated=1) (nullable): the argv
- *     array, or %NULL on error
+ * Returns: (transfer full) (nullable): the request, or %NULL on error
  */
-gchar **
-gctl_forge_build_api_argv(
+GctlHttpRequest *
+gctl_forge_build_api_request(
 	GctlForge          *self,
 	const gchar        *method,
 	const gchar        *endpoint,

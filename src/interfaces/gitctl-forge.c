@@ -111,7 +111,7 @@ gctl_forge_is_available(GctlForge *self)
 }
 
 /**
- * gctl_forge_build_argv:
+ * gctl_forge_build_request:
  * @self: a #GctlForge
  * @resource: the kind of resource to operate on
  * @verb: the action to perform
@@ -119,18 +119,12 @@ gctl_forge_is_available(GctlForge *self)
  * @params: (element-type utf8 utf8) (nullable): operation-specific parameters
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Builds a NULL-terminated argument vector suitable for passing to
- * gctl_executor_run().  The returned array and its strings are owned by
- * the caller.
+ * Builds a REST request for @resource/@verb.
  *
- * If the forge implementation does not support the requested operation,
- * @error is set to %GCTL_ERROR_FORGE_UNSUPPORTED and %NULL is returned.
- *
- * Returns: (transfer full) (array zero-terminated=1) (nullable): the argv
- *     array, or %NULL on error
+ * Returns: (transfer full) (nullable): the request, or %NULL on error
  */
-gchar **
-gctl_forge_build_argv(
+GctlHttpRequest *
+gctl_forge_build_request(
 	GctlForge          *self,
 	GctlResourceKind    resource,
 	GctlVerb            verb,
@@ -145,18 +139,18 @@ gctl_forge_build_argv(
 
 	iface = GCTL_FORGE_GET_IFACE(self);
 
-	if (iface->build_argv == NULL) {
+	if (iface->build_request == NULL) {
 		g_set_error(
 			error,
 			GCTL_ERROR,
 			GCTL_ERROR_FORGE_UNSUPPORTED,
-			"Forge '%s' does not support building command argv",
+			"Forge '%s' does not support REST operations",
 			gctl_forge_get_name(self)
 		);
 		return NULL;
 	}
 
-	return iface->build_argv(self, resource, verb, context, params, error);
+	return iface->build_request(self, resource, verb, context, params, error);
 }
 
 /**
@@ -215,7 +209,7 @@ gctl_forge_parse_get_output(
 }
 
 /**
- * gctl_forge_build_api_argv:
+ * gctl_forge_build_api_request:
  * @self: a #GctlForge
  * @method: the HTTP method (e.g. "GET", "POST")
  * @endpoint: the API endpoint path
@@ -223,17 +217,12 @@ gctl_forge_parse_get_output(
  * @context: (transfer none) (nullable): the forge context (owner, repo, host, etc.)
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Builds a NULL-terminated argument vector for a raw API passthrough
- * call to the forge's REST API.
+ * Builds a REST request for a raw API passthrough call.
  *
- * If the forge implementation does not support raw API calls, @error is
- * set to %GCTL_ERROR_FORGE_UNSUPPORTED and %NULL is returned.
- *
- * Returns: (transfer full) (array zero-terminated=1) (nullable): the argv
- *     array, or %NULL on error
+ * Returns: (transfer full) (nullable): the request, or %NULL on error
  */
-gchar **
-gctl_forge_build_api_argv(
+GctlHttpRequest *
+gctl_forge_build_api_request(
 	GctlForge          *self,
 	const gchar        *method,
 	const gchar        *endpoint,
@@ -249,7 +238,7 @@ gctl_forge_build_api_argv(
 
 	iface = GCTL_FORGE_GET_IFACE(self);
 
-	if (iface->build_api_argv == NULL) {
+	if (iface->build_api_request == NULL) {
 		g_set_error(
 			error,
 			GCTL_ERROR,
@@ -260,5 +249,5 @@ gctl_forge_build_api_argv(
 		return NULL;
 	}
 
-	return iface->build_api_argv(self, method, endpoint, body, context, error);
+	return iface->build_api_request(self, method, endpoint, body, context, error);
 }

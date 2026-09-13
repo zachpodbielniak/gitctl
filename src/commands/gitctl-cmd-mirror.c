@@ -462,7 +462,6 @@ cmd_mirror_add(
 		GctlForge *src_forge;
 		g_autoptr(GHashTable) get_params = NULL;
 		g_autoptr(GError) get_err = NULL;
-		gchar **get_argv;
 
 		src_forge = gctl_module_manager_find_forge(
 			module_manager, source_forge_type);
@@ -472,20 +471,13 @@ cmd_mirror_add(
 			get_params = g_hash_table_new_full(
 				g_str_hash, g_str_equal, g_free, g_free);
 
-			get_argv = gctl_forge_build_argv(
-				src_forge, GCTL_RESOURCE_KIND_REPO,
-				GCTL_VERB_GET, context,
-				get_params, &get_err);
-
-			if (get_argv != NULL)
 			{
 				g_autoptr(GctlCommandResult) get_result = NULL;
 
-				get_result = gctl_executor_run(
-					executor,
-					(const gchar * const *)get_argv,
-					&get_err);
-				g_strfreev(get_argv);
+				get_result = gctl_cmd_forge_call(
+					app, src_forge, context,
+					GCTL_RESOURCE_KIND_REPO, GCTL_VERB_GET,
+					get_params, &get_err);
 
 				if (get_result != NULL &&
 				    gctl_command_result_get_exit_code(get_result) == 0)
@@ -628,7 +620,6 @@ cmd_mirror_add(
 				g_autoptr(GError) create_error = NULL;
 				g_autoptr(GctlCommandResult) create_result = NULL;
 				const gchar *dest_cli;
-				gchar **create_argv;
 
 				dest_cli = gctl_config_get_cli_path(
 				    config, dest_forge_type);
@@ -651,19 +642,10 @@ cmd_mirror_add(
 					g_hash_table_insert(create_params,
 					    g_strdup("public"), g_strdup("true"));
 
-				create_argv = gctl_forge_build_argv(
-				    dest_forge, GCTL_RESOURCE_KIND_REPO,
-				    GCTL_VERB_CREATE, dest_context,
+				create_result = gctl_cmd_forge_call(
+				    app, dest_forge, dest_context,
+				    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE,
 				    create_params, &create_error);
-
-				if (create_argv != NULL)
-				{
-					create_result = gctl_executor_run(
-					    executor,
-					    (const gchar * const *)create_argv,
-					    &create_error);
-					g_strfreev(create_argv);
-				}
 
 				/*
 				 * Ensure visibility matches --public/--private.
@@ -672,7 +654,7 @@ cmd_mirror_add(
 				 */
 				if (opt_private || opt_public)
 					gctl_cmd_ensure_repo_visibility(
-					    dest_forge, dest_context, executor,
+					    dest_forge, dest_context, gctl_app_get_http_client(app),
 					    dest_forge_type, opt_private,
 					    gctl_app_get_verbose(app));
 			}

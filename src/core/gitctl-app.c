@@ -13,6 +13,7 @@
 typedef struct _GctlAppPrivate
 {
 	GctlExecutor        *executor;
+	GctlHttpClient      *http_client;
 	GctlContextResolver *resolver;
 	GctlConfig          *config;
 	GctlOutputFormatter *formatter;
@@ -127,6 +128,7 @@ gctl_app_dispose(GObject *object)
 	g_clear_object(&priv->formatter);
 	g_clear_object(&priv->resolver);
 	g_clear_object(&priv->config);
+	g_clear_object(&priv->http_client);
 	g_clear_object(&priv->executor);
 
 	G_OBJECT_CLASS(gctl_app_parent_class)->dispose(object);
@@ -268,6 +270,7 @@ gctl_app_init(GctlApp *self)
 	priv = gctl_app_get_instance_private(self);
 
 	priv->executor       = NULL;
+	priv->http_client    = NULL;
 	priv->resolver       = NULL;
 	priv->config         = NULL;
 	priv->formatter      = NULL;
@@ -344,10 +347,14 @@ gctl_app_initialize(
 	if (!gctl_config_load_default(priv->config, error))
 		return FALSE;
 
-	/* 2. Executor (subprocess runner) */
+	/* 2. Executor (local git subprocesses) and REST client */
 	priv->executor = gctl_executor_new();
 	gctl_executor_set_dry_run(priv->executor, priv->dry_run);
 	gctl_executor_set_verbose(priv->executor, priv->verbose);
+
+	priv->http_client = gctl_http_client_new(priv->config);
+	gctl_http_client_set_dry_run(priv->http_client, priv->dry_run);
+	gctl_http_client_set_verbose(priv->http_client, priv->verbose);
 
 	/* 3. Context resolver (forge detection) */
 	priv->resolver = gctl_context_resolver_new(priv->config);
@@ -413,6 +420,17 @@ gctl_app_get_executor(GctlApp *self)
 
 	priv = gctl_app_get_instance_private(self);
 	return priv->executor;
+}
+
+GctlHttpClient *
+gctl_app_get_http_client(GctlApp *self)
+{
+	GctlAppPrivate *priv;
+
+	g_return_val_if_fail(GCTL_IS_APP(self), NULL);
+
+	priv = gctl_app_get_instance_private(self);
+	return priv->http_client;
 }
 
 /**
@@ -539,9 +557,11 @@ gctl_app_set_dry_run(
 
 	priv->dry_run = dry_run;
 
-	/* Keep the executor in sync */
+	/* Keep the executor and HTTP client in sync */
 	if (priv->executor != NULL)
 		gctl_executor_set_dry_run(priv->executor, dry_run);
+	if (priv->http_client != NULL)
+		gctl_http_client_set_dry_run(priv->http_client, dry_run);
 
 	g_object_notify_by_pspec(G_OBJECT(self), props[PROP_DRY_RUN]);
 }
@@ -643,6 +663,8 @@ gctl_app_set_verbose(
 
 	if (priv->executor != NULL)
 		gctl_executor_set_verbose(priv->executor, verbose);
+	if (priv->http_client != NULL)
+		gctl_http_client_set_verbose(priv->http_client, verbose);
 
 	g_object_notify_by_pspec(G_OBJECT(self), props[PROP_VERBOSE]);
 }

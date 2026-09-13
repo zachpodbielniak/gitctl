@@ -3,17 +3,18 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-08-25T17:58:55-04:00
-#+version: 0.1.0
+#+updated: 2026-09-13T00:00:00-04:00
+#+version: 0.2.0
 
 A kubectl-like CLI tool and library for managing git repositories across forges (GitHub, GitLab, Forgejo, Gitea).
 
 * Features
-- Unified interface across GitHub (=gh=), GitLab (=glab=), Forgejo (=fj=), and Gitea (=tea=)
+- Unified interface across GitHub, GitLab, Forgejo, and Gitea REST APIs (no =gh=/=glab=/=fj=/=tea=)
 - Auto-detects forge from git remote URL
-- =--dry-run= mode shows commands without executing
+- =--dry-run= mode prints the HTTP method and URL without sending the request
 - Multiple output formats: table, JSON, YAML, CSV
 - Extensible module system for forge backends
+- Tokens from config (=token= / =token_file=) or =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=
 
 * Quick Start
 #+begin_src bash

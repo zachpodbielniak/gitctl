@@ -35,13 +35,15 @@ GQuark gctl_error_quark (void);
  * @GCTL_ERROR_MODULE_SYMBOL: Missing entry point symbol in module.
  * @GCTL_ERROR_MODULE_TYPE: Module type does not implement required interface.
  * @GCTL_ERROR_MODULE_REGISTER: Module registration failed.
- * @GCTL_ERROR_FORGE_UNAVAILABLE: Forge CLI tool not found in PATH.
+ * @GCTL_ERROR_FORGE_UNAVAILABLE: Forge API is not reachable or not configured.
  * @GCTL_ERROR_FORGE_UNSUPPORTED: Operation not supported by this forge.
  * @GCTL_ERROR_FORGE_DETECT: Could not auto-detect forge type.
  * @GCTL_ERROR_EXECUTOR_SPAWN: Failed to spawn subprocess.
  * @GCTL_ERROR_EXECUTOR_TIMEOUT: Subprocess timed out.
  * @GCTL_ERROR_EXECUTOR_FAILED: Subprocess exited with non-zero status.
- * @GCTL_ERROR_PARSE_OUTPUT: Failed to parse forge CLI output.
+ * @GCTL_ERROR_PARSE_OUTPUT: Failed to parse forge API output.
+ * @GCTL_ERROR_HTTP: HTTP transport failure.
+ * @GCTL_ERROR_AUTH: Missing or rejected API token.
  * @GCTL_ERROR_INVALID_ARGS: Invalid command-line arguments.
  * @GCTL_ERROR_NO_REPO: Not inside a git repository.
  * @GCTL_ERROR_NO_REMOTE: No git remote configured.
@@ -67,6 +69,8 @@ typedef enum
     GCTL_ERROR_INVALID_ARGS,
     GCTL_ERROR_NO_REPO,
     GCTL_ERROR_NO_REMOTE,
+    GCTL_ERROR_HTTP,
+    GCTL_ERROR_AUTH,
 } GctlError;
 
 G_END_DECLS
