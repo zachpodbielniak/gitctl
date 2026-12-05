@@ -54,72 +54,167 @@ apply_timeout(GctlHttpClient *self)
 }
 
 /**
- * lookup_token:
+ * lookup_forge_token:
  * @self: a #GctlHttpClient
  * @forge_type: forge whose token to resolve
+ * @out_source: (out): where the token came from, for messages
  *
- * Resolves a bearer/private token from config, then well-known
- * environment variables.  Never logs the value.
+ * Resolves the forge-level token: config `token` / `token_file`, then
+ * well-known environment variables.  Never logs the value.
+ *
+ * Returns: (transfer none) (nullable): the token, or %NULL
+ */
+static const gchar *
+lookup_forge_token(
+	GctlHttpClient  *self,
+	GctlForgeType    forge_type,
+	const gchar    **out_source
+){
+	const gchar *token;
+	const gchar *env[3];
+	guint i;
+
+	*out_source = "none";
+
+	if (self->config != NULL) {
+		token = gctl_config_get_token(self->config, forge_type);
+		if (token != NULL && token[0] != '\0') {
+			*out_source = "forge config token";
+			return token;
+		}
+	}
+
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:
+		env[0] = "GITCTL_GITHUB_TOKEN";
+		env[1] = "GITHUB_TOKEN";
+		env[2] = "GH_TOKEN";
+		break;
+	case GCTL_FORGE_TYPE_GITLAB:
+		env[0] = "GITCTL_GITLAB_TOKEN";
+		env[1] = "GITLAB_TOKEN";
+		env[2] = "GLAB_TOKEN";
+		break;
+	case GCTL_FORGE_TYPE_FORGEJO:
+		env[0] = "GITCTL_FORGEJO_TOKEN";
+		env[1] = "FORGEJO_TOKEN";
+		env[2] = "GITEA_TOKEN";
+		break;
+	case GCTL_FORGE_TYPE_GITEA:
+		env[0] = "GITCTL_GITEA_TOKEN";
+		env[1] = "GITEA_TOKEN";
+		env[2] = NULL;
+		break;
+	default:
+		env[0] = NULL;
+		env[1] = NULL;
+		env[2] = NULL;
+		break;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(env); i++) {
+		if (env[i] == NULL)
+			continue;
+		token = g_getenv(env[i]);
+		if (token != NULL && token[0] != '\0') {
+			*out_source = env[i];
+			return token;
+		}
+	}
+
+	return NULL;
+}
+
+/**
+ * lookup_token:
+ * @self: a #GctlHttpClient
+ * @forge_type: forge that owns the request
+ * @url: the request URL
+ * @out_source: (out): where the token came from, for messages
+ * @out_withheld: (out): %TRUE when a forge-level token exists but
+ *     does not belong to the origin of @url
+ *
+ * Picks the credential for the origin @url points at.  The token of
+ * the matching `hosts` entry wins.  The forge-level token (config,
+ * then environment) is used only for origins the forge-level config
+ * serves (see gctl_config_url_takes_forge_token()).  Any other origin
+ * gets no token.  Never logs the value.
  *
  * Returns: (transfer none) (nullable): the token, or %NULL
  */
 static const gchar *
 lookup_token(
-	GctlHttpClient *self,
-	GctlForgeType   forge_type
+	GctlHttpClient  *self,
+	GctlForgeType    forge_type,
+	const gchar     *url,
+	const gchar    **out_source,
+	gboolean        *out_withheld
 ){
+	g_autoptr(GctlConfig) fallback = NULL;
+	GctlConfig *config;
 	const gchar *token;
-	const gchar *env1;
-	const gchar *env2;
-	const gchar *env3;
+	const gchar *forge_source;
 
-	if (self->config != NULL) {
-		token = gctl_config_get_token(self->config, forge_type);
-		if (token != NULL && token[0] != '\0')
-			return token;
+	*out_source = "none";
+	*out_withheld = FALSE;
+
+	config = self->config;
+	if (config == NULL) {
+		/* Built-in hosts only, so env tokens still reach them. */
+		fallback = gctl_config_new();
+		config = fallback;
 	}
 
-	switch (forge_type) {
-	case GCTL_FORGE_TYPE_GITHUB:
-		env1 = "GITCTL_GITHUB_TOKEN";
-		env2 = "GITHUB_TOKEN";
-		env3 = "GH_TOKEN";
-		break;
-	case GCTL_FORGE_TYPE_GITLAB:
-		env1 = "GITCTL_GITLAB_TOKEN";
-		env2 = "GITLAB_TOKEN";
-		env3 = "GLAB_TOKEN";
-		break;
-	case GCTL_FORGE_TYPE_FORGEJO:
-		env1 = "GITCTL_FORGEJO_TOKEN";
-		env2 = "FORGEJO_TOKEN";
-		env3 = "GITEA_TOKEN";
-		break;
-	case GCTL_FORGE_TYPE_GITEA:
-		env1 = "GITCTL_GITEA_TOKEN";
-		env2 = "GITEA_TOKEN";
-		env3 = NULL;
-		break;
-	default:
-		env1 = NULL;
-		env2 = NULL;
-		env3 = NULL;
-		break;
+	token = gctl_config_get_host_token_for_url(config, forge_type, url);
+	if (token != NULL && token[0] != '\0') {
+		*out_source = "host entry token";
+		return token;
 	}
 
-	token = (env1 != NULL) ? g_getenv(env1) : NULL;
-	if (token != NULL && token[0] != '\0')
-		return token;
+	if (gctl_config_url_takes_forge_token(config, forge_type, url))
+		return lookup_forge_token(self, forge_type, out_source);
 
-	token = (env2 != NULL) ? g_getenv(env2) : NULL;
-	if (token != NULL && token[0] != '\0')
-		return token;
-
-	token = (env3 != NULL) ? g_getenv(env3) : NULL;
-	if (token != NULL && token[0] != '\0')
-		return token;
-
+	*out_withheld =
+		lookup_forge_token(self, forge_type, &forge_source) != NULL;
 	return NULL;
+}
+
+/**
+ * note_withheld:
+ * @forge_type: forge that owns the request
+ * @url: the request URL
+ *
+ * Tells the user once per process why a request to @url carries no
+ * token, and which config key to set for it.
+ */
+static void
+note_withheld(
+	GctlForgeType  forge_type,
+	const gchar   *url
+){
+	static gboolean noted = FALSE;
+	g_autoptr(GUri) uri = NULL;
+	const gchar *host;
+
+	if (noted)
+		return;
+	noted = TRUE;
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	host = (uri != NULL && g_uri_get_host(uri) != NULL)
+		? g_uri_get_host(uri)
+		: url;
+
+	g_printerr(
+		"note: sending no token to %s: it is not a configured %s "
+		"host, so the forges.%s token is not used for it. To "
+		"authenticate, add it under forges.%s.hosts as "
+		"{ host: %s, token_file: PATH }.\n",
+		host,
+		gctl_forge_type_to_string(forge_type),
+		gctl_forge_type_to_string(forge_type),
+		gctl_forge_type_to_string(forge_type),
+		host);
 }
 
 /**
@@ -326,6 +421,8 @@ gctl_http_client_send(
 	const gchar *url;
 	const gchar *body;
 	const gchar *token;
+	const gchar *token_source;
+	gboolean withheld;
 	gchar *argv[4];
 	gchar *stdout_text;
 	gchar *stderr_text;
@@ -344,10 +441,18 @@ gctl_http_client_send(
 	argv[1] = (gchar *)url;
 	argv[2] = NULL;
 
+	token = lookup_token(self, forge_type, url, &token_source, &withheld);
+
 	if (self->verbose || self->dry_run) {
 		g_printerr("%s %s %s\n",
 			self->dry_run ? "[dry-run]" : "[http]",
 			method, url);
+		/* The source of the token is printed, never its value. */
+		g_printerr("%s auth: %s%s\n",
+			self->dry_run ? "[dry-run]" : "[http]",
+			token_source,
+			withheld ? " (forge token withheld: not a configured host)"
+			         : "");
 		if (body != NULL && body[0] != '\0' && self->verbose)
 			g_printerr("[http] body: %s\n", body);
 	}
@@ -378,7 +483,8 @@ gctl_http_client_send(
 		g_bytes_unref(bytes);
 	}
 
-	token = lookup_token(self, forge_type);
+	if (withheld)
+		note_withheld(forge_type, url);
 	apply_auth(msg, forge_type, token);
 
 	timer = g_timer_new();

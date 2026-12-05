@@ -31,6 +31,8 @@ struct _GctlConfig
 	GHashTable       *token_files;   /* gchar* forge key -> gchar* path */
 	GHashTable       *api_urls;      /* gchar* forge key -> gchar* API origin */
 	GHashTable       *host_api_urls; /* gchar* hostname -> gchar* API origin */
+	GHashTable       *host_tokens;   /* gchar* hostname -> gchar* token */
+	GHashTable       *host_token_files; /* gchar* hostname -> gchar* path */
 };
 
 G_DEFINE_TYPE(GctlConfig, gctl_config, G_TYPE_OBJECT)
@@ -315,18 +317,27 @@ apply_forges_override(
 		for (j = 0; j < n_hosts; j++) {
 			const gchar *host;
 			const gchar *host_api_url;
+			const gchar *host_token;
+			const gchar *host_token_file;
 			YamlMapping *host_map;
 
 			/*
 			 * An entry is either a hostname or a mapping
-			 * { host: NAME, api_url: ORIGIN }.
+			 * { host: NAME, api_url: ORIGIN, token: T,
+			 *   token_file: PATH }.
 			 */
 			host_api_url = NULL;
+			host_token = NULL;
+			host_token_file = NULL;
 			host_map = yaml_sequence_get_mapping_element(hosts_seq, j);
 			if (host_map != NULL) {
 				host = yaml_mapping_get_string_member(host_map, "host");
 				host_api_url = yaml_mapping_get_string_member(
 					host_map, "api_url");
+				host_token = yaml_mapping_get_string_member(
+					host_map, "token");
+				host_token_file = yaml_mapping_get_string_member(
+					host_map, "token_file");
 				if (host == NULL)
 					g_warning("gitctl: forges.%s.hosts entry %u "
 					          "has no 'host', skipping",
@@ -343,6 +354,17 @@ apply_forges_override(
 						self->host_api_urls,
 						g_strdup(trimmed),
 						g_strdup(host_api_url));
+				if (host_token != NULL && host_token[0] != '\0')
+					g_hash_table_insert(
+						self->host_tokens,
+						g_strdup(trimmed),
+						g_strdup(host_token));
+				if (host_token_file != NULL &&
+				    host_token_file[0] != '\0')
+					g_hash_table_insert(
+						self->host_token_files,
+						g_strdup(trimmed),
+						g_strdup(host_token_file));
 
 				g_hash_table_insert(
 					self->forge_hosts,
@@ -431,6 +453,8 @@ gctl_config_finalize(GObject *object)
 	g_clear_pointer(&self->token_files, g_hash_table_unref);
 	g_clear_pointer(&self->api_urls, g_hash_table_unref);
 	g_clear_pointer(&self->host_api_urls, g_hash_table_unref);
+	g_clear_pointer(&self->host_tokens, g_hash_table_unref);
+	g_clear_pointer(&self->host_token_files, g_hash_table_unref);
 
 	G_OBJECT_CLASS(gctl_config_parent_class)->finalize(object);
 }
@@ -467,6 +491,10 @@ gctl_config_init(GctlConfig *self)
 	                                            g_free, g_free);
 	self->host_api_urls = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, g_free);
+	self->host_tokens   = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                            g_free, g_free);
+	self->host_token_files = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                               g_free, g_free);
 
 	populate_defaults(self);
 }
@@ -852,6 +880,214 @@ gctl_config_get_token(
 	}
 
 	return NULL;
+}
+
+/*
+ * url_origin:
+ * @url: (nullable): an absolute URL
+ *
+ * Returns the origin of @url as "scheme://host:port" with scheme and
+ * host lower-cased and the port made explicit, so origins compare
+ * with strcmp.
+ *
+ * Returns: (transfer full) (nullable): the origin, or %NULL
+ */
+static gchar *
+url_origin(const gchar *url)
+{
+	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *scheme = NULL;
+	g_autofree gchar *host = NULL;
+	gint port;
+
+	if (url == NULL || url[0] == '\0')
+		return NULL;
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (uri == NULL || g_uri_get_host(uri) == NULL)
+		return NULL;
+
+	scheme = g_ascii_strdown(g_uri_get_scheme(uri), -1);
+	host = g_ascii_strdown(g_uri_get_host(uri), -1);
+	port = g_uri_get_port(uri);
+	if (port < 0)
+		port = (g_strcmp0(scheme, "http") == 0) ? 80 : 443;
+
+	return g_strdup_printf("%s://%s:%d", scheme, host, port);
+}
+
+/*
+ * host_api_origin:
+ * @self: a #GctlConfig
+ * @forge_type: forge of @host
+ * @host: a configured hostname
+ *
+ * Returns: (transfer full) (nullable): the origin requests for @host
+ *     go to: its own api_url, else the origin derived from @host
+ */
+static gchar *
+host_api_origin(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	const gchar *own;
+	g_autofree gchar *derived = NULL;
+
+	own = (const gchar *)g_hash_table_lookup(self->host_api_urls, host);
+	if (own != NULL)
+		return url_origin(own);
+
+	derived = gctl_api_default_base(forge_type, host);
+	return url_origin(derived);
+}
+
+/**
+ * gctl_config_get_host_token_for_url:
+ * @self: a #GctlConfig
+ * @forge_type: forge that owns the request
+ * @url: the request URL
+ *
+ * Returns the `token` (or the contents of `token_file`) of the
+ * `forges.<forge>.hosts` entry whose API origin is the origin of
+ * @url.  The API origin of an entry is its `api_url`, or the origin
+ * derived from its `host`.
+ *
+ * Returns: (transfer none) (nullable): the token, or %NULL
+ */
+const gchar *
+gctl_config_get_host_token_for_url(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *url
+){
+	g_autofree gchar *want = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	want = url_origin(url);
+	if (want == NULL)
+		return NULL;
+
+	g_hash_table_iter_init(&iter, self->forge_hosts);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		const gchar *host;
+		const gchar *token;
+		const gchar *path;
+		g_autofree gchar *have = NULL;
+
+		host = (const gchar *)key;
+		if ((GctlForgeType)GPOINTER_TO_INT(value) != forge_type)
+			continue;
+		if (!g_hash_table_contains(self->host_tokens, host) &&
+		    !g_hash_table_contains(self->host_token_files, host))
+			continue;
+
+		have = host_api_origin(self, forge_type, host);
+		if (g_strcmp0(have, want) != 0)
+			continue;
+
+		token = (const gchar *)g_hash_table_lookup(
+			self->host_tokens, host);
+		if (token != NULL)
+			return token;
+
+		path = (const gchar *)g_hash_table_lookup(
+			self->host_token_files, host);
+		if (path != NULL) {
+			gchar *loaded;
+
+			loaded = read_token_file(path);
+			if (loaded != NULL) {
+				g_hash_table_insert(self->host_tokens,
+				                    g_strdup(host), loaded);
+				return loaded;
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/**
+ * gctl_config_url_takes_forge_token:
+ * @self: a #GctlConfig
+ * @forge_type: forge that owns the request
+ * @url: the request URL
+ *
+ * Says whether a forge-level credential (`forges.<forge>.token`,
+ * `token_file`, or the forge's token environment variables) may be
+ * sent to @url.  It may when the origin of @url is one the forge-level
+ * config serves: the forge-level `api_url`, the API origin of a host
+ * the config assigns to @forge_type without an `api_url` of its own
+ * (`hosts`, `default_host`, `ssh_host`), or the forge's built-in
+ * origin used when there is no remote.  Any other origin, including a
+ * host entry with its own `api_url`, does not get it.
+ *
+ * Returns: %TRUE if the forge-level credential may go to @url
+ */
+gboolean
+gctl_config_url_takes_forge_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *url
+){
+	g_autofree gchar *want = NULL;
+	g_autofree gchar *have = NULL;
+	g_autofree gchar *base = NULL;
+	const gchar *named[2];
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint i;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
+
+	want = url_origin(url);
+	if (want == NULL)
+		return FALSE;
+
+	have = url_origin(gctl_config_get_api_url(self, forge_type));
+	if (g_strcmp0(have, want) == 0)
+		return TRUE;
+	g_clear_pointer(&have, g_free);
+
+	base = gctl_api_default_base(forge_type, NULL);
+	have = url_origin(base);
+	if (g_strcmp0(have, want) == 0)
+		return TRUE;
+	g_clear_pointer(&have, g_free);
+
+	g_hash_table_iter_init(&iter, self->forge_hosts);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		if ((GctlForgeType)GPOINTER_TO_INT(value) != forge_type)
+			continue;
+		if (g_hash_table_contains(self->host_api_urls, key))
+			continue;
+
+		have = host_api_origin(self, forge_type, (const gchar *)key);
+		if (g_strcmp0(have, want) == 0)
+			return TRUE;
+		g_clear_pointer(&have, g_free);
+	}
+
+	named[0] = gctl_config_get_default_host(self, forge_type);
+	named[1] = gctl_config_get_ssh_host(self, forge_type);
+	for (i = 0; i < G_N_ELEMENTS(named); i++) {
+		if (named[i] == NULL ||
+		    g_hash_table_contains(self->host_api_urls, named[i]))
+			continue;
+
+		have = host_api_origin(self, forge_type, named[i]);
+		if (g_strcmp0(have, want) == 0)
+			return TRUE;
+		g_clear_pointer(&have, g_free);
+	}
+
+	return FALSE;
 }
 
 /**
