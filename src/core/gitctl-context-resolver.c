@@ -180,15 +180,25 @@ parse_https_url(
 
 /*
  * parse_ssh_url:
- * @url: an SSH git remote URL
+ * @url: an scp-style git remote
  * @out_host: (out) (transfer full): the hostname
  * @out_owner: (out) (transfer full): the repository owner
  * @out_repo: (out) (transfer full): the repository name
  * @error: return location for a #GError
  *
- * Parses URLs of the form:
+ * Parses scp-style remotes, with or without a user:
  *   git@github.com:owner/repo.git
- *   git@github.com:owner/repo
+ *   github.com:owner/repo
+ *   ssh-alias:owner/repo.git
+ *   user@[::1]:owner/repo
+ *
+ * The test follows git's own (url_is_local_not_ssh() and
+ * parse_connect_url() in connect.c): the string is scp-style when it
+ * has a ':' and no '/' comes before the first ':'.  Otherwise it is a
+ * local path, and so is a DOS drive prefix such as "C:\x" or "C:/x".
+ * A bracketed host ("[host]:path") may contain ':'.  The user part
+ * before the last '@' of the host is optional and is dropped.  An
+ * empty host is rejected.
  *
  * Returns: %TRUE on success
  */
@@ -200,29 +210,69 @@ parse_ssh_url(
 	gchar       **out_repo,
 	GError      **error
 ){
-	const gchar *at_sign;
+	const gchar *host_start;
+	const gchar *host_end;
 	const gchar *colon;
+	const gchar *slash;
+	const gchar *at_sign;
+	const gchar *p;
 	g_auto(GStrv) parts = NULL;
 	gchar *owner = NULL;
 	gchar *repo_name = NULL;
 
-	/* Find the '@' and ':' that delimit host and path */
-	at_sign = strchr(url, '@');
-	if (at_sign == NULL) {
+	/* A DOS drive prefix ("C:\..." or "C:/...") is a local path */
+	if (g_ascii_isalpha(url[0]) && url[1] == ':' &&
+	    (url[2] == '\\' || url[2] == '/'))
+	{
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL missing '@': %s", url);
+		            "Remote is a local path, not a URL: %s", url);
 		return FALSE;
 	}
 
-	colon = strchr(at_sign + 1, ':');
-	if (colon == NULL) {
+	/*
+	 * Find the user (optional) and the start of the host.  The user
+	 * ends at the last '@' before the host/path ':'; a bracketed
+	 * host starts right after it.
+	 */
+	host_start = url;
+	at_sign = NULL;
+	for (p = url; *p != '\0' && *p != ':' && *p != '/'; p++) {
+		if (*p == '@')
+			at_sign = p;
+	}
+	if (at_sign != NULL)
+		host_start = at_sign + 1;
+
+	if (*host_start == '[') {
+		/* "[host]:path": the host may contain ':' */
+		host_end = strchr(host_start, ']');
+		if (host_end == NULL || host_end[1] != ':') {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+			            "SSH URL has an unclosed '[' host: %s", url);
+			return FALSE;
+		}
+		colon = host_end + 1;
+		host_start++;
+	} else {
+		colon = strchr(host_start, ':');
+		host_end = colon;
+	}
+
+	/* git: no ':' or a '/' before the first ':' means a local path */
+	slash = strchr(url, '/');
+	if (colon == NULL || (slash != NULL && slash < colon)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL missing ':' after host: %s", url);
+		            "Remote is a local path, not a URL: %s", url);
 		return FALSE;
 	}
 
-	/* Extract host: between '@' and ':' */
-	*out_host = g_strndup(at_sign + 1, (gsize)(colon - at_sign - 1));
+	if (host_end == host_start) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "SSH URL has an empty host: %s", url);
+		return FALSE;
+	}
+
+	*out_host = g_strndup(host_start, (gsize)(host_end - host_start));
 
 	/* Extract path after ':' and split on '/' */
 	parts = g_strsplit(colon + 1, "/", 0);
@@ -336,7 +386,8 @@ parse_remote_url(
 		return parse_ssh_scheme_url(url, out_host, out_owner, out_repo, error);
 	}
 
-	if (g_str_has_prefix(url, "git@") || strchr(url, ':') != NULL) {
+	/* scp-style "[user@]host:path"; parse_ssh_url rejects local paths */
+	if (strchr(url, ':') != NULL) {
 		return parse_ssh_url(url, out_host, out_owner, out_repo, error);
 	}
 

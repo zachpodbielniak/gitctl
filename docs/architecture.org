@@ -145,6 +145,9 @@ main()
 | =https://gitlab.com/group/sub/tools.git= | group/sub | tools |
 | =git@codeberg.org:group/sub/tools.git= | group/sub | tools |
 | =ssh://git@host:2222/group/sub/tools.git= | group/sub | tools |
+| =my-ssh-alias:group/sub/tools.git= | group/sub | tools |
+
+scp-style remotes follow git's rule: a string with a =:= and no =/= before the first =:= is =[user@]host:path=, so the user is optional and =host= may be an ssh alias (match it to a forge by listing it in =hosts= or setting it as =ssh_host=). A =/= before the first =:= (=./x:y=, =/abs/path:x=), a DOS drive prefix (=C:\x=, =C:/x=) or an empty host is rejected as not a remote. A bracketed host (=[::1]:owner/repo=) may contain =:=.
 
 =--repo= uses the same rule: =gitctl -R group/sub/tools pr list= sets owner to =group/sub=.
 
