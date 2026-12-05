@@ -19,7 +19,12 @@ forges:
   forgejo:
     hosts:
       - codeberg.org
+      # A host entry can also carry its own API origin:
+      # - host: git.example.com
+      #   api_url: https://git.example.com/api/v1
     # ssh_host: git-ssh.example.com  # when SSH host differs from HTTPS
+    # api_url applies only to the hosts listed for this forge (and its
+    # default_host / ssh_host); any other host uses its own https origin.
     # api_url: https://codeberg.org/api/v1
   gitea:
     hosts: []

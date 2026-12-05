@@ -179,6 +179,40 @@ The configuration controls:
 - Default git remote name (default: =origin=)
 - Default forge type (default: =github=)
 - Forge-to-host mappings (e.g. =github.com= -> GitHub)
-- Optional REST API origin override per forge (=api_url=)
+- Optional REST API origin override per host or per forge (=api_url=, see below)
 - Optional API token or =token_file= per forge
 - Command aliases (e.g. =prl= -> =pr list=)
+
+** REST API origin
+Without any =api_url= the origin is derived from the remote host
+(=https://HOST/api/v1= for Forgejo/Gitea, =https://HOST/api/v4= for
+GitLab, =https://api.github.com= or =https://HOST/api/v3= for GitHub).
+
+An entry under =forges.<name>.hosts= is either a hostname or a mapping
+with =host= and an optional =api_url=.  The origin for a remote is
+chosen in this order:
+
+1. The =api_url= of the remote host's own =hosts= entry.
+2. The forge-level =forges.<name>.api_url=, but only when the remote
+   host belongs to that forge in the config (listed in =hosts=, or its
+   =default_host= / =ssh_host=), or there is no remote.
+3. The origin derived from the remote host.
+
+So a remote on a host the config does not list (used with =--forge=)
+talks to its own https origin, never to another server's =api_url=.
+With =--forge=, the remote host is kept unless it is listed for a
+different forge or is this forge's =ssh_host=; then =default_host= is
+used.
+
+#+begin_src yaml
+forges:
+  forgejo:
+    hosts:
+      - git.example.com
+      - example-ssh              # ssh alias, no https origin
+      - host: git.other.example
+        api_url: https://git.other.example/api/v1
+    default_host: git.example.com
+    ssh_host: example-ssh
+    api_url: https://git.example.com/api/v1   # for the hosts above
+#+end_src

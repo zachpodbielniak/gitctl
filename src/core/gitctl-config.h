@@ -205,6 +205,26 @@ gctl_config_get_api_url(
 );
 
 /**
+ * gctl_config_get_api_url_for_host:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType the remote resolved to
+ * @host: (nullable): the remote host
+ *
+ * Returns the REST API origin for @host: the `api_url` of its own
+ * `hosts` entry if it has one, else the forge-level `api_url` when
+ * @host belongs to @forge_type in this config (or is %NULL), else
+ * %NULL so the host's own https origin is used.
+ *
+ * Returns: (transfer none) (nullable): the API origin, or %NULL
+ */
+const gchar *
+gctl_config_get_api_url_for_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
  * gctl_config_get_token:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType to look up

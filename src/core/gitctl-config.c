@@ -30,6 +30,7 @@ struct _GctlConfig
 	GHashTable       *tokens;        /* gchar* forge key -> gchar* token */
 	GHashTable       *token_files;   /* gchar* forge key -> gchar* path */
 	GHashTable       *api_urls;      /* gchar* forge key -> gchar* API origin */
+	GHashTable       *host_api_urls; /* gchar* hostname -> gchar* API origin */
 };
 
 G_DEFINE_TYPE(GctlConfig, gctl_config, G_TYPE_OBJECT)
@@ -313,10 +314,35 @@ apply_forges_override(
 		n_hosts = yaml_sequence_get_length(hosts_seq);
 		for (j = 0; j < n_hosts; j++) {
 			const gchar *host;
+			const gchar *host_api_url;
+			YamlMapping *host_map;
 
-			host = yaml_sequence_get_string_element(hosts_seq, j);
+			/*
+			 * An entry is either a hostname or a mapping
+			 * { host: NAME, api_url: ORIGIN }.
+			 */
+			host_api_url = NULL;
+			host_map = yaml_sequence_get_mapping_element(hosts_seq, j);
+			if (host_map != NULL) {
+				host = yaml_mapping_get_string_member(host_map, "host");
+				host_api_url = yaml_mapping_get_string_member(
+					host_map, "api_url");
+				if (host == NULL)
+					g_warning("gitctl: forges.%s.hosts entry %u "
+					          "has no 'host', skipping",
+					          forge_name, j);
+			} else {
+				host = yaml_sequence_get_string_element(hosts_seq, j);
+			}
+
 			if (host != NULL) {
 				g_autofree gchar *trimmed = g_strstrip(g_strdup(host));
+
+				if (host_api_url != NULL && host_api_url[0] != '\0')
+					g_hash_table_insert(
+						self->host_api_urls,
+						g_strdup(trimmed),
+						g_strdup(host_api_url));
 
 				g_hash_table_insert(
 					self->forge_hosts,
@@ -404,6 +430,7 @@ gctl_config_finalize(GObject *object)
 	g_clear_pointer(&self->tokens, g_hash_table_unref);
 	g_clear_pointer(&self->token_files, g_hash_table_unref);
 	g_clear_pointer(&self->api_urls, g_hash_table_unref);
+	g_clear_pointer(&self->host_api_urls, g_hash_table_unref);
 
 	G_OBJECT_CLASS(gctl_config_parent_class)->finalize(object);
 }
@@ -437,6 +464,8 @@ gctl_config_init(GctlConfig *self)
 	self->token_files   = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, g_free);
 	self->api_urls      = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                            g_free, g_free);
+	self->host_api_urls = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, g_free);
 
 	populate_defaults(self);
@@ -698,6 +727,60 @@ gctl_config_get_api_url(
 
 	return (const gchar *)g_hash_table_lookup(
 		self->api_urls, forge_type_key(forge_type));
+}
+
+/**
+ * gctl_config_get_api_url_for_host:
+ * @self: a #GctlConfig
+ * @forge_type: forge the remote was resolved to
+ * @host: (nullable): the remote host
+ *
+ * Returns the REST API origin to use for @host.  A host entry that
+ * carries its own `api_url` wins.  The forge-level `api_url` applies
+ * only to hosts this config assigns to @forge_type (its `hosts`,
+ * `default_host` and `ssh_host`) or when there is no host at all.
+ * Any other host gets %NULL, so its own https origin is used.
+ *
+ * Returns: (transfer none) (nullable): the API origin
+ */
+const gchar *
+gctl_config_get_api_url_for_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	const gchar *forge_api_url;
+	gpointer     value;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	if (host != NULL && host[0] != '\0' &&
+	    g_hash_table_lookup_extended(self->forge_hosts, host, NULL, &value) &&
+	    (GctlForgeType)GPOINTER_TO_INT(value) == forge_type)
+	{
+		const gchar *host_api_url;
+
+		host_api_url = (const gchar *)g_hash_table_lookup(
+			self->host_api_urls, host);
+		if (host_api_url != NULL)
+			return host_api_url;
+	}
+
+	forge_api_url = gctl_config_get_api_url(self, forge_type);
+	if (forge_api_url == NULL)
+		return NULL;
+
+	if (host == NULL || host[0] == '\0')
+		return forge_api_url;
+
+	if (gctl_config_get_forge_for_host(self, host) == forge_type)
+		return forge_api_url;
+
+	if (g_strcmp0(host, gctl_config_get_default_host(self, forge_type)) == 0 ||
+	    g_strcmp0(host, gctl_config_get_ssh_host(self, forge_type)) == 0)
+		return forge_api_url;
+
+	return NULL;
 }
 
 /**

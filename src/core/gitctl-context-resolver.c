@@ -437,21 +437,38 @@ gctl_context_resolver_resolve(
 		forge_type = self->forced_forge;
 
 		/*
-		 * When the forge is forced, always use the config's default
-		 * host for that forge type.  The git remote may point to a
-		 * different forge (e.g. origin is on GitLab but the user
-		 * said --forge forgejo).  If there's no URL at all, also
-		 * clear any pending error.
+		 * When the forge is forced, the remote host is kept if
+		 * the config does not tie it to something else: an
+		 * unlisted host (e.g. a Forgejo instance the config does
+		 * not know) or a host listed for this forge.  The
+		 * config's default host is used when there is no remote,
+		 * when the remote host is listed for another forge
+		 * (origin on GitLab but --forge forgejo), or when it is
+		 * this forge's ssh_host alias.  If there's no URL at all,
+		 * also clear any pending error.
 		 */
 		{
 			const gchar *default_host;
+			GctlForgeType host_forge;
+			gboolean keep_host;
 
 			if (url == NULL)
 				g_clear_error(error);
 
+			keep_host = FALSE;
+			if (url != NULL && host != NULL) {
+				host_forge = gctl_config_get_forge_for_host(
+					self->config, host);
+				keep_host =
+					host_forge == GCTL_FORGE_TYPE_UNKNOWN ||
+					(host_forge == forge_type &&
+					 g_strcmp0(host, gctl_config_get_ssh_host(
+						self->config, forge_type)) != 0);
+			}
+
 			default_host = gctl_config_get_default_host(
 				self->config, forge_type);
-			if (default_host != NULL) {
+			if (!keep_host && default_host != NULL) {
 				g_free(host);
 				host = g_strdup(default_host);
 			}
@@ -511,7 +528,8 @@ gctl_context_resolver_resolve(
 	{
 		const gchar *api_url;
 
-		api_url = gctl_config_get_api_url(self->config, forge_type);
+		api_url = gctl_config_get_api_url_for_host(
+			self->config, forge_type, host);
 		if (api_url != NULL)
 			gctl_forge_context_set_api_base(ctx, api_url);
 	}
