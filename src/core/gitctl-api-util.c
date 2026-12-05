@@ -594,7 +594,6 @@ parse_resource(
 
 	if (kind == GCTL_RESOURCE_KIND_MIRROR) {
 		const gchar *err;
-		gboolean flag;
 
 		gctl_resource_set_extra(res, "direction", "push");
 

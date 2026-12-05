@@ -63,9 +63,13 @@ $(OUTDIR)/$(LIB_SHARED_FULL): $(LIB_OBJS) $(DEP_OBJS)
 	cd $(OUTDIR) && ln -sf $(LIB_SHARED_MAJOR) $(LIB_SHARED)
 
 # ── Executable (statically links libgitctl + deps) ───────────────────
+# --whole-archive keeps every libgitctl member, not only those main.c
+# reaches, so the symbols forge modules use are exported to them.
 
 $(OUTDIR)/gitctl: $(MAIN_OBJ) $(OUTDIR)/$(LIB_STATIC)
-	$(CC) -o $@ $(MAIN_OBJ) $(OUTDIR)/$(LIB_STATIC) $(LDFLAGS)
+	$(CC) -o $@ $(MAIN_OBJ) \
+		-Wl,--whole-archive $(OUTDIR)/$(LIB_STATIC) -Wl,--no-whole-archive \
+		$(LDFLAGS)
 
 # ── GIR generation ───────────────────────────────────────────────────
 
