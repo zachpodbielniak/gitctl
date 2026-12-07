@@ -194,8 +194,11 @@ Without any =api_url= the origin is derived from the remote host
 GitLab, =https://api.github.com= or =https://HOST/api/v3= for GitHub).
 
 An entry under =forges.<name>.hosts= is either a hostname or a mapping
-with =host= and an optional =api_url=.  The origin for a remote is
-chosen in this order:
+with =host= and an optional =api_url=.  When the =hosts= key is present
+it replaces the built-in hosts for that forge (=github.com=,
+=gitlab.com=, =codeberg.org=).  Other forges are left alone.  List a
+built-in host again to keep it.  With no =hosts= key the built-in hosts
+stay.  The origin for a remote is chosen in this order:
 
 1. The =api_url= of the remote host's own =hosts= entry.
 2. The forge-level =forges.<name>.api_url=, but only when the remote
@@ -239,8 +242,10 @@ origin (scheme, host and port) of each request URL:
    is one the forge-level config serves: the forge-level =api_url=, the
    origin of a host the config assigns to that forge (=hosts=,
    =default_host=, =ssh_host=) that has no =api_url= of its own, or the
-   forge's built-in origin used when there is no remote (=api.github.com=,
-   =gitlab.com=, =codeberg.org=, =gitea.com=).
+   forge's built-in origin (=api.github.com=, =gitlab.com=,
+   =codeberg.org=, =gitea.com=) while that host is still mapped to the
+   forge.  After a =hosts= list drops =codeberg.org=, a Forgejo token
+   is not sent there.
 3. Otherwise no token.
 
 The environment variables are forge-level credentials.  They follow
@@ -248,13 +253,14 @@ rule 2, not the forge type alone: =FORGEJO_TOKEN= set for your own
 server is not sent to another Forgejo host.  A =hosts= entry with its
 own =api_url= is a different server, so it does not inherit the
 forge-level token or the environment token either; give it its own
-=token= / =token_file=.
+=token= / =token_file=.  A =token_file= of =~/path= is read from the
+home directory (a leading =~/= only; =~user= is not expanded).
 
 When a forge-level token exists but the request origin does not take
 it, the request is sent without auth and gitctl prints, once:
 
 #+begin_example
-note: sending no token to git.other.example: it is not a configured forgejo host, so the forges.forgejo token is not used for it. To authenticate, add it under forges.forgejo.hosts as { host: git.other.example, token_file: PATH }.
+note: sending no token to git.other.example: the forges.forgejo token is not used for this origin. To authenticate, set token or token_file on its forges.forgejo.hosts entry ({ host: git.other.example, token_file: PATH }).
 #+end_example
 
 gitctl sends the request instead of failing because reads of public

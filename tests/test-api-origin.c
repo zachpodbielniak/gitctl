@@ -246,6 +246,22 @@ test_forced_forge_other_forge_host(void)
 	                "https://git.ours.example/api/v1/repos/someone/thing/pulls");
 }
 
+/*
+ * codeberg.org is a built-in Forgejo host.  A hosts list that does
+ * not mention it must not send that remote to the forge-level api_url.
+ */
+static void
+test_builtin_codeberg_keeps_own_origin(void)
+{
+	g_autofree gchar *url = NULL;
+
+	url = pr_list_url(LEGACY_CONFIG,
+	                  "https://codeberg.org/someone/thing.git",
+	                  GCTL_FORGE_TYPE_FORGEJO);
+	g_assert_cmpstr(url, ==,
+	                "https://codeberg.org/api/v1/repos/someone/thing/pulls");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -266,6 +282,8 @@ main(int argc, char *argv[])
 	                test_legacy_config_parses);
 	g_test_add_func("/api-origin/forced-forge-other-forge-host",
 	                test_forced_forge_other_forge_host);
+	g_test_add_func("/api-origin/builtin-codeberg-keeps-own-origin",
+	                test_builtin_codeberg_keeps_own_origin);
 
 	return g_test_run();
 }

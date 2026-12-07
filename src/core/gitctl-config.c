@@ -187,14 +187,54 @@ apply_scalar_overrides(
 }
 
 /*
+ * drop_hosts_for_forge:
+ * @self: a #GctlConfig
+ * @ft: the forge whose hosts to drop
+ *
+ * Removes every host currently mapped to @ft, and that host's
+ * per-host api_url and token.  A "hosts" list in the config replaces
+ * the built-in hosts for that forge (so codeberg.org does not keep a
+ * private Forgejo api_url).  Other forges are left as they are.
+ */
+static void
+drop_hosts_for_forge(
+	GctlConfig    *self,
+	GctlForgeType  ft
+){
+	g_autoptr(GPtrArray) names = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint i;
+
+	names = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, self->forge_hosts);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		if ((GctlForgeType)GPOINTER_TO_INT(value) == ft)
+			g_ptr_array_add(names, key);
+	}
+
+	for (i = 0; i < names->len; i++) {
+		const gchar *host;
+
+		host = (const gchar *)g_ptr_array_index(names, i);
+		g_hash_table_remove(self->host_api_urls, host);
+		g_hash_table_remove(self->host_tokens, host);
+		g_hash_table_remove(self->host_token_files, host);
+		g_hash_table_remove(self->forge_hosts, host);
+	}
+}
+
+/*
  * apply_forges_override:
  * @self: a #GctlConfig
  * @root_map: the root #YamlMapping from the config file
  *
  * Reads the optional "forges" mapping.  For each forge entry the
  * function:
- *   - Looks up "hosts" (a sequence of strings) and inserts each
- *     hostname into the forge_hosts hash table.
+ *   - Looks up "hosts" (a sequence of strings or mappings).  When
+ *     the key is present it replaces the built-in hosts for that
+ *     forge, then inserts each hostname into the forge_hosts table.
  *   - Looks up "cli" (a string) and inserts/replaces the entry in
  *     the cli_paths hash table.
  *
@@ -313,7 +353,16 @@ apply_forges_override(
 		if (hosts_seq == NULL)
 			continue;
 
+		/* Replace built-in hosts for this forge, not append to them. */
+		drop_hosts_for_forge(self, ft);
+
 		n_hosts = yaml_sequence_get_length(hosts_seq);
+		if (n_hosts == 0 &&
+		    !yaml_mapping_has_member(forge_map, "default_host"))
+		{
+			g_hash_table_remove(self->default_hosts,
+			                    forge_type_key(ft));
+		}
 		for (j = 0; j < n_hosts; j++) {
 			const gchar *host;
 			const gchar *host_api_url;
@@ -827,10 +876,21 @@ read_token_file(const gchar *path)
 	if (path == NULL || path[0] == '\0')
 		return NULL;
 
-	if (path[0] == '~')
-		expanded = g_build_filename(g_get_home_dir(), path + 1, NULL);
-	else
+	/*
+	 * "~/path" is home-relative.  path+1 of "~/" is "/path", which
+	 * g_build_filename treats as absolute and the home is dropped,
+	 * so skip the "~/" and join the rest as a relative component.
+	 * A bare "~" is the home directory.  "~user" is left as written.
+	 */
+	if (path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
+		if (path[1] == '\0')
+			expanded = g_strdup(g_get_home_dir());
+		else
+			expanded = g_build_filename(g_get_home_dir(),
+			                            path + 2, NULL);
+	} else {
 		expanded = g_strdup(path);
+	}
 
 	if (!g_file_get_contents(expanded, &contents, &len, NULL))
 		return NULL;
@@ -1024,8 +1084,11 @@ gctl_config_get_host_token_for_url(
  * config serves: the forge-level `api_url`, the API origin of a host
  * the config assigns to @forge_type without an `api_url` of its own
  * (`hosts`, `default_host`, `ssh_host`), or the forge's built-in
- * origin used when there is no remote.  Any other origin, including a
- * host entry with its own `api_url`, does not get it.
+ * origin while that host is still mapped to the forge.  A `hosts`
+ * list replaces the built-in hosts, so a private token is not sent
+ * to codeberg.org (or github.com, gitlab.com, gitea.com) after that
+ * host was dropped.  Any other origin, including a host entry with
+ * its own `api_url`, does not get it.
  *
  * Returns: %TRUE if the forge-level credential may go to @url
  */
@@ -1055,11 +1118,38 @@ gctl_config_url_takes_forge_token(
 		return TRUE;
 	g_clear_pointer(&have, g_free);
 
-	base = gctl_api_default_base(forge_type, NULL);
-	have = url_origin(base);
-	if (g_strcmp0(have, want) == 0)
-		return TRUE;
-	g_clear_pointer(&have, g_free);
+	/*
+	 * The forge's built-in origin (api.github.com, gitlab.com,
+	 * codeberg.org, gitea.com) takes the token only while that
+	 * host is still mapped to the forge and has no api_url of its
+	 * own.  A hosts list that drops codeberg.org must not send a
+	 * private Forgejo token there.  gctl_api_default_base() with
+	 * no host is that origin; the host name below is what the
+	 * config table stores.
+	 */
+	{
+		const gchar *builtin;
+
+		switch (forge_type) {
+		case GCTL_FORGE_TYPE_GITHUB:  builtin = "github.com";  break;
+		case GCTL_FORGE_TYPE_GITLAB:  builtin = "gitlab.com";  break;
+		case GCTL_FORGE_TYPE_FORGEJO: builtin = "codeberg.org"; break;
+		case GCTL_FORGE_TYPE_GITEA:   builtin = "gitea.com";   break;
+		default:                      builtin = NULL;         break;
+		}
+
+		if (builtin != NULL &&
+		    gctl_config_get_forge_for_host(self, builtin) == forge_type &&
+		    !g_hash_table_contains(self->host_api_urls, builtin))
+		{
+			base = gctl_api_default_base(forge_type, NULL);
+			have = url_origin(base);
+			if (g_strcmp0(have, want) == 0)
+				return TRUE;
+			g_clear_pointer(&have, g_free);
+			g_clear_pointer(&base, g_free);
+		}
+	}
 
 	g_hash_table_iter_init(&iter, self->forge_hosts);
 	while (g_hash_table_iter_next(&iter, &key, &value)) {

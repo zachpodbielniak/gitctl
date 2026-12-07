@@ -251,7 +251,9 @@ gctl_config_get_host_token_for_url(
  *
  * Says whether the forge-level credential (config `token` /
  * `token_file` or the forge's token environment variables) may be
- * sent to @url: only to origins the forge-level config serves.
+ * sent to @url: only to origins the forge-level config serves.  A
+ * `hosts` list replaces that forge's built-in hosts, so the built-in
+ * origin stops taking the token once its host is no longer mapped.
  *
  * Returns: %TRUE if it may
  */

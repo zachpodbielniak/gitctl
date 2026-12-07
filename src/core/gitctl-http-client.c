@@ -205,13 +205,17 @@ note_withheld(
 		? g_uri_get_host(uri)
 		: url;
 
+	/*
+	 * Covers an unlisted host and a listed host whose own api_url
+	 * does not inherit the forge-level token.  Neither is "this
+	 * origin takes the forge token".
+	 */
 	g_printerr(
-		"note: sending no token to %s: it is not a configured %s "
-		"host, so the forges.%s token is not used for it. To "
-		"authenticate, add it under forges.%s.hosts as "
-		"{ host: %s, token_file: PATH }.\n",
+		"note: sending no token to %s: the forges.%s token is not "
+		"used for this origin. To authenticate, set token or "
+		"token_file on its forges.%s.hosts entry "
+		"({ host: %s, token_file: PATH }).\n",
 		host,
-		gctl_forge_type_to_string(forge_type),
 		gctl_forge_type_to_string(forge_type),
 		gctl_forge_type_to_string(forge_type),
 		host);
