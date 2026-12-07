@@ -205,6 +205,66 @@ gctl_config_get_api_url(
 );
 
 /**
+ * gctl_config_get_api_url_for_host:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType the remote resolved to
+ * @host: (nullable): the remote host
+ *
+ * Returns the REST API origin for @host: the `api_url` of its own
+ * `hosts` entry if it has one, else the forge-level `api_url` when
+ * @host belongs to @forge_type in this config (or is %NULL), else
+ * %NULL so the host's own https origin is used.
+ *
+ * Returns: (transfer none) (nullable): the API origin, or %NULL
+ */
+const gchar *
+gctl_config_get_api_url_for_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
+ * gctl_config_get_host_token_for_url:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType that owns the request
+ * @url: the request URL
+ *
+ * Returns the `token` / `token_file` of the `forges.<forge>.hosts`
+ * entry whose API origin (its `api_url`, else derived from `host`)
+ * is the origin of @url.
+ *
+ * Returns: (transfer none) (nullable): the token, or %NULL
+ */
+const gchar *
+gctl_config_get_host_token_for_url(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *url
+);
+
+/**
+ * gctl_config_url_takes_forge_token:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType that owns the request
+ * @url: the request URL
+ *
+ * Says whether the forge-level credential (config `token` /
+ * `token_file` or the forge's token environment variables) may be
+ * sent to @url: only to origins the forge-level config serves.  A
+ * `hosts` list replaces that forge's built-in hosts, so the built-in
+ * origin stops taking the token once its host is no longer mapped.
+ *
+ * Returns: %TRUE if it may
+ */
+gboolean
+gctl_config_url_takes_forge_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *url
+);
+
+/**
  * gctl_config_get_token:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType to look up

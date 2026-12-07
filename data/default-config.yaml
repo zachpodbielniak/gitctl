@@ -19,8 +19,22 @@ forges:
   forgejo:
     hosts:
       - codeberg.org
+      # A host entry can also carry its own API origin and token:
+      # - host: git.example.com
+      #   api_url: https://git.example.com/api/v1
+      #   token_file: ~/.config/gitctl/example.token   # or token: ...
     # ssh_host: git-ssh.example.com  # when SSH host differs from HTTPS
+    # api_url applies only to the hosts listed for this forge (and its
+    # default_host / ssh_host); any other host uses its own https origin.
     # api_url: https://codeberg.org/api/v1
+    # token_file: ~/.config/gitctl/forgejo.token
+    # A hosts list replaces the built-in hosts for this forge.  Re-list
+    # codeberg.org to keep it.  The forge-level token (and
+    # GITCTL_FORGEJO_TOKEN, FORGEJO_TOKEN, GITEA_TOKEN) is sent only to
+    # the origins of the hosts above that have no api_url of their own,
+    # to api_url, and to codeberg.org while it is still a forgejo host.
+    # Any other host gets no token unless its hosts entry has a token
+    # or token_file.  token_file may be "~/path".
   gitea:
     hosts: []
 

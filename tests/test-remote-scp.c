@@ -1,0 +1,263 @@
+/*
+ * test-remote-scp.c - Tests for scp-style remotes without a user
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * git accepts "host:path" as an scp-style ssh remote when no '/'
+ * comes before the first ':'.  Each test writes a config.yaml, makes
+ * a temporary git repo whose origin is the given string and resolves
+ * the forge context from it.
+ */
+
+#define GCTL_COMPILATION
+#include <gitctl.h>
+
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+/* The ssh alias is our forge's ssh_host and is listed in its hosts. */
+#define ALIAS_CONFIG \
+	"forges:\n" \
+	"  forgejo:\n" \
+	"    hosts:\n" \
+	"      - git.ours.example\n" \
+	"      - ours-alias\n" \
+	"    default_host: git.ours.example\n" \
+	"    ssh_host: ours-alias\n" \
+	"    api_url: https://git.ours.example/api/v1\n"
+
+typedef struct {
+	gchar *tmpdir;
+	gchar *config_path;
+	gchar *git_dir;
+} Fixture;
+
+static void
+run_git(const gchar *dir, const gchar *a, const gchar *b,
+        const gchar *c, const gchar *d)
+{
+	g_autoptr(GSubprocess) proc = NULL;
+	g_autoptr(GError) err = NULL;
+
+	proc = g_subprocess_new(
+		G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+		G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+		&err, "git", "-C", dir, a, b, c, d, NULL);
+	g_assert_no_error(err);
+	g_assert_true(g_subprocess_wait_check(proc, NULL, NULL));
+}
+
+static void
+fixture_setup(Fixture *fx, const gchar *remote)
+{
+	g_autoptr(GError) err = NULL;
+
+	fx->tmpdir = g_dir_make_tmp("gitctl-remote-scp-XXXXXX", &err);
+	g_assert_no_error(err);
+
+	fx->config_path = g_build_filename(fx->tmpdir, "config.yaml", NULL);
+	g_file_set_contents(fx->config_path, ALIAS_CONFIG, -1, &err);
+	g_assert_no_error(err);
+
+	run_git(fx->tmpdir, "init", "-q", NULL, NULL);
+	run_git(fx->tmpdir, "remote", "add", "origin", remote);
+	fx->git_dir = g_build_filename(fx->tmpdir, ".git", NULL);
+}
+
+static void
+fixture_teardown(Fixture *fx)
+{
+	g_autofree gchar *cmd = NULL;
+
+	cmd = g_strdup_printf("rm -rf '%s'", fx->tmpdir);
+	g_spawn_command_line_sync(cmd, NULL, NULL, NULL, NULL);
+	g_free(fx->tmpdir);
+	g_free(fx->config_path);
+	g_free(fx->git_dir);
+}
+
+/*
+ * resolve_remote:
+ * @remote: the origin URL
+ * @forced: forge to force, or %GCTL_FORGE_TYPE_UNKNOWN
+ * @out_config: (out) (transfer full): the loaded config
+ * @error: return location for the resolver's error
+ *
+ * Returns: (transfer full) (nullable): the resolved context
+ */
+static GctlForgeContext *
+resolve_remote(
+	const gchar    *remote,
+	GctlForgeType   forced,
+	GctlConfig    **out_config,
+	GError        **error
+){
+	Fixture fx;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	g_autoptr(GError) load_err = NULL;
+	GctlConfig *config;
+	GctlForgeContext *ctx;
+
+	fixture_setup(&fx, remote);
+
+	config = gctl_config_new();
+	g_assert_true(gctl_config_load(config, fx.config_path, &load_err));
+	g_assert_no_error(load_err);
+
+	resolver = gctl_context_resolver_new(config);
+	if (forced != GCTL_FORGE_TYPE_UNKNOWN)
+		gctl_context_resolver_set_forced_forge(resolver, forced);
+
+	g_setenv("GIT_DIR", fx.git_dir, TRUE);
+	ctx = gctl_context_resolver_resolve(resolver, "origin", error);
+	g_unsetenv("GIT_DIR");
+
+	fixture_teardown(&fx);
+	*out_config = config;
+	return ctx;
+}
+
+static gchar *
+pr_list_url(GctlForgeContext *ctx)
+{
+	g_autoptr(GctlHttpRequest) req = NULL;
+
+	req = gctl_api_make_request(GCTL_FORGE_TYPE_FORGEJO, ctx, "GET",
+	                            "/repos/{owner}/{repo}/pulls", NULL, NULL);
+	return g_strdup(gctl_http_request_get_url(req));
+}
+
+/*
+ * "alias:owner/repo[.git]" parses like "git@alias:owner/repo", maps to
+ * the forge whose ssh_host is the alias and talks to its API origin.
+ */
+static void
+check_bare_alias(const gchar *remote, GctlForgeType forced)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *url = NULL;
+
+	ctx = resolve_remote(remote, forced, &config, &err);
+	g_assert_no_error(err);
+	g_assert_nonnull(ctx);
+
+	g_assert_cmpstr(ctx->owner, ==, "acme");
+	g_assert_cmpstr(ctx->repo_name, ==, "widget");
+	g_assert_cmpint(ctx->forge_type, ==, GCTL_FORGE_TYPE_FORGEJO);
+
+	/* The host is the alias, which is this forge's ssh_host. */
+	g_assert_cmpstr(gctl_config_get_ssh_host(config,
+	                GCTL_FORGE_TYPE_FORGEJO), ==, "ours-alias");
+	g_assert_cmpint(gctl_config_get_forge_for_host(config, "ours-alias"),
+	                ==, GCTL_FORGE_TYPE_FORGEJO);
+	if (forced == GCTL_FORGE_TYPE_UNKNOWN)
+		g_assert_cmpstr(ctx->host, ==, "ours-alias");
+	else
+		g_assert_cmpstr(ctx->host, ==, "git.ours.example");
+
+	url = pr_list_url(ctx);
+	g_assert_cmpstr(url, ==,
+	                "https://git.ours.example/api/v1/repos/acme/widget/pulls");
+}
+
+static void
+test_bare_alias_with_git_suffix(void)
+{
+	check_bare_alias("ours-alias:acme/widget.git", GCTL_FORGE_TYPE_UNKNOWN);
+	check_bare_alias("ours-alias:acme/widget.git", GCTL_FORGE_TYPE_FORGEJO);
+}
+
+static void
+test_bare_alias_without_git_suffix(void)
+{
+	check_bare_alias("ours-alias:acme/widget", GCTL_FORGE_TYPE_UNKNOWN);
+	check_bare_alias("ours-alias:acme/widget", GCTL_FORGE_TYPE_FORGEJO);
+}
+
+/* The user part stays optional; with one the result is the same. */
+static void
+test_alias_with_user(void)
+{
+	check_bare_alias("git@ours-alias:acme/widget.git",
+	                 GCTL_FORGE_TYPE_UNKNOWN);
+}
+
+/* Strings git treats as local paths or that have no host. */
+static void
+check_rejected(const gchar *remote)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) err = NULL;
+
+	ctx = resolve_remote(remote, GCTL_FORGE_TYPE_UNKNOWN, &config, &err);
+	g_assert_null(ctx);
+	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
+	g_test_message("%s -> %s", remote, err->message);
+
+	/* --forge must not turn a local path into a remote either. */
+	g_clear_error(&err);
+	g_clear_object(&config);
+	ctx = resolve_remote(remote, GCTL_FORGE_TYPE_FORGEJO, &config, &err);
+	g_assert_null(ctx);
+	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
+}
+
+static void
+test_local_relative_path(void)
+{
+	check_rejected("./x:y");
+	check_rejected("./dir:owner/repo");
+	check_rejected("sub/dir:owner/repo");
+}
+
+static void
+test_local_absolute_path(void)
+{
+	check_rejected("/abs/path");
+	check_rejected("/abs/path:owner/repo");
+}
+
+static void
+test_windows_drive(void)
+{
+	check_rejected("C:\\x\\owner\\repo");
+	check_rejected("C:/x/owner/repo");
+}
+
+static void
+test_empty_host(void)
+{
+	check_rejected(":owner/repo");
+	check_rejected("git@:owner/repo");
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_test_init(&argc, &argv, NULL);
+
+	/* Keep the user's environment out of the resolver. */
+	g_unsetenv("GITCTL_HOST_FORGEJO");
+
+	g_test_add_func("/remote-scp/bare-alias-with-git-suffix",
+	                test_bare_alias_with_git_suffix);
+	g_test_add_func("/remote-scp/bare-alias-without-git-suffix",
+	                test_bare_alias_without_git_suffix);
+	g_test_add_func("/remote-scp/alias-with-user",
+	                test_alias_with_user);
+	g_test_add_func("/remote-scp/rejects-local-relative-path",
+	                test_local_relative_path);
+	g_test_add_func("/remote-scp/rejects-local-absolute-path",
+	                test_local_absolute_path);
+	g_test_add_func("/remote-scp/rejects-windows-drive",
+	                test_windows_drive);
+	g_test_add_func("/remote-scp/rejects-empty-host",
+	                test_empty_host);
+
+	return g_test_run();
+}

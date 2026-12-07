@@ -372,6 +372,27 @@ gctl_api_default_base(
 
 /* ── JSON node helpers ────────────────────────────────────────────── */
 
+/*
+ * json_member_is_set:
+ *
+ * Returns: %TRUE when @member is present and not JSON null.  Forgejo
+ *     and Gitea send nullable members as null rather than leaving
+ *     them out, so presence alone says nothing.
+ */
+static gboolean
+json_member_is_set(
+	JsonObject   *obj,
+	const gchar  *member
+){
+	JsonNode *node;
+
+	if (obj == NULL)
+		return FALSE;
+
+	node = json_object_get_member(obj, member);
+	return node != NULL && !JSON_NODE_HOLDS_NULL(node);
+}
+
 static const gchar *
 json_string_member(
 	JsonObject   *obj,
@@ -582,7 +603,7 @@ parse_resource(
 		gctl_resource_set_extra(res, "mirror_id", val);
 	}
 
-	if (json_object_has_member(obj, "id")) {
+	if (json_member_is_set(obj, "id")) {
 		g_autofree gchar *id_str = NULL;
 
 		id_str = g_strdup_printf("%" G_GINT64_FORMAT,
@@ -594,7 +615,6 @@ parse_resource(
 
 	if (kind == GCTL_RESOURCE_KIND_MIRROR) {
 		const gchar *err;
-		gboolean flag;
 
 		gctl_resource_set_extra(res, "direction", "push");
 
@@ -700,10 +720,17 @@ unwrap_array(JsonNode *root)
 	return NULL;
 }
 
+/*
+ * is_pr_issue:
+ *
+ * An issues endpoint entry is a pull request when it carries a
+ * non-null "pull_request".  GitHub leaves the member out of plain
+ * issues; Forgejo and Gitea send "pull_request": null on them.
+ */
 static gboolean
-is_github_pr_issue(JsonObject *obj)
+is_pr_issue(JsonObject *obj)
 {
-	return json_object_has_member(obj, "pull_request");
+	return json_member_is_set(obj, "pull_request");
 }
 
 /**
@@ -714,9 +741,10 @@ is_github_pr_issue(JsonObject *obj)
  * @error: (nullable): error location
  *
  * Parses a JSON array or a wrapped object into resources.  Empty or
- * non-JSON output yields an empty array.  GitHub's issues endpoint
- * also returns pull requests; those entries are dropped when @kind
- * is %GCTL_RESOURCE_KIND_ISSUE.
+ * non-JSON output yields an empty array.  The GitHub, Forgejo and
+ * Gitea issues endpoints also return pull requests; entries with a
+ * non-null "pull_request" are dropped when @kind is
+ * %GCTL_RESOURCE_KIND_ISSUE.
  *
  * Returns: (transfer full) (element-type GctlResource) (nullable): array
  */
@@ -784,7 +812,7 @@ gctl_api_parse_list(
 
 		if (kind == GCTL_RESOURCE_KIND_ISSUE &&
 		    dialect != GCTL_API_DIALECT_GITLAB &&
-		    is_github_pr_issue(obj))
+		    is_pr_issue(obj))
 			continue;
 
 		res = parse_resource(obj, kind, dialect);

@@ -180,15 +180,25 @@ parse_https_url(
 
 /*
  * parse_ssh_url:
- * @url: an SSH git remote URL
+ * @url: an scp-style git remote
  * @out_host: (out) (transfer full): the hostname
  * @out_owner: (out) (transfer full): the repository owner
  * @out_repo: (out) (transfer full): the repository name
  * @error: return location for a #GError
  *
- * Parses URLs of the form:
+ * Parses scp-style remotes, with or without a user:
  *   git@github.com:owner/repo.git
- *   git@github.com:owner/repo
+ *   github.com:owner/repo
+ *   ssh-alias:owner/repo.git
+ *   user@[::1]:owner/repo
+ *
+ * The test follows git's own (url_is_local_not_ssh() and
+ * parse_connect_url() in connect.c): the string is scp-style when it
+ * has a ':' and no '/' comes before the first ':'.  Otherwise it is a
+ * local path, and so is a DOS drive prefix such as "C:\x" or "C:/x".
+ * A bracketed host ("[host]:path") may contain ':'.  The user part
+ * before the last '@' of the host is optional and is dropped.  An
+ * empty host is rejected.
  *
  * Returns: %TRUE on success
  */
@@ -200,29 +210,69 @@ parse_ssh_url(
 	gchar       **out_repo,
 	GError      **error
 ){
-	const gchar *at_sign;
+	const gchar *host_start;
+	const gchar *host_end;
 	const gchar *colon;
+	const gchar *slash;
+	const gchar *at_sign;
+	const gchar *p;
 	g_auto(GStrv) parts = NULL;
 	gchar *owner = NULL;
 	gchar *repo_name = NULL;
 
-	/* Find the '@' and ':' that delimit host and path */
-	at_sign = strchr(url, '@');
-	if (at_sign == NULL) {
+	/* A DOS drive prefix ("C:\..." or "C:/...") is a local path */
+	if (g_ascii_isalpha(url[0]) && url[1] == ':' &&
+	    (url[2] == '\\' || url[2] == '/'))
+	{
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL missing '@': %s", url);
+		            "Remote is a local path, not a URL: %s", url);
 		return FALSE;
 	}
 
-	colon = strchr(at_sign + 1, ':');
-	if (colon == NULL) {
+	/*
+	 * Find the user (optional) and the start of the host.  The user
+	 * ends at the last '@' before the host/path ':'; a bracketed
+	 * host starts right after it.
+	 */
+	host_start = url;
+	at_sign = NULL;
+	for (p = url; *p != '\0' && *p != ':' && *p != '/'; p++) {
+		if (*p == '@')
+			at_sign = p;
+	}
+	if (at_sign != NULL)
+		host_start = at_sign + 1;
+
+	if (*host_start == '[') {
+		/* "[host]:path": the host may contain ':' */
+		host_end = strchr(host_start, ']');
+		if (host_end == NULL || host_end[1] != ':') {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+			            "SSH URL has an unclosed '[' host: %s", url);
+			return FALSE;
+		}
+		colon = host_end + 1;
+		host_start++;
+	} else {
+		colon = strchr(host_start, ':');
+		host_end = colon;
+	}
+
+	/* git: no ':' or a '/' before the first ':' means a local path */
+	slash = strchr(url, '/');
+	if (colon == NULL || (slash != NULL && slash < colon)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL missing ':' after host: %s", url);
+		            "Remote is a local path, not a URL: %s", url);
 		return FALSE;
 	}
 
-	/* Extract host: between '@' and ':' */
-	*out_host = g_strndup(at_sign + 1, (gsize)(colon - at_sign - 1));
+	if (host_end == host_start) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "SSH URL has an empty host: %s", url);
+		return FALSE;
+	}
+
+	*out_host = g_strndup(host_start, (gsize)(host_end - host_start));
 
 	/* Extract path after ':' and split on '/' */
 	parts = g_strsplit(colon + 1, "/", 0);
@@ -336,7 +386,8 @@ parse_remote_url(
 		return parse_ssh_scheme_url(url, out_host, out_owner, out_repo, error);
 	}
 
-	if (g_str_has_prefix(url, "git@") || strchr(url, ':') != NULL) {
+	/* scp-style "[user@]host:path"; parse_ssh_url rejects local paths */
+	if (strchr(url, ':') != NULL) {
 		return parse_ssh_url(url, out_host, out_owner, out_repo, error);
 	}
 
@@ -437,21 +488,38 @@ gctl_context_resolver_resolve(
 		forge_type = self->forced_forge;
 
 		/*
-		 * When the forge is forced, always use the config's default
-		 * host for that forge type.  The git remote may point to a
-		 * different forge (e.g. origin is on GitLab but the user
-		 * said --forge forgejo).  If there's no URL at all, also
-		 * clear any pending error.
+		 * When the forge is forced, the remote host is kept if
+		 * the config does not tie it to something else: an
+		 * unlisted host (e.g. a Forgejo instance the config does
+		 * not know) or a host listed for this forge.  The
+		 * config's default host is used when there is no remote,
+		 * when the remote host is listed for another forge
+		 * (origin on GitLab but --forge forgejo), or when it is
+		 * this forge's ssh_host alias.  If there's no URL at all,
+		 * also clear any pending error.
 		 */
 		{
 			const gchar *default_host;
+			GctlForgeType host_forge;
+			gboolean keep_host;
 
 			if (url == NULL)
 				g_clear_error(error);
 
+			keep_host = FALSE;
+			if (url != NULL && host != NULL) {
+				host_forge = gctl_config_get_forge_for_host(
+					self->config, host);
+				keep_host =
+					host_forge == GCTL_FORGE_TYPE_UNKNOWN ||
+					(host_forge == forge_type &&
+					 g_strcmp0(host, gctl_config_get_ssh_host(
+						self->config, forge_type)) != 0);
+			}
+
 			default_host = gctl_config_get_default_host(
 				self->config, forge_type);
-			if (default_host != NULL) {
+			if (!keep_host && default_host != NULL) {
 				g_free(host);
 				host = g_strdup(default_host);
 			}
@@ -511,7 +579,8 @@ gctl_context_resolver_resolve(
 	{
 		const gchar *api_url;
 
-		api_url = gctl_config_get_api_url(self->config, forge_type);
+		api_url = gctl_config_get_api_url_for_host(
+			self->config, forge_type, host);
 		if (api_url != NULL)
 			gctl_forge_context_set_api_base(ctx, api_url);
 	}

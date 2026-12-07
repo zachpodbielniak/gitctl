@@ -284,7 +284,8 @@ forgejo_forge_build_request(
 	case GCTL_RESOURCE_KIND_ISSUE:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return list_req(context, "/repos/{owner}/{repo}/issues", params);
+			/* /issues also returns PRs unless asked for issues only */
+			return list_req(context, "/repos/{owner}/{repo}/issues?type=issues", params);
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/repos/{owner}/{repo}/issues/{number}", params, NULL);
 		case GCTL_VERB_CREATE:

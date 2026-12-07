@@ -141,7 +141,7 @@ test_regex_single(void)
 	g_assert_cmpstr(regex, ==, "^(master)$");
 }
 
-/* The documented example: "master,fix/*" matches fix/add-foo, not other trees */
+/* The documented example, "master,fix/" then "*": matches fix/add-foo, not other trees */
 static void
 test_regex_glob(void)
 {

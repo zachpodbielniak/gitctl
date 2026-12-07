@@ -145,6 +145,9 @@ main()
 | =https://gitlab.com/group/sub/tools.git= | group/sub | tools |
 | =git@codeberg.org:group/sub/tools.git= | group/sub | tools |
 | =ssh://git@host:2222/group/sub/tools.git= | group/sub | tools |
+| =my-ssh-alias:group/sub/tools.git= | group/sub | tools |
+
+scp-style remotes follow git's rule: a string with a =:= and no =/= before the first =:= is =[user@]host:path=, so the user is optional and =host= may be an ssh alias (match it to a forge by listing it in =hosts= or setting it as =ssh_host=). A =/= before the first =:= (=./x:y=, =/abs/path:x=), a DOS drive prefix (=C:\x=, =C:/x=) or an empty host is rejected as not a remote. A bracketed host (=[::1]:owner/repo=) may contain =:=.
 
 =--repo= uses the same rule: =gitctl -R group/sub/tools pr list= sets owner to =group/sub=.
 
@@ -153,7 +156,9 @@ main()
 
 - Default timeout is 30 seconds. =0= disables the timeout.
 - Auth headers depend on forge type: GitHub =Authorization: Bearer=, GitLab =PRIVATE-TOKEN=, Forgejo/Gitea =Authorization: token=.
-- Tokens come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=.
+- The token is chosen per request origin; see "API credentials" under Configuration System.
+- Forge-level tokens come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=.
+- =--dry-run= and =--verbose= print an =auth:= line naming where the token came from (=host entry token=, =forge config token=, an environment variable name, or =none=). The value is never printed.
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
 - HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
@@ -179,6 +184,87 @@ The configuration controls:
 - Default git remote name (default: =origin=)
 - Default forge type (default: =github=)
 - Forge-to-host mappings (e.g. =github.com= -> GitHub)
-- Optional REST API origin override per forge (=api_url=)
-- Optional API token or =token_file= per forge
+- Optional REST API origin override per host or per forge (=api_url=, see below)
+- Optional API token or =token_file= per host or per forge (see "API credentials")
 - Command aliases (e.g. =prl= -> =pr list=)
+
+** REST API origin
+Without any =api_url= the origin is derived from the remote host
+(=https://HOST/api/v1= for Forgejo/Gitea, =https://HOST/api/v4= for
+GitLab, =https://api.github.com= or =https://HOST/api/v3= for GitHub).
+
+An entry under =forges.<name>.hosts= is either a hostname or a mapping
+with =host= and an optional =api_url=.  When the =hosts= key is present
+it replaces the built-in hosts for that forge (=github.com=,
+=gitlab.com=, =codeberg.org=).  Other forges are left alone.  List a
+built-in host again to keep it.  With no =hosts= key the built-in hosts
+stay.  The origin for a remote is chosen in this order:
+
+1. The =api_url= of the remote host's own =hosts= entry.
+2. The forge-level =forges.<name>.api_url=, but only when the remote
+   host belongs to that forge in the config (listed in =hosts=, or its
+   =default_host= / =ssh_host=), or there is no remote.
+3. The origin derived from the remote host.
+
+So a remote on a host the config does not list (used with =--forge=)
+talks to its own https origin, never to another server's =api_url=.
+With =--forge=, the remote host is kept unless it is listed for a
+different forge or is this forge's =ssh_host=; then =default_host= is
+used.
+
+#+begin_src yaml
+forges:
+  forgejo:
+    hosts:
+      - git.example.com
+      - example-ssh              # ssh alias, no https origin
+      - host: git.other.example
+        api_url: https://git.other.example/api/v1
+        token_file: ~/.config/gitctl/other.token   # or token: ...
+    default_host: git.example.com
+    ssh_host: example-ssh
+    api_url: https://git.example.com/api/v1   # for the hosts above
+    token_file: ~/.config/gitctl/example.token
+#+end_src
+
+** API credentials
+A token is only sent to the server it belongs to.  It is chosen by the
+origin (scheme, host and port) of each request URL:
+
+1. The =token= (or =token_file=) of the =hosts= entry whose API origin
+   is the request origin.  An entry's API origin is its =api_url=, or
+   the origin derived from its =host=.  =token= wins over =token_file=,
+   as at forge level.
+2. The forge-level credential: =forges.<name>.token=, then
+   =token_file=, then the forge's environment variables
+   (=GITCTL_FORGEJO_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN= for Forgejo;
+   likewise for the others).  It is used only when the request origin
+   is one the forge-level config serves: the forge-level =api_url=, the
+   origin of a host the config assigns to that forge (=hosts=,
+   =default_host=, =ssh_host=) that has no =api_url= of its own, or the
+   forge's built-in origin (=api.github.com=, =gitlab.com=,
+   =codeberg.org=, =gitea.com=) while that host is still mapped to the
+   forge.  After a =hosts= list drops =codeberg.org=, a Forgejo token
+   is not sent there.
+3. Otherwise no token.
+
+The environment variables are forge-level credentials.  They follow
+rule 2, not the forge type alone: =FORGEJO_TOKEN= set for your own
+server is not sent to another Forgejo host.  A =hosts= entry with its
+own =api_url= is a different server, so it does not inherit the
+forge-level token or the environment token either; give it its own
+=token= / =token_file=.  A =token_file= of =~/path= is read from the
+home directory (a leading =~/= only; =~user= is not expanded).
+
+When a forge-level token exists but the request origin does not take
+it, the request is sent without auth and gitctl prints, once:
+
+#+begin_example
+note: sending no token to git.other.example: the forges.forgejo token is not used for this origin. To authenticate, set token or token_file on its forges.forgejo.hosts entry ({ host: git.other.example, token_file: PATH }).
+#+end_example
+
+gitctl sends the request instead of failing because reads of public
+repositories (=pr list=, =issue list=, =repo view=) work without a
+token on every supported forge, which is the usual reason to point
+=--forge= at a foreign host.  A write that needs auth gets the
+forge's own 401/403, and the note above says which key to set.
