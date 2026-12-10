@@ -20,6 +20,8 @@
 #include "commands/gitctl-cmd-common-private.h"
 #include "commands/gitctl-cmd-api.h"
 
+#include <string.h>
+
 /* ── Supported HTTP methods ──────────────────────────────────────────── */
 
 /**
@@ -102,6 +104,8 @@ gctl_cmd_api(
 	GctlModuleManager *module_manager;
 	GctlConfig *config;
 	GctlForge *forge;
+	g_autofree gchar **argv_with_program_name = NULL;
+	gint argc_with_program_name;
 	gchar *body = NULL;
 	const gchar *method;
 	const gchar *endpoint;
@@ -122,20 +126,20 @@ gctl_cmd_api(
 		return 0;
 	}
 
-	/*
-	 * We need at least 2 positional args (method + endpoint).
-	 * GOptionContext will consume recognized options, leaving
-	 * positional args in argv.
-	 */
-	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	argc_with_program_name = argc + 1;
+	argv_with_program_name = g_new0(gchar *, argc_with_program_name + 1);
+	argv_with_program_name[0] = (gchar *)"api";
+	memcpy(argv_with_program_name + 1, argv, (gsize)argc * sizeof(gchar *));
+
+	if (!gctl_cmd_parse_verb_options(&argc_with_program_name,
+	        &argv_with_program_name,
 	        "<METHOD> <endpoint> - raw API call", entries))
 	{
 		g_free(body);
 		return 1;
 	}
 
-	/* After option parsing, argv should have: program, method, endpoint */
-	if (argc < 3)
+	if (argc_with_program_name < 3)
 	{
 		g_printerr("error: HTTP method and endpoint required\n\n");
 		print_usage();
@@ -143,8 +147,8 @@ gctl_cmd_api(
 		return 1;
 	}
 
-	method = argv[1];
-	endpoint = argv[2];
+	method = argv_with_program_name[1];
+	endpoint = argv_with_program_name[2];
 
 	/* Validate the HTTP method */
 	if (!is_valid_method(method))

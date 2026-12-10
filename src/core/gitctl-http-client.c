@@ -53,6 +53,37 @@ apply_timeout(GctlHttpClient *self)
 	soup_session_set_timeout(self->session, seconds);
 }
 
+static const gchar * const *
+forge_token_env_vars(GctlForgeType forge_type)
+{
+	static const gchar * const github[] = {
+		"GITCTL_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", NULL
+	};
+	static const gchar * const gitlab[] = {
+		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN", NULL
+	};
+	static const gchar * const forgejo[] = {
+		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN", NULL
+	};
+	static const gchar * const gitea[] = {
+		"GITCTL_GITEA_TOKEN", "GITEA_TOKEN", NULL
+	};
+	static const gchar * const none[] = { NULL };
+
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:
+		return github;
+	case GCTL_FORGE_TYPE_GITLAB:
+		return gitlab;
+	case GCTL_FORGE_TYPE_FORGEJO:
+		return forgejo;
+	case GCTL_FORGE_TYPE_GITEA:
+		return gitea;
+	default:
+		return none;
+	}
+}
+
 /**
  * lookup_forge_token:
  * @self: a #GctlHttpClient
@@ -71,8 +102,7 @@ lookup_forge_token(
 	const gchar    **out_source
 ){
 	const gchar *token;
-	const gchar *env[3];
-	guint i;
+	const gchar * const *env;
 
 	*out_source = "none";
 
@@ -84,40 +114,10 @@ lookup_forge_token(
 		}
 	}
 
-	switch (forge_type) {
-	case GCTL_FORGE_TYPE_GITHUB:
-		env[0] = "GITCTL_GITHUB_TOKEN";
-		env[1] = "GITHUB_TOKEN";
-		env[2] = "GH_TOKEN";
-		break;
-	case GCTL_FORGE_TYPE_GITLAB:
-		env[0] = "GITCTL_GITLAB_TOKEN";
-		env[1] = "GITLAB_TOKEN";
-		env[2] = "GLAB_TOKEN";
-		break;
-	case GCTL_FORGE_TYPE_FORGEJO:
-		env[0] = "GITCTL_FORGEJO_TOKEN";
-		env[1] = "FORGEJO_TOKEN";
-		env[2] = "GITEA_TOKEN";
-		break;
-	case GCTL_FORGE_TYPE_GITEA:
-		env[0] = "GITCTL_GITEA_TOKEN";
-		env[1] = "GITEA_TOKEN";
-		env[2] = NULL;
-		break;
-	default:
-		env[0] = NULL;
-		env[1] = NULL;
-		env[2] = NULL;
-		break;
-	}
-
-	for (i = 0; i < G_N_ELEMENTS(env); i++) {
-		if (env[i] == NULL)
-			continue;
-		token = g_getenv(env[i]);
+	for (env = forge_token_env_vars(forge_type); *env != NULL; env++) {
+		token = g_getenv(*env);
 		if (token != NULL && token[0] != '\0') {
-			*out_source = env[i];
+			*out_source = *env;
 			return token;
 		}
 	}
@@ -509,7 +509,22 @@ gctl_http_client_send(
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
 
-	if (status >= 400) {
+	if (token == NULL && !withheld &&
+	    (status == SOUP_STATUS_UNAUTHORIZED ||
+	     status == SOUP_STATUS_FORBIDDEN ||
+	     status == SOUP_STATUS_NOT_FOUND)) {
+		g_autofree gchar *env_names = NULL;
+
+		env_names = g_strjoinv(", ",
+			(gchar **)forge_token_env_vars(forge_type));
+		exit_code = 1;
+		stderr_text = g_strdup_printf(
+			"%s\nnote: no token was sent, and a forge answers %u "
+			"for a private repository without one. Set one of %s, "
+			"or token or token_file under forges.%s in the config.",
+			stdout_text, status, env_names,
+			gctl_forge_type_to_string(forge_type));
+	} else if (status >= 400) {
 		exit_code = 1;
 		stderr_text = g_strdup(stdout_text);
 	} else {
