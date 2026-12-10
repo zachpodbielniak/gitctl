@@ -1,0 +1,286 @@
+/*
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#define GCTL_COMPILATION
+#include <gitctl.h>
+
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <libsoup/soup.h>
+#include <string.h>
+
+#define GITCTL_BINARY GCTL_DEV_MODULE_DIR "/../gitctl"
+
+#define ALIAS_REMOTE "git@fake-ssh-alias:lightsite/journeys.git"
+
+typedef struct {
+	SoupServer *server;
+	gchar *tmpdir;
+	gchar *git_dir;
+	gchar *seen_path;
+	gchar *seen_auth;
+	gchar *out;
+	gchar *err;
+	gint status;
+} Fixture;
+
+static void
+handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	Fixture *fx = user_data;
+	const gchar *body;
+	guint status;
+
+	g_free(fx->seen_path);
+	fx->seen_path = g_strdup(path);
+	g_free(fx->seen_auth);
+	fx->seen_auth = g_strdup(soup_message_headers_get_one(
+		soup_server_message_get_request_headers(msg),
+		"Authorization"));
+
+	status = SOUP_STATUS_OK;
+	if (g_strcmp0(path, "/api/v1/version") == 0) {
+		body = "{\"version\":\"16.0.6+fake\"}";
+	} else if (g_strcmp0(path,
+	           "/api/v1/repos/lightsite/journeys/pulls/805") == 0) {
+		body = "{\"number\":805,\"title\":\"fix(gate): fake\","
+		       "\"state\":\"open\",\"user\":{\"login\":\"ben\"}}";
+	} else if (g_strcmp0(path,
+	           "/api/v1/repos/lightsite/journeys/actions/runs/14202") == 0) {
+		body = "{\"id\":14202,\"status\":\"success\"}";
+	} else {
+		status = SOUP_STATUS_NOT_FOUND;
+		body = "{\"message\":\"The target couldn't be found.\"}";
+	}
+
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(
+		msg, "application/json", SOUP_MEMORY_STATIC, body, strlen(body));
+}
+
+static void
+run_git(const gchar *dir, const gchar *a, const gchar *b,
+        const gchar *c, const gchar *d)
+{
+	g_autoptr(GSubprocess) proc = NULL;
+	g_autoptr(GError) err = NULL;
+
+	proc = g_subprocess_new(
+		G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+		G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+		&err, "git", "-C", dir, a, b, c, d, NULL);
+	g_assert_no_error(err);
+	g_assert_true(g_subprocess_wait_check(proc, NULL, &err));
+	g_assert_no_error(err);
+}
+
+static void
+fixture_setup(Fixture *fx, gconstpointer data)
+{
+	g_autoptr(GError) err = NULL;
+	g_autoptr(GSList) uris = NULL;
+	g_autofree gchar *config_dir = NULL;
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config_yaml = NULL;
+
+	fx->server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(fx->server, NULL, handle, fx, NULL);
+	g_assert_true(soup_server_listen_local(
+		fx->server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &err));
+	g_assert_no_error(err);
+	uris = soup_server_get_uris(fx->server);
+	g_assert_nonnull(uris);
+
+	fx->tmpdir = g_dir_make_tmp("gitctl-cli-XXXXXX", &err);
+	g_assert_no_error(err);
+
+	config_dir = g_build_filename(fx->tmpdir, "xdg", "gitctl", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+	config_path = g_build_filename(config_dir, "config.yaml", NULL);
+	config_yaml = g_strdup_printf(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.fake.test\n"
+		"      - fake-ssh-alias\n"
+		"    default_host: git.fake.test\n"
+		"    ssh_host: fake-ssh-alias\n"
+		"    api_url: http://127.0.0.1:%u/api/v1\n",
+		g_uri_get_port(uris->data));
+	g_slist_free_full(g_steal_pointer(&uris), (GDestroyNotify)g_uri_unref);
+	g_file_set_contents(config_path, config_yaml, -1, &err);
+	g_assert_no_error(err);
+
+	fx->git_dir = g_build_filename(fx->tmpdir, "repo", NULL);
+	g_assert_cmpint(g_mkdir(fx->git_dir, 0700), ==, 0);
+	run_git(fx->git_dir, "init", "-q", NULL, NULL);
+	run_git(fx->git_dir, "remote", "add", "origin", ALIAS_REMOTE);
+}
+
+static void
+fixture_teardown(Fixture *fx, gconstpointer data)
+{
+	g_autoptr(GSubprocess) rm = NULL;
+
+	rm = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL,
+		"rm", "-rf", fx->tmpdir, NULL);
+	if (rm != NULL)
+		g_subprocess_wait(rm, NULL, NULL);
+
+	g_clear_object(&fx->server);
+	g_free(fx->tmpdir);
+	g_free(fx->git_dir);
+	g_free(fx->seen_path);
+	g_free(fx->seen_auth);
+	g_free(fx->out);
+	g_free(fx->err);
+}
+
+static void
+on_communicated(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+	GAsyncResult **out = user_data;
+
+	*out = g_object_ref(res);
+}
+
+static void
+run_gitctl_without_token(Fixture *fx, const gchar * const *args)
+{
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GSubprocess) proc = NULL;
+	g_autoptr(GAsyncResult) res = NULL;
+	g_autoptr(GError) err = NULL;
+	g_autoptr(GPtrArray) argv = NULL;
+	g_autofree gchar *xdg = NULL;
+	const gchar * const *a;
+	static const gchar *token_vars[] = {
+		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN",
+		"GITCTL_CONFIG", "GITCTL_FORGE", "GITCTL_REMOTE",
+		"GITCTL_OUTPUT", "GITCTL_REPO", NULL
+	};
+	guint i;
+
+	argv = g_ptr_array_new();
+	g_ptr_array_add(argv, (gpointer)GITCTL_BINARY);
+	for (a = args; *a != NULL; a++)
+		g_ptr_array_add(argv, (gpointer)*a);
+	g_ptr_array_add(argv, NULL);
+
+	launcher = g_subprocess_launcher_new(
+		G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+	g_subprocess_launcher_set_cwd(launcher, fx->git_dir);
+	xdg = g_build_filename(fx->tmpdir, "xdg", NULL);
+	g_subprocess_launcher_setenv(launcher, "XDG_CONFIG_HOME", xdg, TRUE);
+	for (i = 0; token_vars[i] != NULL; i++)
+		g_subprocess_launcher_unsetenv(launcher, token_vars[i]);
+
+	proc = g_subprocess_launcher_spawnv(
+		launcher, (const gchar * const *)argv->pdata, &err);
+	g_assert_no_error(err);
+
+	g_subprocess_communicate_utf8_async(
+		proc, NULL, NULL, on_communicated, &res);
+	while (res == NULL)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_true(g_subprocess_communicate_utf8_finish(
+		proc, res, &fx->out, &fx->err, &err));
+	g_assert_no_error(err);
+	fx->status = g_subprocess_get_exit_status(proc);
+}
+
+static void
+test_api_get_prints_body(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "api", "GET", "/version", NULL };
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_path, ==, "/api/v1/version");
+	g_assert_cmpstr(fx->out, ==, "{\"version\":\"16.0.6+fake\"}");
+}
+
+static void
+test_api_body_option_before_method(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"api", "--body", "{}", "GET", "/version", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_path, ==, "/api/v1/version");
+}
+
+static void
+test_pr_get_over_ssh_alias(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "-o", "json", "pr", "get", "805", NULL };
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/pulls/805");
+	g_assert_nonnull(strstr(fx->out, "805"));
+}
+
+static void
+test_ci_get_over_ssh_alias(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "-o", "json", "ci", "get", "14202", NULL };
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/actions/runs/14202");
+	g_assert_nonnull(strstr(fx->out, "14202"));
+}
+
+static void
+test_not_found_without_token_says_so(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "pr", "get", "999", NULL };
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, !=, 0);
+	g_assert_null(fx->seen_auth);
+	g_assert_nonnull(strstr(fx->err, "no token was sent"));
+	g_assert_nonnull(strstr(fx->err, "FORGEJO_TOKEN"));
+}
+
+int
+main(
+	int     argc,
+	char  **argv
+){
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add("/cli/api/get-prints-body", Fixture, NULL,
+		fixture_setup, test_api_get_prints_body, fixture_teardown);
+	g_test_add("/cli/api/body-before-method", Fixture, NULL,
+		fixture_setup, test_api_body_option_before_method,
+		fixture_teardown);
+	g_test_add("/cli/ssh-alias/pr-get", Fixture, NULL,
+		fixture_setup, test_pr_get_over_ssh_alias, fixture_teardown);
+	g_test_add("/cli/ssh-alias/ci-get", Fixture, NULL,
+		fixture_setup, test_ci_get_over_ssh_alias, fixture_teardown);
+	g_test_add("/cli/not-found-without-token", Fixture, NULL,
+		fixture_setup, test_not_found_without_token_says_so,
+		fixture_teardown);
+
+	return g_test_run();
+}
