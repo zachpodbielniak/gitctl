@@ -74,9 +74,7 @@ cmd_repo_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gint limit = 30;
 	gchar *visibility = NULL;
 	gchar *owner = NULL;
@@ -104,12 +102,9 @@ cmd_repo_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("[owner] - list repositories");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "[owner] - list repositories", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -262,7 +257,6 @@ cmd_repo_get(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *owner_repo;
@@ -271,12 +265,9 @@ cmd_repo_get(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<owner/repo> - view a repository");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<owner/repo> - view a repository", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -847,7 +838,6 @@ cmd_repo_create(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gboolean is_private = FALSE;
@@ -902,12 +892,9 @@ cmd_repo_create(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<name> - create a repository");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<name> - create a repository", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -1430,7 +1417,6 @@ cmd_repo_edit(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *description = NULL;
@@ -1475,12 +1461,9 @@ cmd_repo_edit(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- edit repository settings");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- edit repository settings", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -1580,6 +1563,12 @@ cmd_repo_fork(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *owner_repo;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<owner/repo> - fork a repository", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: repository identifier required (owner/repo)\n");
@@ -1615,6 +1604,12 @@ cmd_repo_clone(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *owner_repo;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<owner/repo> - clone a repository", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: repository identifier required (owner/repo)\n");
@@ -1648,7 +1643,6 @@ cmd_repo_delete(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *owner_repo;
@@ -1660,12 +1654,9 @@ cmd_repo_delete(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<owner/repo> - delete a repository");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<owner/repo> - delete a repository", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -1717,8 +1708,11 @@ cmd_repo_browse(
 ){
 	g_autoptr(GHashTable) params = NULL;
 
-	(void)argc;
-	(void)argv;
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- open the repository in the browser", NULL))
+	{
+		return 1;
+	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
@@ -1747,6 +1741,12 @@ cmd_repo_star(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *owner_repo;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "[owner/repo] - star a repository", NULL))
+	{
+		return 1;
+	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
@@ -1778,6 +1778,12 @@ cmd_repo_unstar(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *owner_repo;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "[owner/repo] - unstar a repository", NULL))
+	{
+		return 1;
+	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
@@ -2300,7 +2306,6 @@ cmd_repo_migrate(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	GctlConfig *config;
@@ -2392,13 +2397,9 @@ cmd_repo_migrate(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new(
-	    "<source-url> --to <forge> - migrate a repository");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<source-url> --to <forge> - migrate a repository", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		ret = 1;
 		goto cleanup;
 	}

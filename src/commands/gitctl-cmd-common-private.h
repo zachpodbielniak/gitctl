@@ -131,6 +131,29 @@ gctl_cmd_print_verb_table(
 	           noun);
 }
 
+static inline gboolean
+gctl_cmd_parse_verb_options(
+	gint          *argc,
+	gchar       ***argv,
+	const gchar   *parameter_string,
+	GOptionEntry  *entries
+){
+	g_autoptr(GOptionContext) context = NULL;
+	g_autoptr(GError) error = NULL;
+
+	context = g_option_context_new(parameter_string);
+	if (entries != NULL)
+		g_option_context_add_main_entries(context, entries, NULL);
+
+	if (!g_option_context_parse(context, argc, argv, &error))
+	{
+		g_printerr("error: %s\n", error->message);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 /**
  * gctl_cmd_normalize_branch_filter:
  * @branches: (nullable) (array zero-terminated=1): raw --branches values as

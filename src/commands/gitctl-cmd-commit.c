@@ -65,7 +65,6 @@ cmd_commit_list(
 	gchar   **argv
 ){
 	GctlExecutor *executor;
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
@@ -85,12 +84,9 @@ cmd_commit_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list recent commits");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list recent commits", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -223,6 +219,12 @@ cmd_commit_get(
 	g_autoptr(GctlCommandResult) result = NULL;
 	const gchar *sha;
 	const gchar *stdout_text;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<sha> - view a commit", NULL))
+	{
+		return 1;
+	}
 
 	if (argc < 2)
 	{

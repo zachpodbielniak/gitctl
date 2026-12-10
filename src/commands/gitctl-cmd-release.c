@@ -60,9 +60,7 @@ cmd_release_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gint limit = 30;
 	gboolean use_pager = FALSE;
 
@@ -74,12 +72,9 @@ cmd_release_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list releases");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list releases", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -117,7 +112,6 @@ cmd_release_get(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *tag;
@@ -126,12 +120,9 @@ cmd_release_get(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<tag> - view a release");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<tag> - view a release", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -169,9 +160,7 @@ cmd_release_create(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gchar *tag = NULL;
 	gchar *title = NULL;
 	gchar *notes = NULL;
@@ -193,12 +182,9 @@ cmd_release_create(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- create a release");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- create a release", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -249,7 +235,6 @@ cmd_release_delete(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *tag;
@@ -261,12 +246,9 @@ cmd_release_delete(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<tag> - delete a release");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<tag> - delete a release", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 

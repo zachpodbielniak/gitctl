@@ -71,9 +71,7 @@ cmd_pr_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gchar *state = NULL;
 	gint limit = 30;
 	gchar *author = NULL;
@@ -98,12 +96,9 @@ cmd_pr_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list pull requests");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list pull requests", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -165,7 +160,6 @@ cmd_pr_get(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *pr_number;
@@ -174,12 +168,9 @@ cmd_pr_get(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - view a pull request");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - view a pull request", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -217,9 +208,7 @@ cmd_pr_create(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gchar *title = NULL;
 	gchar *body = NULL;
 	gchar *base = NULL;
@@ -241,12 +230,9 @@ cmd_pr_create(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- create a pull request");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- create a pull request", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -297,7 +283,6 @@ cmd_pr_edit(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *title = NULL;
@@ -319,12 +304,9 @@ cmd_pr_edit(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - edit a pull request");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - edit a pull request", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -382,6 +364,12 @@ cmd_pr_close(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *pr_number;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - close a pull request", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: pull request number required\n");
@@ -417,6 +405,12 @@ cmd_pr_reopen(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *pr_number;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - reopen a pull request", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: pull request number required\n");
@@ -450,7 +444,6 @@ cmd_pr_merge(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *method = NULL;
@@ -463,12 +456,9 @@ cmd_pr_merge(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - merge a pull request");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - merge a pull request", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -514,6 +504,12 @@ cmd_pr_checkout(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *pr_number;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - check out a pull request branch", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: pull request number required\n");
@@ -546,7 +542,6 @@ cmd_pr_comment(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *body = NULL;
@@ -559,12 +554,9 @@ cmd_pr_comment(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - comment on a pull request");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - comment on a pull request", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -608,7 +600,6 @@ cmd_pr_review(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gboolean approve = FALSE;
@@ -630,12 +621,9 @@ cmd_pr_review(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - review a pull request");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - review a pull request", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -693,6 +681,12 @@ cmd_pr_browse(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *pr_number;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "[number] - open a pull request in the browser", NULL))
+	{
+		return 1;
+	}
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	pr_number = (argc >= 2) ? argv[1] : NULL;
@@ -721,6 +715,12 @@ cmd_pr_diff(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *pr_number;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - view a pull request diff", NULL))
+	{
+		return 1;
+	}
 
 	if (argc < 2)
 	{

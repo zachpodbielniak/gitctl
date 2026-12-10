@@ -95,7 +95,6 @@ gctl_cmd_api(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GctlForgeContext) context = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
@@ -128,12 +127,9 @@ gctl_cmd_api(
 	 * GOptionContext will consume recognized options, leaving
 	 * positional args in argv.
 	 */
-	opt_context = g_option_context_new("<METHOD> <endpoint> - raw API call");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<METHOD> <endpoint> - raw API call", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		g_free(body);
 		return 1;
 	}

@@ -65,9 +65,7 @@ cmd_issue_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gchar *state = NULL;
 	gint limit = 30;
 	gchar *author = NULL;
@@ -92,12 +90,9 @@ cmd_issue_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list issues");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list issues", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -156,7 +151,6 @@ cmd_issue_get(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *issue_number;
@@ -165,12 +159,9 @@ cmd_issue_get(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - view an issue");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - view an issue", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -207,9 +198,7 @@ cmd_issue_create(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gchar *title = NULL;
 	gchar *body = NULL;
 	gchar *assignee = NULL;
@@ -228,12 +217,9 @@ cmd_issue_create(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- create an issue");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- create an issue", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -281,7 +267,6 @@ cmd_issue_edit(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *title = NULL;
@@ -303,12 +288,9 @@ cmd_issue_edit(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - edit an issue");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - edit an issue", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -366,6 +348,12 @@ cmd_issue_close(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *issue_number;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - close an issue", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: issue number required\n");
@@ -401,6 +389,12 @@ cmd_issue_reopen(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *issue_number;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - reopen an issue", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: issue number required\n");
@@ -433,7 +427,6 @@ cmd_issue_comment(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *body = NULL;
@@ -446,12 +439,9 @@ cmd_issue_comment(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<number> - comment on an issue");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<number> - comment on an issue", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -497,6 +487,12 @@ cmd_issue_browse(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *issue_number;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "[number] - open an issue in the browser", NULL))
+	{
+		return 1;
+	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 

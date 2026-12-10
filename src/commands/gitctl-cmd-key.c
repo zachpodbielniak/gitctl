@@ -61,9 +61,7 @@ cmd_key_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gboolean use_pager = FALSE;
 
 	GOptionEntry entries[] = {
@@ -72,12 +70,9 @@ cmd_key_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list SSH/deploy keys");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list SSH/deploy keys", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -108,7 +103,6 @@ cmd_key_add(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *title = NULL;
@@ -123,12 +117,9 @@ cmd_key_add(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- add an SSH/deploy key");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- add an SSH/deploy key", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -173,7 +164,6 @@ cmd_key_remove(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *key_id;
@@ -185,12 +175,9 @@ cmd_key_remove(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<id> - remove an SSH/deploy key");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<id> - remove an SSH/deploy key", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 

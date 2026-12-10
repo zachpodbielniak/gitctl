@@ -63,9 +63,7 @@ cmd_webhook_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gboolean use_pager = FALSE;
 
 	GOptionEntry entries[] = {
@@ -74,12 +72,9 @@ cmd_webhook_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list webhooks");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list webhooks", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -111,7 +106,6 @@ cmd_webhook_create(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *url = NULL;
@@ -132,12 +126,9 @@ cmd_webhook_create(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- create a webhook");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- create a webhook", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -196,7 +187,6 @@ cmd_webhook_delete(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *webhook_id;
@@ -208,12 +198,9 @@ cmd_webhook_delete(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<id> - delete a webhook");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<id> - delete a webhook", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -265,6 +252,12 @@ cmd_webhook_get(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *webhook_id;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<id> - view a webhook", NULL))
+	{
+		return 1;
+	}
 
 	if (argc < 2)
 	{

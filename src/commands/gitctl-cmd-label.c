@@ -61,9 +61,7 @@ cmd_label_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gboolean use_pager = FALSE;
 
 	GOptionEntry entries[] = {
@@ -72,12 +70,9 @@ cmd_label_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list labels");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list labels", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -108,7 +103,6 @@ cmd_label_create(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	gchar *name = NULL;
@@ -126,12 +120,9 @@ cmd_label_create(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- create a label");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- create a label", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -181,7 +172,6 @@ cmd_label_delete(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *label_name;
@@ -193,12 +183,9 @@ cmd_label_delete(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("<name> - delete a label");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<name> - delete a label", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 

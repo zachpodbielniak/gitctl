@@ -139,8 +139,11 @@ cmd_config_list(
 ){
 	GctlConfig *config;
 
-	(void)argc;
-	(void)argv;
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list configuration values", NULL))
+	{
+		return 1;
+	}
 
 	config = gctl_app_get_config(app);
 
@@ -178,6 +181,12 @@ cmd_config_get(
 ){
 	GctlConfig *config;
 	const gchar *key;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<key> - get a configuration value", NULL))
+	{
+		return 1;
+	}
 
 	if (argc < 2)
 	{
@@ -362,6 +371,12 @@ cmd_config_set(
 	g_autoptr(GError) error = NULL;
 	const gchar *yaml_key;
 	const gchar *yaml_value;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<key> <value> - set a configuration value", NULL))
+	{
+		return 1;
+	}
 
 	if (argc < 3)
 	{

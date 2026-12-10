@@ -63,9 +63,7 @@ cmd_ci_list(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GOptionContext) opt_context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	gint limit = 20;
 	gchar *state = NULL;
 	gboolean use_pager = FALSE;
@@ -81,12 +79,9 @@ cmd_ci_list(
 		{ NULL }
 	};
 
-	opt_context = g_option_context_new("- list CI runs");
-	g_option_context_add_main_entries(opt_context, entries, NULL);
-
-	if (!g_option_context_parse(opt_context, &argc, &argv, &error))
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "- list CI runs", entries))
 	{
-		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
@@ -134,6 +129,12 @@ cmd_ci_get(
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *run_id;
 
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<id> - view a CI run", NULL))
+	{
+		return 1;
+	}
+
 	if (argc < 2)
 	{
 		g_printerr("error: run ID required\n");
@@ -168,6 +169,12 @@ cmd_ci_log(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *run_id;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "<id> - view the logs of a CI run", NULL))
+	{
+		return 1;
+	}
 
 	if (argc < 2)
 	{
@@ -204,6 +211,12 @@ cmd_ci_browse(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	const gchar *run_id;
+
+	if (!gctl_cmd_parse_verb_options(&argc, &argv,
+	        "[id] - open a CI run in the browser", NULL))
+	{
+		return 1;
+	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
