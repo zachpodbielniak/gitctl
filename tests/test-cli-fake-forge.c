@@ -21,6 +21,8 @@ typedef struct {
 	gchar *git_dir;
 	gchar *seen_path;
 	gchar *seen_auth;
+	gchar *seen_method;
+	gchar *seen_body;
 	gchar *out;
 	gchar *err;
 	gint status;
@@ -35,6 +37,8 @@ handle(
 	gpointer           user_data
 ){
 	Fixture *fx = user_data;
+	SoupMessageBody *request_body;
+	const gchar *method;
 	const gchar *body;
 	guint status;
 
@@ -45,8 +49,21 @@ handle(
 		soup_server_message_get_request_headers(msg),
 		"Authorization"));
 
+	/* keep the method and the request body for the tests to read */
+	method = soup_server_message_get_method(msg);
+	g_free(fx->seen_method);
+	fx->seen_method = g_strdup(method);
+	request_body = soup_server_message_get_request_body(msg);
+	g_free(fx->seen_body);
+	fx->seen_body = g_strndup(request_body->data, request_body->length);
+
 	status = SOUP_STATUS_OK;
-	if (g_strcmp0(path, "/api/v1/version") == 0) {
+	if (g_strcmp0(method, "POST") == 0 &&
+	    g_str_has_suffix(path, "/comments")) {
+		/* any issue or PR comment is accepted */
+		status = SOUP_STATUS_CREATED;
+		body = "{\"id\":1,\"body\":\"fake\"}";
+	} else if (g_strcmp0(path, "/api/v1/version") == 0) {
 		body = "{\"version\":\"16.0.6+fake\"}";
 	} else if (g_strcmp0(path,
 	           "/api/v1/repos/lightsite/journeys/pulls/805") == 0) {
@@ -139,6 +156,8 @@ fixture_teardown(Fixture *fx, gconstpointer data)
 	g_free(fx->git_dir);
 	g_free(fx->seen_path);
 	g_free(fx->seen_auth);
+	g_free(fx->seen_method);
+	g_free(fx->seen_body);
 	g_free(fx->out);
 	g_free(fx->err);
 }
@@ -181,6 +200,9 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	g_subprocess_launcher_setenv(launcher, "XDG_CONFIG_HOME", xdg, TRUE);
 	for (i = 0; token_vars[i] != NULL; i++)
 		g_subprocess_launcher_unsetenv(launcher, token_vars[i]);
+
+	/* a UTF-8 locale, as a user's terminal has */
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C.UTF-8", TRUE);
 
 	proc = g_subprocess_launcher_spawnv(
 		launcher, (const gchar * const *)argv->pdata, &err);
@@ -262,6 +284,30 @@ test_not_found_without_token_says_so(Fixture *fx, gconstpointer data)
 	g_assert_nonnull(strstr(fx->err, "FORGEJO_TOKEN"));
 }
 
+/*
+ * A UTF-8 option value reaches the forge unchanged.  Without
+ * setlocale() GOption converts it from the "C" charset and refuses
+ * every multibyte sequence (VENTURE #162).
+ */
+static void
+test_utf8_comment_body(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"issue", "comment", "3", "-b",
+		"em dash \xe2\x80\x94 \xe2\x89\xa5 \xe2\x86\x92 caf\xc3\xa9", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_method, ==, "POST");
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/issues/3/comments");
+	g_assert_nonnull(strstr(fx->seen_body,
+		"em dash \xe2\x80\x94 \xe2\x89\xa5 \xe2\x86\x92 caf\xc3\xa9"));
+}
+
 int
 main(
 	int     argc,
@@ -281,6 +327,8 @@ main(
 	g_test_add("/cli/not-found-without-token", Fixture, NULL,
 		fixture_setup, test_not_found_without_token_says_so,
 		fixture_teardown);
+	g_test_add("/cli/locale/utf8-comment-body", Fixture, NULL,
+		fixture_setup, test_utf8_comment_body, fixture_teardown);
 
 	return g_test_run();
 }

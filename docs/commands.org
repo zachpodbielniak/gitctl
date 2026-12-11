@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-09-13T00:00:00-04:00
+#+updated: 2026-12-11T00:00:00-05:00
 #+version: 0.2.0
 
 * Global Options
@@ -21,6 +21,8 @@ These options apply to all commands:
 | =--remote NAME=   | =-r=  | Git remote to use (default: =origin=)               |
 | =--config PATH=   | =-c=  | Configuration file path                             |
 | =--repo OWNER/REPO= | =-R= | Override repository; last slash splits name from nested groups |
+
+Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
 
 * Output Formats
 =--output= selects how resources are rendered:

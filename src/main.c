@@ -14,6 +14,7 @@
 
 #include <glib.h>
 #include <glib-object.h>
+#include <locale.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -237,6 +238,15 @@ main(
 	gint i;
 	gint sub_argc;
 	gchar **sub_argv;
+
+	/*
+	 * Take the character set from the user's locale before any
+	 * option is parsed.  GOption converts string values from the
+	 * locale charset to UTF-8; left at the "C" locale that charset
+	 * is ASCII and every multibyte character (an em dash in a
+	 * comment body) fails with "Invalid byte sequence".
+	 */
+	setlocale(LC_ALL, "");
 
 	/*
 	 * Parse global options. We stop at the first non-option argument
