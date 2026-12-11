@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.2.0
+#+version: 0.2.2
 
 * Global Options
 These options apply to all commands:

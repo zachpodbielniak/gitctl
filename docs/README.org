@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-09-13T00:00:00-04:00
-#+version: 0.2.0
+#+version: 0.2.2
 
 * Contents
 - [[file:architecture.org][Architecture]] -- High-level design and directory structure
