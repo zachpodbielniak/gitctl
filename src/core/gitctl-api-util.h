@@ -72,6 +72,16 @@ gchar *
 gctl_api_json_csv_array(const gchar *csv);
 
 gchar *
+gctl_api_json_redact(const gchar *json);
+
+gchar *
+gctl_api_webhook_json(
+	GHashTable   *params,
+	const gchar  *id_member,
+	const gchar  *id_value
+);
+
+gchar *
 gctl_api_default_base(
 	GctlForgeType  forge_type,
 	const gchar   *host

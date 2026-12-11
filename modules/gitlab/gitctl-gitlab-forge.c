@@ -109,6 +109,145 @@ list_req(
 	return request;
 }
 
+/*
+ * GitlabHookEvent:
+ *
+ * An event name gitctl accepts for `webhook create --events` and the
+ * GitLab hook flag it turns on.  Names follow the other forges where
+ * they differ (pull_request is GitLab's merge request).
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *field;
+} GitlabHookEvent;
+
+static const GitlabHookEvent gitlab_hook_events[] = {
+	{ "push",                "push_events" },
+	{ "tag_push",            "tag_push_events" },
+	{ "tag",                 "tag_push_events" },
+	{ "create",              "tag_push_events" },
+	{ "merge_request",       "merge_requests_events" },
+	{ "pull_request",        "merge_requests_events" },
+	{ "issues",              "issues_events" },
+	{ "issue",               "issues_events" },
+	{ "confidential_issues", "confidential_issues_events" },
+	{ "note",                "note_events" },
+	{ "comment",             "note_events" },
+	{ "pipeline",            "pipeline_events" },
+	{ "job",                 "job_events" },
+	{ "deployment",          "deployment_events" },
+	{ "release",             "releases_events" },
+	{ "wiki",                "wiki_page_events" },
+	{ "wiki_page",           "wiki_page_events" },
+	{ NULL, NULL }
+};
+
+/*
+ * gitlab_hook_event_field:
+ * @name: an event name, trimmed
+ *
+ * Returns: (nullable): the GitLab flag for @name, %NULL if unknown
+ */
+static const gchar *
+gitlab_hook_event_field(const gchar *name)
+{
+	guint i;
+
+	for (i = 0; gitlab_hook_events[i].name != NULL; i++) {
+		if (g_ascii_strcasecmp(name, gitlab_hook_events[i].name) == 0)
+			return gitlab_hook_events[i].field;
+	}
+	return NULL;
+}
+
+/*
+ * gitlab_check_hook_events:
+ * @events: (nullable): the comma-separated --events value
+ * @error: (nullable): return location for a #GError
+ *
+ * Refuses an event name GitLab has no flag for, naming the valid ones,
+ * rather than creating a hook that silently ignores it.
+ *
+ * Returns: %TRUE if every name is known
+ */
+static gboolean
+gitlab_check_hook_events(
+	const gchar  *events,
+	GError      **error
+){
+	g_auto(GStrv) parts = NULL;
+	guint i;
+
+	if (events == NULL)
+		return TRUE;
+
+	parts = g_strsplit(events, ",", -1);
+	for (i = 0; parts[i] != NULL; i++) {
+		gchar *name;
+
+		name = g_strstrip(parts[i]);
+		if (name[0] == '\0' || gitlab_hook_event_field(name) != NULL)
+			continue;
+
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "unknown GitLab webhook event '%s' (valid: push, "
+		            "tag_push, merge_request, pull_request, issues, "
+		            "confidential_issues, note, comment, pipeline, job, "
+		            "deployment, release, wiki)", name);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * gitlab_append_hook_events:
+ * @out: the body being built, after at least one member
+ * @events: (nullable): the comma-separated --events value
+ *
+ * Appends one boolean per GitLab hook flag that was asked for.  When
+ * --events is given, "push_events" is written as false unless push
+ * was asked for, because GitLab turns it on by default.  Without
+ * --events nothing is appended and GitLab's default (push) applies.
+ */
+static void
+gitlab_append_hook_events(
+	GString     *out,
+	const gchar *events
+){
+	g_auto(GStrv) parts = NULL;
+	g_autoptr(GHashTable) wanted = NULL;
+	guint i;
+
+	if (events == NULL)
+		return;
+
+	/* the set of flags asked for */
+	wanted = g_hash_table_new(g_str_hash, g_str_equal);
+	parts = g_strsplit(events, ",", -1);
+	for (i = 0; parts[i] != NULL; i++) {
+		const gchar *field;
+
+		field = gitlab_hook_event_field(g_strstrip(parts[i]));
+		if (field != NULL)
+			g_hash_table_add(wanted, (gpointer)field);
+	}
+
+	/* push always written, the rest only when asked for */
+	g_string_append_printf(out, ",\"push_events\":%s",
+		g_hash_table_contains(wanted, "push_events") ? "true" : "false");
+	g_hash_table_remove(wanted, "push_events");
+
+	/* table order keeps the output stable; each flag once */
+	for (i = 0; gitlab_hook_events[i].name != NULL; i++) {
+		const gchar *field;
+
+		field = gitlab_hook_events[i].field;
+		if (!g_hash_table_remove(wanted, field))
+			continue;
+		g_string_append_printf(out, ",\"%s\":true", field);
+	}
+}
+
 static gchar *
 gitlab_build_body(
 	GctlResourceKind  kind,
@@ -211,7 +350,15 @@ gitlab_build_body(
 		ADD_STR("title", "title");
 		ADD_STR("key", "key");
 	} else if (kind == GCTL_RESOURCE_KIND_WEBHOOK && verb == GCTL_VERB_CREATE) {
+		/*
+		 * GitLab calls the secret "token" and has no content type
+		 * (always JSON).  Events are boolean flags.
+		 */
 		ADD_STR("url", "url");
+		ADD_STR("token", "secret");
+		if (!first)
+			gitlab_append_hook_events(out,
+				gctl_api_param(params, "events"));
 	}
 
 #undef ADD_STR
@@ -235,6 +382,11 @@ gitlab_forge_build_request(
 	GError            **error
 ){
 	g_autofree gchar *body = NULL;
+
+	/* refuse an event GitLab cannot subscribe to */
+	if (resource == GCTL_RESOURCE_KIND_WEBHOOK && verb == GCTL_VERB_CREATE &&
+	    !gitlab_check_hook_events(gctl_api_param(params, "events"), error))
+		return NULL;
 
 	body = gitlab_build_body(resource, verb, params);
 

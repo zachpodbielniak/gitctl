@@ -76,7 +76,9 @@ The =GctlForge= GInterface defines the contract that all forge backends must imp
 Each forge backend is a =GctlModule= subclass that also implements =GctlForge=. This allows backends to be loaded dynamically from shared libraries at runtime.
 
 ** Request bodies
-A request body is JSON text.  Build it with =gctl_api_json_object_from_params()= where the keys map one to one.  When a body is assembled by hand, every user-supplied string goes through =gctl_api_json_escape()= (quotes, backslashes and control characters escaped, UTF-8 kept), and a comma-separated option becomes an array with =gctl_api_json_csv_array()=.  Never use =g_strescape()=: it writes non-ASCII bytes as octal escapes, which are not JSON, so UTF-8 text was refused or stored as mojibake on GitLab.  Never insert a value with a bare =%s= between quotes.
+A request body is JSON text.  Build it with =gctl_api_json_object_from_params()= where the keys map one to one.  When a body is assembled by hand, every user-supplied string goes through =gctl_api_json_escape()= (quotes, backslashes and control characters escaped, UTF-8 kept), and a comma-separated option becomes an array with =gctl_api_json_csv_array()=.  Never use =g_strescape()=: it writes non-ASCII bytes as octal escapes, which are not JSON, so UTF-8 text was refused or stored as mojibake on GitLab.  Never insert a value with a bare =%s= between quotes.  A webhook body on GitHub, Forgejo and Gitea comes from =gctl_api_webhook_json()= (active, events array, =config= with url, content type and secret; =name= or =type= names the hook kind).
+
+=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any =secret=, =token= or =password= member, at any depth, is printed as =***=.  A body without one is printed byte for byte.
 
 * Resource Model
 Parsed output is normalized into =GctlResource=, which carries a small set of common fields -- kind, number, title, state, author, description, url, created_at, updated_at -- plus an =extra= hash table for anything forge- or kind-specific (a mirror's =interval=, =branch_filter= and =mirror_id=, a CI run's =branch=, a release's =tag=).

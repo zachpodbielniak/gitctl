@@ -457,8 +457,13 @@ gctl_http_client_send(
 			token_source,
 			withheld ? " (forge token withheld: not a configured host)"
 			         : "");
-		if (body != NULL && body[0] != '\0' && self->verbose)
-			g_printerr("[http] body: %s\n", body);
+		/* secrets in the body are masked, like the token */
+		if (body != NULL && body[0] != '\0' && self->verbose) {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_api_json_redact(body);
+			g_printerr("[http] body: %s\n", shown);
+		}
 	}
 
 	if (self->dry_run) {

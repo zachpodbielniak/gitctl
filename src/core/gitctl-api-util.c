@@ -333,6 +333,181 @@ gctl_api_json_literal(const gchar *json)
 	return g_strdup(json);
 }
 
+/*
+ * redact_is_secret_key:
+ * @key: a JSON member name
+ *
+ * Whether @key names a credential whose value must not be printed.
+ */
+static gboolean
+redact_is_secret_key(const gchar *key)
+{
+	return g_ascii_strcasecmp(key, "secret") == 0 ||
+	       g_ascii_strcasecmp(key, "token") == 0 ||
+	       g_ascii_strcasecmp(key, "password") == 0;
+}
+
+/*
+ * redact_node:
+ * @node: a JSON node, changed in place
+ *
+ * Replaces the value of every secret member below @node with "***".
+ *
+ * Returns: %TRUE if anything was replaced
+ */
+static gboolean
+redact_node(JsonNode *node)
+{
+	gboolean changed;
+
+	changed = FALSE;
+	if (JSON_NODE_HOLDS_OBJECT(node)) {
+		JsonObject *obj;
+		JsonObjectIter iter;
+		const gchar *member;
+		JsonNode *child;
+		g_autoptr(GPtrArray) secrets = NULL;
+		guint i;
+
+		obj = json_node_get_object(node);
+		secrets = g_ptr_array_new_with_free_func(g_free);
+
+		/* collect first: the object is not changed while iterating */
+		json_object_iter_init(&iter, obj);
+		while (json_object_iter_next(&iter, &member, &child)) {
+			if (redact_is_secret_key(member) &&
+			    !JSON_NODE_HOLDS_NULL(child))
+				g_ptr_array_add(secrets, g_strdup(member));
+			else if (redact_node(child))
+				changed = TRUE;
+		}
+		for (i = 0; i < secrets->len; i++) {
+			json_object_set_string_member(obj,
+				(const gchar *)g_ptr_array_index(secrets, i), "***");
+			changed = TRUE;
+		}
+	} else if (JSON_NODE_HOLDS_ARRAY(node)) {
+		JsonArray *arr;
+		guint i;
+
+		arr = json_node_get_array(node);
+		for (i = 0; i < json_array_get_length(arr); i++) {
+			if (redact_node(json_array_get_element(arr, i)))
+				changed = TRUE;
+		}
+	}
+
+	return changed;
+}
+
+/**
+ * gctl_api_json_redact:
+ * @json: (nullable): a request body
+ *
+ * Returns @json for printing with the value of every `secret`,
+ * `token` and `password` member (at any depth) replaced by "***".
+ * A body with no such member, or that is not JSON, is returned
+ * unchanged, byte for byte.
+ *
+ * Returns: (transfer full) (nullable): the text to print
+ */
+gchar *
+gctl_api_json_redact(const gchar *json)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	JsonNode *root;
+
+	if (json == NULL)
+		return NULL;
+
+	parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, json, -1, NULL))
+		return g_strdup(json);
+
+	root = json_parser_get_root(parser);
+	if (root == NULL || !redact_node(root))
+		return g_strdup(json);
+
+	gen = json_generator_new();
+	json_generator_set_root(gen, root);
+	return json_generator_to_data(gen, NULL);
+}
+
+/**
+ * gctl_api_webhook_json:
+ * @params: the webhook create params: `url` (required), `events`
+ *     (comma-separated, default "push"), `secret`, `content_type`
+ *     (default "json")
+ * @id_member: the member naming the hook kind ("name" on GitHub,
+ *     "type" on Forgejo and Gitea)
+ * @id_value: its value ("web", "forgejo", "gitea")
+ *
+ * Builds the GitHub-style webhook create body, an active hook with
+ * its events and a config holding the url, content type and, when
+ * given, the secret.
+ *
+ * Returns: (transfer full) (nullable): the body, %NULL without `url`
+ */
+gchar *
+gctl_api_webhook_json(
+	GHashTable   *params,
+	const gchar  *id_member,
+	const gchar  *id_value
+){
+	const gchar *url;
+	const gchar *events;
+	const gchar *secret;
+	const gchar *content_type;
+	g_autofree gchar *esc_url = NULL;
+	g_autofree gchar *esc_type = NULL;
+	g_autofree gchar *events_json = NULL;
+	GString *out;
+
+	url = gctl_api_param(params, "url");
+	if (url == NULL)
+		return NULL;
+	events = gctl_api_param(params, "events");
+	if (events == NULL)
+		events = "push";
+	secret = gctl_api_param(params, "secret");
+	content_type = gctl_api_param(params, "content_type");
+	if (content_type == NULL)
+		content_type = "json";
+
+	esc_url = gctl_api_json_escape(url);
+	esc_type = gctl_api_json_escape(content_type);
+	events_json = gctl_api_json_csv_array(events);
+
+	/* id member, active, events */
+	out = g_string_new("{");
+	if (id_member != NULL && id_value != NULL) {
+		g_autofree gchar *esc_member = NULL;
+		g_autofree gchar *esc_value = NULL;
+
+		esc_member = gctl_api_json_escape(id_member);
+		esc_value = gctl_api_json_escape(id_value);
+		g_string_append_printf(out, "\"%s\":\"%s\",",
+			esc_member, esc_value);
+	}
+	g_string_append_printf(out, "\"active\":true,\"events\":%s,",
+		events_json);
+
+	/* config: url, content type, secret */
+	g_string_append_printf(out,
+		"\"config\":{\"url\":\"%s\",\"content_type\":\"%s\"",
+		esc_url, esc_type);
+	if (secret != NULL) {
+		g_autofree gchar *esc_secret = NULL;
+
+		esc_secret = gctl_api_json_escape(secret);
+		g_string_append_printf(out, ",\"secret\":\"%s\"", esc_secret);
+	}
+	g_string_append(out, "}}");
+
+	return g_string_free(out, FALSE);
+}
+
 /**
  * gctl_api_json_csv_array:
  * @csv: (nullable): comma-separated values, e.g. "push, pull_request"

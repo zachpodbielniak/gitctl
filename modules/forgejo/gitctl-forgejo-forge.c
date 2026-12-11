@@ -243,26 +243,11 @@ forgejo_build_body(
 	if (kind == GCTL_RESOURCE_KIND_KEY && verb == GCTL_VERB_CREATE)
 		return json_keys(params, key_create);
 	if (kind == GCTL_RESOURCE_KIND_WEBHOOK && verb == GCTL_VERB_CREATE) {
-		const gchar *hook_url;
-		const gchar *events;
-
-		hook_url = gctl_api_param(params, "url");
-		events = gctl_api_param(params, "events");
-		if (hook_url == NULL)
-			return NULL;
-		if (events == NULL)
-			events = "push";
-		{
-			g_autofree gchar *esc_url = NULL;
-			g_autofree gchar *events_json = NULL;
-
-			/* --events is comma-separated: one array item each */
-			esc_url = gctl_api_json_escape(hook_url);
-			events_json = gctl_api_json_csv_array(events);
-			return g_strdup_printf(
-				"{\"config\":{\"url\":\"%s\",\"content_type\":\"json\"},\"events\":%s}",
-				esc_url, events_json);
-		}
+		/*
+		 * url, events, secret and content_type; the "type"
+		 * member names the hook kind (required by Forgejo/Gitea).
+		 */
+		return gctl_api_webhook_json(params, "type", "forgejo");
 	}
 
 	return json_keys(params, NULL);

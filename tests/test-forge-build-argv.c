@@ -267,14 +267,27 @@ test_gitlab_issue_create_utf8(void)
 		AWKWARD_TEXT);
 }
 
-/* webhook url is escaped and --events becomes a JSON array */
+/*
+ * check_webhook_create:
+ * @type: a GitHub-style forge
+ * @id_member: "name" (GitHub) or "type" (Forgejo, Gitea)
+ * @id_value: its expected value
+ *
+ * The url is escaped, --events becomes an array, and --secret and
+ * --content-type reach the hook's config; the hook is active
+ * (VENTURE #339, #343).
+ */
 static void
-check_webhook_create(GctlForgeType type)
-{
+check_webhook_create(
+	GctlForgeType  type,
+	const gchar   *id_member,
+	const gchar   *id_value
+){
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GctlHttpRequest) req = NULL;
 	g_autoptr(JsonParser) parser = NULL;
 	JsonObject *obj;
+	JsonObject *config;
 	JsonArray *events;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -282,6 +295,8 @@ check_webhook_create(GctlForgeType type)
 		g_strdup("https://hook.example/x?a=\"b\""));
 	g_hash_table_insert(params, g_strdup("events"),
 		g_strdup("push, pull_request"));
+	g_hash_table_insert(params, g_strdup("secret"), g_strdup("s3cr\"et"));
+	g_hash_table_insert(params, g_strdup("content_type"), g_strdup("form"));
 
 	req = build_kind(type, GCTL_RESOURCE_KIND_WEBHOOK,
 		GCTL_VERB_CREATE, params);
@@ -290,9 +305,16 @@ check_webhook_create(GctlForgeType type)
 
 	parser = body_object(req);
 	obj = json_node_get_object(json_parser_get_root(parser));
-	g_assert_cmpstr(json_object_get_string_member(
-		json_object_get_object_member(obj, "config"), "url"), ==,
+	g_assert_cmpstr(json_object_get_string_member(obj, id_member), ==,
+		id_value);
+	g_assert_true(json_object_get_boolean_member(obj, "active"));
+	config = json_object_get_object_member(obj, "config");
+	g_assert_cmpstr(json_object_get_string_member(config, "url"), ==,
 		"https://hook.example/x?a=\"b\"");
+	g_assert_cmpstr(json_object_get_string_member(config, "secret"), ==,
+		"s3cr\"et");
+	g_assert_cmpstr(json_object_get_string_member(config, "content_type"),
+		==, "form");
 	events = json_object_get_array_member(obj, "events");
 	g_assert_cmpuint(json_array_get_length(events), ==, 2);
 	g_assert_cmpstr(json_array_get_string_element(events, 0), ==, "push");
@@ -300,22 +322,138 @@ check_webhook_create(GctlForgeType type)
 		"pull_request");
 }
 
+/* without --secret and --content-type: json, and no secret member */
+static void
+test_forgejo_webhook_defaults(void)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *config;
+	JsonArray *events;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("url"), g_strdup("https://h/x"));
+
+	req = build_kind(GCTL_FORGE_TYPE_FORGEJO, GCTL_RESOURCE_KIND_WEBHOOK,
+		GCTL_VERB_CREATE, params);
+	if (req == NULL)
+		return;
+
+	parser = body_object(req);
+	config = json_object_get_object_member(
+		json_node_get_object(json_parser_get_root(parser)), "config");
+	g_assert_cmpstr(json_object_get_string_member(config, "content_type"),
+		==, "json");
+	g_assert_false(json_object_has_member(config, "secret"));
+	events = json_object_get_array_member(
+		json_node_get_object(json_parser_get_root(parser)), "events");
+	g_assert_cmpuint(json_array_get_length(events), ==, 1);
+	g_assert_cmpstr(json_array_get_string_element(events, 0), ==, "push");
+}
+
+/* GitLab: secret is "token", events are boolean flags */
+static void
+test_gitlab_webhook_create(void)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *obj;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("url"), g_strdup("https://h/x"));
+	g_hash_table_insert(params, g_strdup("events"),
+		g_strdup("pull_request,issues, tag_push"));
+	g_hash_table_insert(params, g_strdup("secret"), g_strdup("tok\"en"));
+
+	req = build_kind(GCTL_FORGE_TYPE_GITLAB, GCTL_RESOURCE_KIND_WEBHOOK,
+		GCTL_VERB_CREATE, params);
+	if (req == NULL)
+		return;
+
+	parser = body_object(req);
+	obj = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(obj, "url"), ==,
+		"https://h/x");
+	g_assert_cmpstr(json_object_get_string_member(obj, "token"), ==,
+		"tok\"en");
+	g_assert_true(json_object_get_boolean_member(obj,
+		"merge_requests_events"));
+	g_assert_true(json_object_get_boolean_member(obj, "issues_events"));
+	g_assert_true(json_object_get_boolean_member(obj, "tag_push_events"));
+	/* GitLab turns push on by default; asked-for events replace it */
+	g_assert_false(json_object_get_boolean_member(obj, "push_events"));
+}
+
+/* GitLab: an unknown event name is refused, naming the valid ones */
+static void
+test_gitlab_webhook_unknown_event(void)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+
+	forge = get_forge(GCTL_FORGE_TYPE_GITLAB);
+	if (forge == NULL)
+		return;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("url"), g_strdup("https://h/x"));
+	g_hash_table_insert(params, g_strdup("events"), g_strdup("push,bogus"));
+	ctx = gctl_forge_context_new(GCTL_FORGE_TYPE_GITLAB, NULL, "me",
+		"tools", "gitlab.com", NULL);
+
+	req = gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_WEBHOOK,
+		GCTL_VERB_CREATE, ctx, params, &error);
+	g_assert_null(req);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS);
+	g_assert_nonnull(strstr(error->message, "bogus"));
+	g_assert_nonnull(strstr(error->message, "merge_request"));
+}
+
+/* secrets are masked in printed bodies; other text is unchanged */
+static void
+test_api_json_redact(void)
+{
+	g_autofree gchar *plain = NULL;
+	g_autofree gchar *masked = NULL;
+	g_autofree gchar *not_json = NULL;
+
+	plain = gctl_api_json_redact("{\"default_branch\":\"ma\\\"in\"}");
+	g_assert_cmpstr(plain, ==, "{\"default_branch\":\"ma\\\"in\"}");
+
+	masked = gctl_api_json_redact(
+		"{\"config\":{\"url\":\"u\",\"secret\":\"s\"},\"token\":\"t\","
+		"\"password\":\"p\"}");
+	g_assert_null(strstr(masked, "\"s\""));
+	g_assert_null(strstr(masked, "\"t\""));
+	g_assert_null(strstr(masked, "\"p\""));
+	g_assert_nonnull(strstr(masked, "\"url\":\"u\""));
+	g_assert_nonnull(strstr(masked, "\"secret\":\"***\""));
+
+	not_json = gctl_api_json_redact("not json");
+	g_assert_cmpstr(not_json, ==, "not json");
+}
+
 static void
 test_github_webhook_create(void)
 {
-	check_webhook_create(GCTL_FORGE_TYPE_GITHUB);
+	check_webhook_create(GCTL_FORGE_TYPE_GITHUB, "name", "web");
 }
 
 static void
 test_forgejo_webhook_create(void)
 {
-	check_webhook_create(GCTL_FORGE_TYPE_FORGEJO);
+	check_webhook_create(GCTL_FORGE_TYPE_FORGEJO, "type", "forgejo");
 }
 
 static void
 test_gitea_webhook_create(void)
 {
-	check_webhook_create(GCTL_FORGE_TYPE_GITEA);
+	check_webhook_create(GCTL_FORGE_TYPE_GITEA, "type", "gitea");
 }
 
 /* pr merge --strategy is escaped */
@@ -607,6 +745,13 @@ main(
 		test_forgejo_webhook_create);
 	g_test_add_func("/forge-request/gitea/webhook-create",
 		test_gitea_webhook_create);
+	g_test_add_func("/forge-request/forgejo/webhook-defaults",
+		test_forgejo_webhook_defaults);
+	g_test_add_func("/forge-request/gitlab/webhook-create",
+		test_gitlab_webhook_create);
+	g_test_add_func("/forge-request/gitlab/webhook-unknown-event",
+		test_gitlab_webhook_unknown_event);
+	g_test_add_func("/api-util/json-redact", test_api_json_redact);
 	g_test_add_func("/forge-request/forgejo/merge-strategy-escaped",
 		test_forgejo_merge_strategy_escaped);
 	g_test_add_func("/api-util/json-escape", test_api_json_escape);

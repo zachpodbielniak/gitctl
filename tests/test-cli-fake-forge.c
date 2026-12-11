@@ -591,6 +591,24 @@ test_repo_create_default_branch_escaped(Fixture *fx, gconstpointer data)
 		"[http] body: {\"default_branch\":\"ma\\\"in\"}"));
 }
 
+/* --verbose prints the webhook body with its secret masked (#343) */
+static void
+test_webhook_secret_masked_in_verbose(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"-n", "--verbose", "webhook", "create", "--url", "https://h/x",
+		"--secret", "hunter2-do-not-print", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->err, "[http] body:"));
+	g_assert_nonnull(strstr(fx->err, "\"secret\":\"***\""));
+	g_assert_null(strstr(fx->err, "hunter2"));
+	g_assert_null(strstr(fx->out, "hunter2"));
+}
+
 int
 main(
 	int     argc,
@@ -635,6 +653,9 @@ main(
 		fixture_teardown);
 	g_test_add("/cli/forgejo/repo-create-default-branch-escaped", Fixture,
 		NULL, fixture_setup, test_repo_create_default_branch_escaped,
+		fixture_teardown);
+	g_test_add("/cli/webhook/secret-masked-in-verbose", Fixture, NULL,
+		fixture_setup, test_webhook_secret_masked_in_verbose,
 		fixture_teardown);
 	g_test_add("/cli/options/dash-body-short-option", Fixture, NULL,
 		fixture_setup, test_dash_body_with_short_option,

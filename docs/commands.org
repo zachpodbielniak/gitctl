@@ -296,16 +296,35 @@ gitctl --dry-run mirror add --url <url> --branches master
 | =delete <id>= | Delete a webhook     |
 
 ** Create Options
-| Option                | Description                                                  |
-|-----------------------+--------------------------------------------------------------|
-| =--url URL= (=-u=)      | Payload URL (required)                                       |
-| =--events LIST= (=-e=)  | Comma-separated events; default =push= (not sent on GitLab) |
+| Option                  | Description                                            |
+|-------------------------+--------------------------------------------------------|
+| =--url URL= (=-u=)        | Payload URL (required)                                 |
+| =--events LIST= (=-e=)    | Comma-separated events; default =push=                 |
+| =--secret TEXT= (=-s=)    | Signing secret (GitLab: the hook's secret token)       |
+| =--content-type TYPE=   | =json= (default) or =form=; not used on GitLab         |
 
-=--events push,pull_request= is sent as the array =["push","pull_request"]=.
+The hook is created active.  =--events push,pull_request= is sent as the array =["push","pull_request"]= on GitHub, Forgejo and Gitea.  GitLab has a flag per event instead; these names are accepted and anything else is refused:
+
+| Event name                     | GitLab flag                  |
+|--------------------------------+------------------------------|
+| =push=                         | =push_events=                |
+| =tag_push=, =tag=, =create=    | =tag_push_events=            |
+| =merge_request=, =pull_request= | =merge_requests_events=      |
+| =issues=, =issue=              | =issues_events=              |
+| =confidential_issues=          | =confidential_issues_events= |
+| =note=, =comment=              | =note_events=                |
+| =pipeline=                     | =pipeline_events=            |
+| =job=                          | =job_events=                 |
+| =deployment=                   | =deployment_events=          |
+| =release=                      | =releases_events=            |
+| =wiki=, =wiki_page=            | =wiki_page_events=           |
+
+With =--events= given, GitLab's push flag is off unless =push= is listed.  =--verbose= prints the request body with =secret=, =token= and =password= values shown as =***=.
 
 ** Examples
 #+begin_src bash
 gitctl webhook create --url https://ci.example/hook --events push,pull_request
+gitctl webhook create --url https://ci.example/hook --secret "$(pass ci/hook)"
 gitctl webhook list
 #+end_src
 
