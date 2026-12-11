@@ -172,7 +172,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 * Executor
 =GctlExecutor= still runs local git (clone, checkout, commit).
 
-- Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=.
+- Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=. The kill closes the child's pipes, so =g_subprocess_communicate()= returns on its own; it is cancelled only if it has not returned two seconds later (a grandchild still holding the pipes). Cancelling first left GLib's pipe reads pending and leaked their buffers.
 - =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning.
 - =--output= / =gctl_app_set_output_format()= is forwarded to the formatter even after =gctl_app_initialize()=.
 - Subprocess output that is not valid UTF-8 is replaced rather than failing the call.

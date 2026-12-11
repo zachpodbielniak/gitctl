@@ -81,6 +81,14 @@ format_argv(const gchar * const *argv)
  * timeout source on the default context never fires.  A watcher
  * thread polls until the deadline or @done.
  */
+/*
+ * GCTL_EXECUTOR_KILL_GRACE_US:
+ *
+ * How long communicate() may take to see EOF after the child was
+ * killed before it is cancelled.
+ */
+#define GCTL_EXECUTOR_KILL_GRACE_US (2 * G_USEC_PER_SEC)
+
 typedef struct
 {
 	GCancellable *cancellable;
@@ -95,7 +103,12 @@ typedef struct
  * @user_data: a #TimeoutKill
  *
  * Polls until the deadline.  If communicate() has not finished,
- * cancels it and force-exits the child.
+ * force-exits the child; its pipes close and communicate() returns on
+ * its own.  Only if it still has not returned after
+ * GCTL_EXECUTOR_KILL_GRACE_US (a grandchild holding the pipes open)
+ * is it cancelled.  Cancelling first made the synchronous
+ * communicate() return with its pipe reads still pending, and their
+ * buffers leaked.
  *
  * Returns: %NULL
  */
@@ -103,13 +116,27 @@ static gpointer
 timeout_watch_thread(gpointer user_data)
 {
 	TimeoutKill *data = (TimeoutKill *)user_data;
+	gint64 cancel_at;
 
+	/* wait for the deadline */
 	while (!g_atomic_int_get(&data->done)) {
-		if (g_get_monotonic_time() >= data->deadline_us) {
-			g_atomic_int_set(&data->fired, TRUE);
+		if (g_get_monotonic_time() >= data->deadline_us)
+			break;
+		g_usleep(20 * 1000);
+	}
+	if (g_atomic_int_get(&data->done))
+		return NULL;
+
+	/* deadline passed: kill the child */
+	g_atomic_int_set(&data->fired, TRUE);
+	if (data->proc != NULL)
+		g_subprocess_force_exit(data->proc);
+
+	/* give communicate() time to read EOF, then cancel it */
+	cancel_at = g_get_monotonic_time() + GCTL_EXECUTOR_KILL_GRACE_US;
+	while (!g_atomic_int_get(&data->done)) {
+		if (g_get_monotonic_time() >= cancel_at) {
 			g_cancellable_cancel(data->cancellable);
-			if (data->proc != NULL)
-				g_subprocess_force_exit(data->proc);
 			break;
 		}
 		g_usleep(20 * 1000);

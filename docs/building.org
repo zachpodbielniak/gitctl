@@ -78,7 +78,9 @@ All options are passed on the command line:
 make DEBUG=1 ASAN=1
 #+end_src
 
-This enables =-g -O0= and AddressSanitizer for catching memory errors. The output goes to =build/debug/=.
+This enables =-g -O0= and AddressSanitizer for catching memory errors. The output goes to =build/debug/=. =make DEBUG=1 ASAN=1 test= runs the whole suite with LeakSanitizer and is expected to pass with no leaks.
+
+Slow tests (such as the executor's grandchild timeout) are skipped unless asked for: =LD_LIBRARY_PATH=build/debug ./build/debug/test-executor -m slow=.
 
 ** Release Build
 #+begin_src bash

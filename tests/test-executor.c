@@ -282,6 +282,38 @@ test_executor_run_timeout(void)
 }
 
 /*
+ * test_executor_run_timeout_grandchild: a grandchild that keeps the
+ * output pipes open after the child is killed must not block the run:
+ * communicate() is cancelled after the kill grace period.  Slow (about
+ * three seconds), so it runs only with -m slow.
+ */
+static void
+test_executor_run_timeout_grandchild(void)
+{
+	g_autoptr(GctlExecutor) exec = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 start;
+	const gchar *argv[] = { "sh", "-c", "sleep 30 & sleep 30", NULL };
+
+	if (!g_test_slow()) {
+		g_test_skip("slow; run with -m slow");
+		return;
+	}
+
+	exec = gctl_executor_new();
+	gctl_executor_set_timeout(exec, 1);
+	start = g_get_monotonic_time();
+	result = gctl_executor_run(exec, argv, &error);
+
+	g_assert_null(result);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_EXECUTOR_TIMEOUT);
+	/* one second of timeout plus two of grace, with room to spare */
+	g_assert_cmpint(g_get_monotonic_time() - start, <,
+		10 * G_USEC_PER_SEC);
+}
+
+/*
  * test_executor_run_timeout_disabled: timeout 0 must not kill a
  * short-lived process.
  */
@@ -359,6 +391,8 @@ main(
 	g_test_add_func("/executor/set-timeout", test_executor_set_timeout);
 	g_test_add_func("/executor/run-timeout", test_executor_run_timeout);
 	g_test_add_func("/executor/run-timeout-disabled", test_executor_run_timeout_disabled);
+	g_test_add_func("/executor/run-timeout-grandchild",
+		test_executor_run_timeout_grandchild);
 	g_test_add_func("/executor/run-invalid-utf8", test_executor_run_invalid_utf8);
 
 	return g_test_run();

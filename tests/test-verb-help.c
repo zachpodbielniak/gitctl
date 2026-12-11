@@ -133,9 +133,9 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	g_file_set_contents(config_path, config_yaml, -1, &err);
 	g_assert_no_error(err);
 
-	module_dir = g_strdup(GCTL_DEV_MODULE_DIR);
-	fx->gitctl = g_build_filename(
-		g_path_get_dirname(module_dir), "gitctl", NULL);
+	/* gitctl sits one level above the module directory */
+	module_dir = g_path_get_dirname(GCTL_DEV_MODULE_DIR);
+	fx->gitctl = g_build_filename(module_dir, "gitctl", NULL);
 	g_assert_true(g_file_test(fx->gitctl, G_FILE_TEST_IS_EXECUTABLE));
 
 	fx->envp = g_get_environ();
