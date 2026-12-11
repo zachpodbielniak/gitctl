@@ -115,7 +115,7 @@ Displays the current version, compiler, flags, and all build options.
 make check-deps
 #+end_src
 
-Reports the status of each required pkg-config dependency and optional forge CLI tools.
+Reports the status of each required pkg-config dependency.  No forge CLI tool is needed: forge operations go to the REST API through libsoup, and only =git= is run (clone, checkout, remote lookup, commit log).
 
 ** Cleaning
 #+begin_src bash

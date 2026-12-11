@@ -40,23 +40,6 @@ gctl_forge_get_name(GctlForge *self)
 }
 
 /**
- * gctl_forge_get_cli_tool:
- * @self: a #GctlForge
- *
- * Returns the name of the CLI binary this forge delegates to (e.g. "gh",
- * "glab").
- *
- * Returns: (transfer none): the CLI tool name
- */
-const gchar *
-gctl_forge_get_cli_tool(GctlForge *self)
-{
-	g_return_val_if_fail(GCTL_IS_FORGE(self), NULL);
-
-	return GCTL_FORGE_GET_IFACE(self)->get_cli_tool(self);
-}
-
-/**
  * gctl_forge_get_forge_type:
  * @self: a #GctlForge
  *
@@ -91,23 +74,6 @@ gctl_forge_can_handle_url(
 	g_return_val_if_fail(remote_url != NULL, FALSE);
 
 	return GCTL_FORGE_GET_IFACE(self)->can_handle_url(self, remote_url);
-}
-
-/**
- * gctl_forge_is_available:
- * @self: a #GctlForge
- *
- * Checks whether the CLI tool required by this forge (as returned by
- * gctl_forge_get_cli_tool()) is present in the user's PATH.
- *
- * Returns: %TRUE if the CLI tool is available
- */
-gboolean
-gctl_forge_is_available(GctlForge *self)
-{
-	g_return_val_if_fail(GCTL_IS_FORGE(self), FALSE);
-
-	return GCTL_FORGE_GET_IFACE(self)->is_available(self);
 }
 
 /**

@@ -66,14 +66,15 @@ Boxed Types (GType-registered, not GObject)
 * Forge Abstraction Layer
 The =GctlForge= GInterface defines the contract that all forge backends must implement:
 
-- *Identity*: =get_name()=, =get_cli_tool()= (historical name only), =get_forge_type()=
+- *Identity*: =get_name()=, =get_forge_type()=
 - *Detection*: =can_handle_url()= -- returns TRUE if the forge recognizes a remote URL
-- *Availability*: =is_available()= -- REST backends always return TRUE; missing tokens fail at request time
 - *Request building*: =build_request()= -- constructs a =GctlHttpRequest= for a resource/verb pair
 - *Output parsing*: =parse_list_output()=, =parse_get_output()= -- parses REST JSON into normalized =GctlResource= objects
 - *API passthrough*: =build_api_request()= -- constructs a request for a raw REST path
 
 Each forge backend is a =GctlModule= subclass that also implements =GctlForge=. This allows backends to be loaded dynamically from shared libraries at runtime.
+
+Before 0.3.0 the interface also had =get_cli_tool()= and =is_available()=, =GctlForgeContext= carried a =cli_tool= and the config a per-forge =cli:= key, all left over from when gitctl ran =gh=, =glab=, =fj= and =tea=.  They were removed in 0.3.0; a =cli:= key in an older config is ignored with a warning.  A missing token fails at request time.
 
 ** Request bodies
 A request body is JSON text.  Build it with =gctl_api_json_object_from_params()= where the keys map one to one.  When a body is assembled by hand, every user-supplied string goes through =gctl_api_json_escape()= (quotes, backslashes and control characters escaped, UTF-8 kept), and a comma-separated option becomes an array with =gctl_api_json_csv_array()=.  Never use =g_strescape()=: it writes non-ASCII bytes as octal escapes, which are not JSON, so UTF-8 text was refused or stored as mojibake on GitLab.  Never insert a value with a bare =%s= between quotes.  A webhook body on GitHub, Forgejo and Gitea comes from =gctl_api_webhook_json()= (active, events array, =config= with url, content type and secret; =name= or =type= names the hook kind).

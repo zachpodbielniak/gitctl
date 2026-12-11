@@ -35,12 +35,6 @@ github_forge_get_name(GctlForge *self)
 	return "GitHub";
 }
 
-static const gchar *
-github_forge_get_cli_tool(GctlForge *self)
-{
-	return "gh";
-}
-
 static GctlForgeType
 github_forge_get_forge_type(GctlForge *self)
 {
@@ -55,12 +49,6 @@ github_forge_can_handle_url(
 	if (remote_url == NULL)
 		return FALSE;
 	return (strstr(remote_url, "github.com") != NULL);
-}
-
-static gboolean
-github_forge_is_available(GctlForge *self)
-{
-	return TRUE;
 }
 
 static void
@@ -513,10 +501,8 @@ static void
 gctl_github_forge_forge_init(GctlForgeInterface *iface)
 {
 	iface->get_name = github_forge_get_name;
-	iface->get_cli_tool = github_forge_get_cli_tool;
 	iface->get_forge_type = github_forge_get_forge_type;
 	iface->can_handle_url = github_forge_can_handle_url;
-	iface->is_available = github_forge_is_available;
 	iface->build_request = github_forge_build_request;
 	iface->parse_list_output = github_forge_parse_list_output;
 	iface->parse_get_output = github_forge_parse_get_output;

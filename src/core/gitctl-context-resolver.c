@@ -456,7 +456,6 @@ gctl_context_resolver_resolve(
 	g_autofree gchar *owner = NULL;
 	g_autofree gchar *repo = NULL;
 	GctlForgeType forge_type;
-	const gchar *cli_path;
 	GctlForgeContext *ctx;
 
 	g_return_val_if_fail(GCTL_IS_CONTEXT_RESOLVER(self), NULL);
@@ -588,7 +587,6 @@ gctl_context_resolver_resolve(
 	}
 
 	/* Step 4: Get CLI tool path */
-	cli_path = gctl_config_get_cli_path(self->config, forge_type);
 
 	/* Step 5: Build the forge context boxed type */
 	ctx = gctl_forge_context_new(
@@ -596,8 +594,7 @@ gctl_context_resolver_resolve(
 		url,
 		owner,
 		repo,
-		host,
-		cli_path);
+		host);
 
 	{
 		const gchar *api_url;

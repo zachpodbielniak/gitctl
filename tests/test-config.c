@@ -61,24 +61,6 @@ test_config_default_hosts(void)
 	g_assert_cmpstr(fj_host, ==, "codeberg.org");
 }
 
-/* test_config_cli_paths: verify gh, glab, fj, tea defaults */
-static void
-test_config_cli_paths(void)
-{
-	g_autoptr(GctlConfig) config = NULL;
-
-	config = gctl_config_new();
-
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_GITHUB),
-	                ==, "gh");
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_GITLAB),
-	                ==, "glab");
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_FORGEJO),
-	                ==, "fj");
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_GITEA),
-	                ==, "tea");
-}
-
 /*
  * test_config_forge_for_host: verify hostname-to-forge mapping
  * github.com->GITHUB, gitlab.com->GITLAB, codeberg.org->FORGEJO,
@@ -261,7 +243,6 @@ test_config_load_yaml(void)
 		"    hosts:\n"
 		"      - git.example.com\n"
 		"      - codeberg.org\n"
-		"    cli: fj\n"
 		"\n"
 		"aliases:\n"
 		"  prl: \"pr list\"\n"
@@ -457,11 +438,12 @@ test_config_env_override_github(void)
 }
 
 /*
- * test_config_load_yaml_cli_override: verify that a forge's "cli"
- * key in the YAML config overrides the default CLI path
+ * test_config_load_yaml_cli_ignored: a forge's "cli" key from an older
+ * config (gitctl no longer runs forge CLI tools) is reported with a
+ * warning and the rest of the forge's settings still load
  */
 static void
-test_config_load_yaml_cli_override(void)
+test_config_load_yaml_cli_ignored(void)
 {
 	g_autoptr(GctlConfig) config = NULL;
 	g_autoptr(GError) error = NULL;
@@ -473,7 +455,7 @@ test_config_load_yaml_cli_override(void)
 	tmpdir = g_dir_make_tmp("gitctl-config-XXXXXX", &error);
 	g_assert_no_error(error);
 
-	config_path = g_build_filename(tmpdir, "cli-override.yaml", NULL);
+	config_path = g_build_filename(tmpdir, "cli-ignored.yaml", NULL);
 
 	fp = fopen(config_path, "w");
 	g_assert_nonnull(fp);
@@ -481,25 +463,22 @@ test_config_load_yaml_cli_override(void)
 		"forges:\n"
 		"  github:\n"
 		"    cli: /usr/local/bin/gh-custom\n"
-		"  gitlab:\n"
-		"    cli: /opt/glab\n"
+		"    default_host: ghe.example.com\n"
 	);
 	fclose(fp);
 
 	config = gctl_config_new();
+	g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+		"*forges.github.cli is no longer used*");
 	ok = gctl_config_load(config, config_path, &error);
+	g_test_assert_expected_messages();
 
 	g_assert_true(ok);
 	g_assert_no_error(error);
 
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_GITHUB),
-	                ==, "/usr/local/bin/gh-custom");
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_GITLAB),
-	                ==, "/opt/glab");
-
-	/* Forgejo should remain as default since it was not overridden */
-	g_assert_cmpstr(gctl_config_get_cli_path(config, GCTL_FORGE_TYPE_FORGEJO),
-	                ==, "fj");
+	/* the forge's other settings are still read */
+	g_assert_cmpstr(gctl_config_get_default_host(config,
+		GCTL_FORGE_TYPE_GITHUB), ==, "ghe.example.com");
 
 	/* Cleanup */
 	g_unlink(config_path);
@@ -646,7 +625,6 @@ main(
 	g_test_add_func("/config/new", test_config_new);
 	g_test_add_func("/config/defaults", test_config_defaults);
 	g_test_add_func("/config/default-hosts", test_config_default_hosts);
-	g_test_add_func("/config/cli-paths", test_config_cli_paths);
 	g_test_add_func("/config/forge-for-host", test_config_forge_for_host);
 	g_test_add_func("/config/set-default-remote", test_config_set_default_remote);
 	g_test_add_func("/config/set-default-output-format", test_config_set_default_output_format);
@@ -661,7 +639,8 @@ main(
 	g_test_add_func("/config/load-partial-yaml", test_config_load_partial_yaml);
 	g_test_add_func("/config/default-host-env-override", test_config_default_host_env_override);
 	g_test_add_func("/config/env-override-github", test_config_env_override_github);
-	g_test_add_func("/config/load-yaml-cli-override", test_config_load_yaml_cli_override);
+	g_test_add_func("/config/load-yaml-cli-ignored",
+		test_config_load_yaml_cli_ignored);
 	g_test_add_func("/config/forge-token-origins", test_config_forge_token_origins);
 	g_test_add_func("/config/tilde-token-file", test_config_tilde_token_file);
 

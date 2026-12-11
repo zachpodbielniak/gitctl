@@ -625,14 +625,12 @@ setup_mirror_to(
 		g_autoptr(GHashTable) create_params = NULL;
 		g_autoptr(GError) create_error = NULL;
 		g_autoptr(GctlCommandResult) create_result = NULL;
-		const gchar *dest_cli;
 
-		dest_cli = gctl_config_get_cli_path(config, dest_forge_type);
 
 		dest_context = gctl_forge_context_new(
 		    dest_forge_type, mirror_url,
 		    dest_owner, dest_repo,
-		    dest_host, dest_cli);
+		    dest_host);
 
 		create_params = g_hash_table_new_full(
 		    g_str_hash, g_str_equal, g_free, g_free);
@@ -677,13 +675,11 @@ setup_mirror_to(
 	if ((make_private || make_public) && dest_forge != NULL)
 	{
 		g_autoptr(GctlForgeContext) vis_context = NULL;
-		const gchar *vis_cli;
 
-		vis_cli = gctl_config_get_cli_path(config, dest_forge_type);
 		vis_context = gctl_forge_context_new(
 		    dest_forge_type, mirror_url,
 		    dest_owner, dest_repo,
-		    dest_host, vis_cli);
+		    dest_host);
 
 		gctl_cmd_ensure_repo_visibility(
 		    dest_forge, vis_context, gctl_app_get_http_client(app),
@@ -1010,8 +1006,7 @@ cmd_repo_create(
 			if (forge != NULL && bowner != NULL)
 			{
 				bctx = gctl_forge_context_new(
-				    ft, NULL, bowner, repo_name, bhost,
-				    gctl_config_get_cli_path(bcfg, ft));
+				    ft, NULL, bowner, repo_name, bhost);
 
 				{
 					g_autofree gchar *esc = NULL;
@@ -1109,8 +1104,7 @@ cmd_repo_create(
 			g_autoptr(GctlForgeContext) vctx = NULL;
 
 			vctx = gctl_forge_context_new(
-			    vft, NULL, vowner, vrepo, vhost,
-			    gctl_config_get_cli_path(vcfg, vft));
+			    vft, NULL, vowner, vrepo, vhost);
 
 			gctl_cmd_ensure_repo_visibility(
 			    vforge, vctx, gctl_app_get_http_client(app),
@@ -1142,7 +1136,6 @@ cmd_repo_create(
 			GctlContextResolver *res;
 			GctlForgeType ft;
 			const gchar *host;
-			const gchar *cli;
 			g_autofree gchar *owner = NULL;
 
 			res = gctl_app_get_resolver(app);
@@ -1150,7 +1143,6 @@ cmd_repo_create(
 			if (ft == GCTL_FORGE_TYPE_UNKNOWN)
 				ft = gctl_config_get_default_forge(config);
 			host = gctl_config_get_default_host(config, ft);
-			cli = gctl_config_get_cli_path(config, ft);
 
 			/* Try -R flag first */
 			{
@@ -1196,7 +1188,7 @@ cmd_repo_create(
 			}
 
 			source_context = gctl_forge_context_new(
-			    ft, NULL, owner, repo_name, host, cli);
+			    ft, NULL, owner, repo_name, host);
 		}
 
 		for (m = 0; opt_mirror_to[m] != NULL; m++)
@@ -1872,7 +1864,6 @@ cmd_repo_mass_migrate(
 	GctlForge *source_forge;
 	GctlForge *dest_forge;
 	const gchar *dest_host;
-	const gchar *dest_cli;
 	g_autoptr(GPtrArray) repos = NULL;
 	g_autoptr(GError) error = NULL;
 	gboolean is_dry_run;
@@ -1900,7 +1891,6 @@ cmd_repo_mass_migrate(
 	source_forge = gctl_module_manager_find_forge(mm, source_forge_type);
 	dest_forge = gctl_module_manager_find_forge(mm, dest_forge_type);
 	dest_host = gctl_config_get_default_host(config, dest_forge_type);
-	dest_cli = gctl_config_get_cli_path(config, dest_forge_type);
 
 	if (source_forge == NULL || dest_forge == NULL)
 	{
@@ -1921,13 +1911,11 @@ cmd_repo_mass_migrate(
 		g_autoptr(GctlForgeContext) src_context = NULL;
 		g_autoptr(GHashTable) list_params = NULL;
 		g_autoptr(GctlCommandResult) list_result = NULL;
-		const gchar *src_cli;
 
 
-		src_cli = gctl_config_get_cli_path(config, source_forge_type);
 		src_context = gctl_forge_context_new(
 		    source_forge_type, NULL, source_owner, NULL,
-		    source_host, src_cli);
+		    source_host);
 
 		list_params = g_hash_table_new_full(
 		    g_str_hash, g_str_equal, g_free, g_free);
@@ -2136,7 +2124,7 @@ cmd_repo_mass_migrate(
 		/* Build destination context for this repo */
 		dest_ctx = gctl_forge_context_new(
 		    dest_forge_type, NULL, owner_on_dest, rname,
-		    dest_host, dest_cli);
+		    dest_host);
 
 		/* Try forge-native migrate */
 		mig_result = gctl_cmd_forge_call(
@@ -2321,7 +2309,6 @@ cmd_repo_migrate(
 	GctlForge *dest_forge;
 	const gchar *source_url;
 	const gchar *dest_host;
-	const gchar *dest_cli;
 	g_autofree gchar *repo_name = NULL;
 	g_autofree gchar *source_host = NULL;
 	g_autofree gchar *source_owner = NULL;
@@ -2529,7 +2516,6 @@ cmd_repo_migrate(
 
 	/* Get destination host and CLI path from config */
 	dest_host = gctl_config_get_default_host(config, dest_forge_type);
-	dest_cli = gctl_config_get_cli_path(config, dest_forge_type);
 
 	if (verbose)
 	{
@@ -2636,8 +2622,7 @@ cmd_repo_migrate(
 		    NULL,           /* remote_url: not yet known */
 		    source_owner,   /* owner: reuse source owner as default */
 		    repo_name,
-		    dest_host,
-		    dest_cli);
+		    dest_host);
 
 		/* REST backends do not implement a native migrate verb. */
 		{
@@ -2769,8 +2754,7 @@ cmd_repo_migrate(
 			    NULL,
 			    source_owner,
 			    repo_name,
-			    dest_host,
-			    dest_cli);
+			    dest_host);
 
 			/* Auto-detect username/token for the source forge */
 			mirror_username = source_owner;
@@ -2864,8 +2848,7 @@ cmd_repo_migrate(
 			    NULL,
 			    source_owner,
 			    repo_name,
-			    dest_host,
-			    dest_cli);
+			    dest_host);
 
 			for (m = 0; opt_migrate_mirror_to[m] != NULL; m++)
 			{

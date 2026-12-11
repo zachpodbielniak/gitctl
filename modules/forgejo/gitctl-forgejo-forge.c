@@ -35,12 +35,6 @@ forgejo_forge_get_name(GctlForge *self)
 	return "Forgejo";
 }
 
-static const gchar *
-forgejo_forge_get_cli_tool(GctlForge *self)
-{
-	return "fj";
-}
-
 static GctlForgeType
 forgejo_forge_get_forge_type(GctlForge *self)
 {
@@ -55,12 +49,6 @@ forgejo_forge_can_handle_url(
 	if (remote_url == NULL)
 		return FALSE;
 	return (strstr(remote_url, "codeberg.org") != NULL);
-}
-
-static gboolean
-forgejo_forge_is_available(GctlForge *self)
-{
-	return TRUE;
 }
 
 static void
@@ -533,10 +521,8 @@ static void
 gctl_forgejo_forge_forge_init(GctlForgeInterface *iface)
 {
 	iface->get_name = forgejo_forge_get_name;
-	iface->get_cli_tool = forgejo_forge_get_cli_tool;
 	iface->get_forge_type = forgejo_forge_get_forge_type;
 	iface->can_handle_url = forgejo_forge_can_handle_url;
-	iface->is_available = forgejo_forge_is_available;
 	iface->build_request = forgejo_forge_build_request;
 	iface->parse_list_output = forgejo_forge_parse_list_output;
 	iface->parse_get_output = forgejo_forge_parse_get_output;

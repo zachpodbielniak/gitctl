@@ -27,8 +27,8 @@ G_BEGIN_DECLS
  * GctlForgeContext:
  *
  * An opaque boxed type that captures the detected forge environment for
- * a git repository: the forge type, remote URL components, and the
- * resolved path to the corresponding CLI tool.
+ * a git repository: the forge type, the remote URL and its owner,
+ * repository and host, and the REST API origin requests go to.
  */
 struct _GctlForgeContext
 {
@@ -37,7 +37,6 @@ struct _GctlForgeContext
 	gchar         *owner;
 	gchar         *repo_name;
 	gchar         *host;
-	gchar         *cli_tool;
 	gchar         *api_base;
 };
 
@@ -58,7 +57,6 @@ gctl_forge_context_get_type(void) G_GNUC_CONST;
  * @owner: (nullable): the repository owner or namespace
  * @repo_name: (nullable): the repository name
  * @host: (nullable): the hostname of the forge
- * @cli_tool: (nullable): resolved path to the CLI tool (gh, glab, fj, tea)
  *
  * Creates a new #GctlForgeContext.  All strings are deep-copied.
  *
@@ -70,8 +68,7 @@ gctl_forge_context_new(
 	const gchar    *remote_url,
 	const gchar    *owner,
 	const gchar    *repo_name,
-	const gchar    *host,
-	const gchar    *cli_tool
+	const gchar    *host
 );
 
 /**
@@ -149,17 +146,6 @@ gctl_forge_context_get_repo_name(const GctlForgeContext *self);
  */
 const gchar *
 gctl_forge_context_get_host(const GctlForgeContext *self);
-
-/**
- * gctl_forge_context_get_cli_tool:
- * @self: a #GctlForgeContext
- *
- * Returns the resolved path to the CLI tool.
- *
- * Returns: (transfer none) (nullable): the CLI tool path
- */
-const gchar *
-gctl_forge_context_get_cli_tool(const GctlForgeContext *self);
 
 /**
  * gctl_forge_context_get_api_base:

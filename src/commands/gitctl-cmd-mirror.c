@@ -610,14 +610,11 @@ cmd_mirror_add(
 				g_autoptr(GHashTable) create_params = NULL;
 				g_autoptr(GError) create_error = NULL;
 				g_autoptr(GctlCommandResult) create_result = NULL;
-				const gchar *dest_cli;
 
-				dest_cli = gctl_config_get_cli_path(
-				    config, dest_forge_type);
 				dest_context = gctl_forge_context_new(
 				    dest_forge_type, cur_url,
 				    dest_owner, dest_repo,
-				    dest_host, dest_cli);
+				    dest_host);
 				create_params = g_hash_table_new_full(
 				    g_str_hash, g_str_equal, g_free, g_free);
 				g_hash_table_insert(create_params,

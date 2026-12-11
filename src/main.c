@@ -328,7 +328,7 @@ print_usage(void)
 	g_print("Usage: gitctl [options] <command> <verb> [args]\n");
 	g_print("\n");
 	g_print("A kubectl-like CLI for managing git repositories across forges.\n");
-	g_print("Supports GitHub (gh), GitLab (glab), Forgejo (fj), and Gitea (tea).\n");
+	g_print("Supports GitHub, GitLab, Forgejo and Gitea through their REST APIs.\n");
 	g_print("\n");
 	g_print("Commands:\n");
 

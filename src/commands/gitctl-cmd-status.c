@@ -227,8 +227,8 @@ gctl_cmd_status(
 	        gctl_forge_context_get_host(context));
 	g_print("  Repository: %s\n", owner_repo);
 
-	/* Gather counts if forge module is available */
-	if (forge != NULL && gctl_forge_is_available(forge))
+	/* Gather counts when the forge's module is loaded */
+	if (forge != NULL)
 	{
 		pr_count = count_open_resources(
 		    app, GCTL_RESOURCE_KIND_PR, forge, context);

@@ -29,10 +29,8 @@ G_DECLARE_INTERFACE(GctlForge, gctl_forge, GCTL, FORGE, GObject)
  * GctlForgeInterface:
  * @parent_iface: the parent interface
  * @get_name: returns the human-readable forge name
- * @get_cli_tool: historical name; unused for execution
  * @get_forge_type: returns the #GctlForgeType for this forge
  * @can_handle_url: returns %TRUE if this forge can handle @remote_url
- * @is_available: returns %TRUE if this backend can make REST calls
  * @build_request: builds a REST request for the given operation
  * @parse_list_output: parses REST JSON into a #GPtrArray of #GctlResource
  * @parse_get_output: parses REST JSON into a single #GctlResource
@@ -48,15 +46,11 @@ struct _GctlForgeInterface
 
 	/* Identity */
 	const gchar      *(*get_name)           (GctlForge *self);
-	const gchar      *(*get_cli_tool)       (GctlForge *self);
 	GctlForgeType     (*get_forge_type)     (GctlForge *self);
 
 	/* Detection — returns TRUE if this forge can handle the given remote URL */
 	gboolean          (*can_handle_url)     (GctlForge    *self,
 	                                         const gchar  *remote_url);
-
-	/* Check if this backend can issue REST calls */
-	gboolean          (*is_available)       (GctlForge *self);
 
 	/*
 	 * Build a REST request for a given operation.
@@ -106,18 +100,6 @@ const gchar *
 gctl_forge_get_name(GctlForge *self);
 
 /**
- * gctl_forge_get_cli_tool:
- * @self: a #GctlForge
- *
- * Returns a historical CLI binary name.  gitctl talks to the REST API
- * directly and does not spawn this tool.
- *
- * Returns: (transfer none): the CLI tool name
- */
-const gchar *
-gctl_forge_get_cli_tool(GctlForge *self);
-
-/**
  * gctl_forge_get_forge_type:
  * @self: a #GctlForge
  *
@@ -143,18 +125,6 @@ gctl_forge_can_handle_url(
 	GctlForge    *self,
 	const gchar  *remote_url
 );
-
-/**
- * gctl_forge_is_available:
- * @self: a #GctlForge
- *
- * Checks whether this forge backend can make REST calls.  Token
- * lookup happens at request time.
- *
- * Returns: %TRUE if the CLI tool is available
- */
-gboolean
-gctl_forge_is_available(GctlForge *self);
 
 /**
  * gctl_forge_build_request:

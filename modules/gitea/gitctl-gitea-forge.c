@@ -35,12 +35,6 @@ gitea_forge_get_name(GctlForge *self)
 	return "Gitea";
 }
 
-static const gchar *
-gitea_forge_get_cli_tool(GctlForge *self)
-{
-	return "tea";
-}
-
 static GctlForgeType
 gitea_forge_get_forge_type(GctlForge *self)
 {
@@ -55,12 +49,6 @@ gitea_forge_can_handle_url(
 	if (remote_url == NULL)
 		return FALSE;
 	return (strstr(remote_url, "gitea.com") != NULL);
-}
-
-static gboolean
-gitea_forge_is_available(GctlForge *self)
-{
-	return TRUE;
 }
 
 static void
@@ -533,10 +521,8 @@ static void
 gctl_gitea_forge_forge_init(GctlForgeInterface *iface)
 {
 	iface->get_name = gitea_forge_get_name;
-	iface->get_cli_tool = gitea_forge_get_cli_tool;
 	iface->get_forge_type = gitea_forge_get_forge_type;
 	iface->can_handle_url = gitea_forge_can_handle_url;
-	iface->is_available = gitea_forge_is_available;
 	iface->build_request = gitea_forge_build_request;
 	iface->parse_list_output = gitea_forge_parse_list_output;
 	iface->parse_get_output = gitea_forge_parse_get_output;

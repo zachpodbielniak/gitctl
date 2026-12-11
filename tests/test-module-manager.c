@@ -203,8 +203,6 @@ test_manager_load_real_modules(void)
 		if (github_forge != NULL) {
 			g_assert_cmpstr(gctl_forge_get_name(github_forge),
 			                ==, "GitHub");
-			g_assert_cmpstr(gctl_forge_get_cli_tool(github_forge),
-			                ==, "gh");
 			g_assert_cmpint(gctl_forge_get_forge_type(github_forge),
 			                ==, GCTL_FORGE_TYPE_GITHUB);
 		}
@@ -212,8 +210,6 @@ test_manager_load_real_modules(void)
 		if (gitlab_forge != NULL) {
 			g_assert_cmpstr(gctl_forge_get_name(gitlab_forge),
 			                ==, "GitLab");
-			g_assert_cmpstr(gctl_forge_get_cli_tool(gitlab_forge),
-			                ==, "glab");
 			g_assert_cmpint(gctl_forge_get_forge_type(gitlab_forge),
 			                ==, GCTL_FORGE_TYPE_GITLAB);
 		}

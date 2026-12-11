@@ -23,7 +23,6 @@ struct _GctlConfig
 	gchar            *default_branch;
 	GctlForgeType     default_forge;
 	GHashTable       *forge_hosts;   /* gchar* hostname -> GINT_TO_POINTER(GctlForgeType) */
-	GHashTable       *cli_paths;     /* gchar* forge key -> gchar* path */
 	GHashTable       *default_hosts; /* gchar* forge key -> gchar* default hostname */
 	GHashTable       *ssh_hosts;    /* gchar* forge key -> gchar* SSH hostname */
 	GHashTable       *aliases;       /* gchar* alias -> gchar* expanded */
@@ -44,7 +43,7 @@ G_DEFINE_TYPE(GctlConfig, gctl_config, G_TYPE_OBJECT)
  * @forge_type: a #GctlForgeType
  *
  * Returns a static string key for @forge_type suitable for use as a
- * hash-table key in the cli_paths table.
+ * hash-table key in the per-forge tables.
  */
 static const gchar *
 forge_type_key(GctlForgeType forge_type)
@@ -109,20 +108,6 @@ populate_defaults(GctlConfig *self)
 	g_hash_table_insert(self->forge_hosts,
 	                    g_strdup("codeberg.org"),
 	                    GINT_TO_POINTER(GCTL_FORGE_TYPE_FORGEJO));
-
-	/* CLI tool path defaults */
-	g_hash_table_insert(self->cli_paths,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_GITHUB)),
-	                    g_strdup("gh"));
-	g_hash_table_insert(self->cli_paths,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_GITLAB)),
-	                    g_strdup("glab"));
-	g_hash_table_insert(self->cli_paths,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_FORGEJO)),
-	                    g_strdup("fj"));
-	g_hash_table_insert(self->cli_paths,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_GITEA)),
-	                    g_strdup("tea"));
 
 	/* Default host per forge — matches the forge_hosts entries above */
 	g_hash_table_insert(self->default_hosts,
@@ -235,8 +220,7 @@ drop_hosts_for_forge(
  *   - Looks up "hosts" (a sequence of strings or mappings).  When
  *     the key is present it replaces the built-in hosts for that
  *     forge, then inserts each hostname into the forge_hosts table.
- *   - Looks up "cli" (a string) and inserts/replaces the entry in
- *     the cli_paths hash table.
+ *   - Warns about a "cli" key: forge CLI tools are no longer used.
  *
  * Unrecognised forge names are skipped with a warning.
  */
@@ -263,7 +247,6 @@ apply_forges_override(
 		YamlNode      *forge_node;
 		YamlMapping   *forge_map;
 		GctlForgeType  ft;
-		const gchar   *cli_val;
 		YamlSequence  *hosts_seq;
 		guint          n_hosts;
 		guint          j;
@@ -287,13 +270,15 @@ apply_forges_override(
 		if (forge_map == NULL)
 			continue;
 
-		/* cli override (kept for older configs; unused at runtime) */
-		cli_val = yaml_mapping_get_string_member(forge_map, "cli");
-		if (cli_val != NULL) {
-			g_hash_table_insert(self->cli_paths,
-			                    g_strdup(forge_type_key(ft)),
-			                    g_strdup(cli_val));
-		}
+		/*
+		 * "cli" named the forge's CLI tool (gh, glab, fj, tea).
+		 * gitctl calls the REST API and never runs one, so an older
+		 * config's key is ignored with a note to remove it.
+		 */
+		if (yaml_mapping_has_member(forge_map, "cli"))
+			g_warning("gitctl: forges.%s.cli is no longer used (gitctl "
+			          "calls the forge's REST API); remove it",
+			          forge_name);
 
 		{
 			const gchar *token;
@@ -494,7 +479,6 @@ gctl_config_finalize(GObject *object)
 	g_free(self->default_remote);
 	g_free(self->default_branch);
 	g_clear_pointer(&self->forge_hosts, g_hash_table_unref);
-	g_clear_pointer(&self->cli_paths, g_hash_table_unref);
 	g_clear_pointer(&self->default_hosts, g_hash_table_unref);
 	g_clear_pointer(&self->ssh_hosts, g_hash_table_unref);
 	g_clear_pointer(&self->aliases, g_hash_table_unref);
@@ -524,8 +508,6 @@ gctl_config_init(GctlConfig *self)
 
 	self->forge_hosts   = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, NULL);
-	self->cli_paths     = g_hash_table_new_full(g_str_hash, g_str_equal,
-	                                            g_free, g_free);
 	self->default_hosts = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                            g_free, g_free);
 	self->ssh_hosts     = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -795,17 +777,6 @@ gctl_config_get_ssh_host(
 
 	/* Fall back to default host (same host for HTTPS and SSH) */
 	return gctl_config_get_default_host(self, forge_type);
-}
-
-const gchar *
-gctl_config_get_cli_path(
-	GctlConfig   *self,
-	GctlForgeType forge_type
-){
-	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
-
-	return (const gchar *)g_hash_table_lookup(
-		self->cli_paths, forge_type_key(forge_type));
 }
 
 /**

@@ -183,7 +183,7 @@ check-deps:
 		fi; \
 	done
 	@echo ""
-	@echo "Forge operations use libsoup REST calls; gh/glab/fj/tea are not required."
+	@echo "Forge operations use libsoup REST calls; only git is needed at run time."
 
 # ── Help ─────────────────────────────────────────────────────────────
 
