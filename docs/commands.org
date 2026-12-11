@@ -188,22 +188,26 @@ gitctl repo browse                          # Open repo in browser
 |----------------+-----------------------|
 | =list=         | List releases         |
 | =get <tag>=    | View a single release |
-| =create <tag>= | Create a new release  |
+| =create [tag]= | Create a new release  |
 | =delete <tag>= | Delete a release      |
 
 ** Create Options
-| Option         | Description         |
-|----------------+---------------------|
-| =--title TEXT= | Release title       |
-| =--body TEXT=  | Release notes       |
-| =--draft=      | Create as draft     |
-| =--prerelease= | Mark as pre-release |
+| Option              | Description                                  |
+|---------------------+----------------------------------------------|
+| =--tag TAG= (=-T=)    | Tag name; or give it as the first argument   |
+| =--title TEXT= (=-t=) | Release title                                |
+| =--notes TEXT= (=-n=) | Release notes                                |
+| =--draft= (=-d=)      | Create as draft (not on GitLab)              |
+| =--prerelease= (=-p=) | Mark as pre-release (not on GitLab)          |
+
+GitLab releases have no draft or pre-release flag, so =--draft= and =--prerelease= are not sent there; the notes become the release description.
 
 ** Examples
 #+begin_src bash
 gitctl release list                         # List releases
 gitctl release get v1.0.0                   # View release v1.0.0
 gitctl release create v1.0.0 --title "1.0"  # Create a release
+gitctl release create v1.1.0-rc1 -n "$(cat NOTES.org)" --prerelease
 gitctl release delete v0.9.0               # Delete a release
 #+end_src
 

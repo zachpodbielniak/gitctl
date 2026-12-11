@@ -208,9 +208,23 @@ github_build_body(
 			val = gctl_api_param(params, "name");
 		if (val != NULL)
 			g_hash_table_insert(mapped, g_strdup("name"), g_strdup(val));
-		val = gctl_api_param(params, "body");
+		/*
+		 * The CLI passes the release notes as "notes"; "body"
+		 * is kept for callers that use the API's own name.
+		 */
+		val = gctl_api_param(params, "notes");
+		if (val == NULL)
+			val = gctl_api_param(params, "body");
 		if (val != NULL)
 			g_hash_table_insert(mapped, g_strdup("body"), g_strdup(val));
+		/* "true"/"false" strings become JSON booleans */
+		val = gctl_api_param(params, "draft");
+		if (val != NULL)
+			g_hash_table_insert(mapped, g_strdup("draft"), g_strdup(val));
+		val = gctl_api_param(params, "prerelease");
+		if (val != NULL)
+			g_hash_table_insert(mapped, g_strdup("prerelease"),
+			                    g_strdup(val));
 		return json_keys(mapped, release_create);
 	}
 	if (kind == GCTL_RESOURCE_KIND_LABEL && verb == GCTL_VERB_CREATE)

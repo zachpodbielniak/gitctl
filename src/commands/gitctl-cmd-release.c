@@ -183,10 +183,14 @@ cmd_release_create(
 	};
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
-	        "- create a release", entries))
+	        "[TAG] - create a release", entries))
 	{
 		return 1;
 	}
+
+	/* the tag may also be given as the first argument */
+	if (tag == NULL && argc >= 2)
+		tag = g_strdup(argv[1]);
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 

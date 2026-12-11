@@ -76,6 +76,106 @@ build_repo(
 	return req;
 }
 
+/*
+ * build_release_create:
+ * @type: the forge
+ *
+ * Builds "release create" with the params the CLI sends for
+ * `release create -T v1 -t Title -n NOTES -d -p` (VENTURE #335).
+ *
+ * Returns: (transfer full) (nullable): the request, %NULL when skipped
+ */
+static GctlHttpRequest *
+build_release_create(GctlForgeType type)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+	GctlHttpRequest *req;
+
+	forge = get_forge(type);
+	if (forge == NULL)
+		return NULL;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("tag"), g_strdup("v1"));
+	g_hash_table_insert(params, g_strdup("title"), g_strdup("Title"));
+	g_hash_table_insert(params, g_strdup("notes"),
+		g_strdup("line one\nline two"));
+	g_hash_table_insert(params, g_strdup("draft"), g_strdup("true"));
+	g_hash_table_insert(params, g_strdup("prerelease"), g_strdup("true"));
+
+	ctx = gctl_forge_context_new(type, NULL, "me", "tools",
+		(type == GCTL_FORGE_TYPE_GITHUB) ? "github.com" :
+		(type == GCTL_FORGE_TYPE_GITLAB) ? "gitlab.com" :
+		(type == GCTL_FORGE_TYPE_FORGEJO) ? "codeberg.org" :
+		"gitea.com",
+		NULL);
+
+	req = gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_RELEASE,
+		GCTL_VERB_CREATE, ctx, params, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(req);
+	return req;
+}
+
+/* notes, draft and prerelease reach a GitHub-style release body */
+static void
+check_release_create_github_style(GctlForgeType type)
+{
+	g_autoptr(GctlHttpRequest) req = NULL;
+	const gchar *body;
+
+	req = build_release_create(type);
+	if (req == NULL)
+		return;
+
+	g_assert_cmpstr(gctl_http_request_get_method(req), ==, "POST");
+	body = gctl_http_request_get_body(req);
+	g_assert_nonnull(strstr(body, "\"tag_name\":\"v1\""));
+	g_assert_nonnull(strstr(body, "\"name\":\"Title\""));
+	g_assert_nonnull(strstr(body, "\"body\":\"line one\\nline two\""));
+	g_assert_nonnull(strstr(body, "\"draft\":true"));
+	g_assert_nonnull(strstr(body, "\"prerelease\":true"));
+}
+
+static void
+test_github_release_create(void)
+{
+	check_release_create_github_style(GCTL_FORGE_TYPE_GITHUB);
+}
+
+static void
+test_forgejo_release_create(void)
+{
+	check_release_create_github_style(GCTL_FORGE_TYPE_FORGEJO);
+}
+
+static void
+test_gitea_release_create(void)
+{
+	check_release_create_github_style(GCTL_FORGE_TYPE_GITEA);
+}
+
+/* GitLab keeps the notes in "description"; it has no draft flag */
+static void
+test_gitlab_release_create(void)
+{
+	g_autoptr(GctlHttpRequest) req = NULL;
+	const gchar *body;
+
+	req = build_release_create(GCTL_FORGE_TYPE_GITLAB);
+	if (req == NULL)
+		return;
+
+	body = gctl_http_request_get_body(req);
+	g_assert_nonnull(strstr(body, "\"tag_name\":\"v1\""));
+	g_assert_nonnull(strstr(body, "\"name\":\"Title\""));
+	g_assert_nonnull(strstr(body,
+		"\"description\":\"line one\\nline two\""));
+}
+
 static void
 test_github_create_with_owner(void)
 {
@@ -315,6 +415,14 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	init_shared_modules();
 
+	g_test_add_func("/forge-request/github/release-create",
+		test_github_release_create);
+	g_test_add_func("/forge-request/forgejo/release-create",
+		test_forgejo_release_create);
+	g_test_add_func("/forge-request/gitea/release-create",
+		test_gitea_release_create);
+	g_test_add_func("/forge-request/gitlab/release-create",
+		test_gitlab_release_create);
 	g_test_add_func("/forge-request/github/create-with-owner",
 		test_github_create_with_owner);
 	g_test_add_func("/forge-request/github/create-without-owner",

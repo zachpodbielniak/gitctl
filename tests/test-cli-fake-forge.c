@@ -509,6 +509,66 @@ test_verb_short_option_wins(Fixture *fx, gconstpointer data)
 		"/api/v1/repos/lightsite/journeys/releases");
 }
 
+/*
+ * seen_body_bool:
+ * @fx: the fixture
+ * @member: a boolean member of the JSON object the server received
+ *
+ * Returns: the member's value; asserts that it is present
+ */
+static gboolean
+seen_body_bool(Fixture *fx, const gchar *member)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(GError) err = NULL;
+	JsonObject *obj;
+
+	parser = json_parser_new();
+	json_parser_load_from_data(parser, fx->seen_body, -1, &err);
+	g_assert_no_error(err);
+	obj = json_node_get_object(json_parser_get_root(parser));
+	g_assert_true(json_object_has_member(obj, member));
+	return json_object_get_boolean_member(obj, member);
+}
+
+/* release create sends its notes, draft and prerelease (VENTURE #335) */
+static void
+test_release_create_body(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *notes = NULL;
+	g_autofree gchar *name = NULL;
+	const gchar *args[] = {
+		"release", "create", "-T", "v1", "-t", "Title",
+		"-n", "the notes", "--draft", "--prerelease", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/releases");
+	notes = seen_body_member(fx, "body");
+	g_assert_cmpstr(notes, ==, "the notes");
+	name = seen_body_member(fx, "name");
+	g_assert_cmpstr(name, ==, "Title");
+	g_assert_true(seen_body_bool(fx, "draft"));
+	g_assert_true(seen_body_bool(fx, "prerelease"));
+}
+
+/* the tag may be given as the first argument */
+static void
+test_release_create_positional_tag(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *tag = NULL;
+	const gchar *args[] = { "release", "create", "v2.0.0", NULL };
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	tag = seen_body_member(fx, "tag_name");
+	g_assert_cmpstr(tag, ==, "v2.0.0");
+}
+
 int
 main(
 	int     argc,
@@ -544,6 +604,13 @@ main(
 		fixture_setup, test_pr_comment_rest_body, fixture_teardown);
 	g_test_add("/cli/gitea/issue-edit-rest-body", Fixture, "gitea",
 		fixture_setup, test_issue_edit_rest_body, fixture_teardown);
+	g_test_add("/cli/forgejo/release-create-body", Fixture, NULL,
+		fixture_setup, test_release_create_body, fixture_teardown);
+	g_test_add("/cli/gitea/release-create-body", Fixture, "gitea",
+		fixture_setup, test_release_create_body, fixture_teardown);
+	g_test_add("/cli/forgejo/release-create-positional-tag", Fixture,
+		NULL, fixture_setup, test_release_create_positional_tag,
+		fixture_teardown);
 	g_test_add("/cli/options/dash-body-short-option", Fixture, NULL,
 		fixture_setup, test_dash_body_with_short_option,
 		fixture_teardown);

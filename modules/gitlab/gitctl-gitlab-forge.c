@@ -194,7 +194,15 @@ gitlab_build_body(
 	} else if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
 		ADD_STR("tag_name", "tag");
 		ADD_STR("name", "title");
-		ADD_STR("description", "body");
+		/*
+		 * The CLI passes the release notes as "notes"; "body" is
+		 * kept for API callers.  GitLab has no draft or
+		 * prerelease flag, so those are not sent.
+		 */
+		if (gctl_api_param(params, "notes") != NULL)
+			ADD_STR("description", "notes");
+		else
+			ADD_STR("description", "body");
 	} else if (kind == GCTL_RESOURCE_KIND_LABEL && verb == GCTL_VERB_CREATE) {
 		ADD_STR("name", "name");
 		ADD_STR("color", "color");
