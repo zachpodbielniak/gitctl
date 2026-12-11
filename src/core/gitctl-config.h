@@ -175,23 +175,6 @@ gctl_config_get_ssh_host(
 );
 
 /**
- * gctl_config_get_cli_path:
- * @self: a #GctlConfig
- * @forge_type: the #GctlForgeType to look up
- *
- * Returns the CLI tool path (or binary name) configured for
- * @forge_type.
- *
- * Returns: (transfer none) (nullable): the CLI tool path, or %NULL
- *     if no path is configured for @forge_type
- */
-const gchar *
-gctl_config_get_cli_path(
-	GctlConfig   *self,
-	GctlForgeType forge_type
-);
-
-/**
  * gctl_config_get_api_url:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType to look up

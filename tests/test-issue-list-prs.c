@@ -181,7 +181,7 @@ check_issue_list_request(GctlForgeType type)
 		return;
 
 	ctx = gctl_forge_context_new(type, NULL, "acme", "widget",
-		"git.example", NULL);
+		"git.example");
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("state"), g_strdup("open"));
 

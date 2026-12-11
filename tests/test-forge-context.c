@@ -19,9 +19,7 @@ test_context_new(void)
 		"https://github.com/user/repo.git",
 		"user",
 		"repo",
-		"github.com",
-		"gh"
-	);
+		"github.com");
 
 	g_assert_nonnull(ctx);
 	g_assert_cmpint(gctl_forge_context_get_forge_type(ctx),
@@ -31,7 +29,6 @@ test_context_new(void)
 	g_assert_cmpstr(gctl_forge_context_get_owner(ctx), ==, "user");
 	g_assert_cmpstr(gctl_forge_context_get_repo_name(ctx), ==, "repo");
 	g_assert_cmpstr(gctl_forge_context_get_host(ctx), ==, "github.com");
-	g_assert_cmpstr(gctl_forge_context_get_cli_tool(ctx), ==, "gh");
 }
 
 /* test_context_copy: copy and verify all fields */
@@ -46,9 +43,7 @@ test_context_copy(void)
 		"git@gitlab.com:ns/project.git",
 		"ns",
 		"project",
-		"gitlab.com",
-		"glab"
-	);
+		"gitlab.com");
 
 	copy = gctl_forge_context_copy(original);
 
@@ -60,7 +55,6 @@ test_context_copy(void)
 	g_assert_cmpstr(gctl_forge_context_get_owner(copy), ==, "ns");
 	g_assert_cmpstr(gctl_forge_context_get_repo_name(copy), ==, "project");
 	g_assert_cmpstr(gctl_forge_context_get_host(copy), ==, "gitlab.com");
-	g_assert_cmpstr(gctl_forge_context_get_cli_tool(copy), ==, "glab");
 }
 
 /* test_context_free: create and free (no crash) */
@@ -74,9 +68,7 @@ test_context_free(void)
 		"https://codeberg.org/user/repo",
 		"user",
 		"repo",
-		"codeberg.org",
-		"fj"
-	);
+		"codeberg.org");
 
 	/* Should not crash */
 	gctl_forge_context_free(ctx);
@@ -96,9 +88,7 @@ test_context_null_fields(void)
 		NULL,   /* no remote URL */
 		NULL,   /* no owner */
 		NULL,   /* no repo name */
-		NULL,   /* no host */
-		NULL    /* no CLI tool */
-	);
+		NULL    /* no host */);
 
 	g_assert_nonnull(ctx);
 	g_assert_cmpint(gctl_forge_context_get_forge_type(ctx),
@@ -107,7 +97,6 @@ test_context_null_fields(void)
 	g_assert_null(gctl_forge_context_get_owner(ctx));
 	g_assert_null(gctl_forge_context_get_repo_name(ctx));
 	g_assert_null(gctl_forge_context_get_host(ctx));
-	g_assert_null(gctl_forge_context_get_cli_tool(ctx));
 }
 
 /* test_context_owner_repo: verify get_owner_repo returns "owner/repo" */
@@ -122,9 +111,7 @@ test_context_owner_repo(void)
 		"https://github.com/myorg/myrepo.git",
 		"myorg",
 		"myrepo",
-		"github.com",
-		"gh"
-	);
+		"github.com");
 
 	owner_repo = gctl_forge_context_get_owner_repo(ctx);
 	g_assert_cmpstr(owner_repo, ==, "myorg/myrepo");
@@ -145,9 +132,7 @@ test_context_owner_repo_null(void)
 		NULL,
 		NULL,    /* NULL owner */
 		"repo",
-		NULL,
-		NULL
-	);
+		NULL);
 
 	owner_repo = gctl_forge_context_get_owner_repo(ctx);
 	g_assert_cmpstr(owner_repo, ==, "/repo");

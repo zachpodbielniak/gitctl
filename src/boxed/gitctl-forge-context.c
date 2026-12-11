@@ -26,7 +26,6 @@ G_DEFINE_BOXED_TYPE(
  * @owner: (nullable): the repository owner or namespace
  * @repo_name: (nullable): the repository name
  * @host: (nullable): the hostname of the forge
- * @cli_tool: (nullable): resolved path to the CLI tool (gh, glab, fj, tea)
  *
  * Creates a new #GctlForgeContext.  All strings are deep-copied so the
  * caller retains ownership of the originals.
@@ -39,8 +38,7 @@ gctl_forge_context_new(
 	const gchar    *remote_url,
 	const gchar    *owner,
 	const gchar    *repo_name,
-	const gchar    *host,
-	const gchar    *cli_tool
+	const gchar    *host
 ){
 	GctlForgeContext *self;
 
@@ -51,7 +49,6 @@ gctl_forge_context_new(
 	self->owner       = g_strdup(owner);
 	self->repo_name   = g_strdup(repo_name);
 	self->host        = g_strdup(host);
-	self->cli_tool    = g_strdup(cli_tool);
 	self->api_base    = NULL;
 
 	return self;
@@ -79,8 +76,7 @@ gctl_forge_context_copy(const GctlForgeContext *src)
 		src->remote_url,
 		src->owner,
 		src->repo_name,
-		src->host,
-		src->cli_tool
+		src->host
 	);
 	gctl_forge_context_set_api_base(copy, src->api_base);
 	return copy;
@@ -103,7 +99,6 @@ gctl_forge_context_free(GctlForgeContext *self)
 	g_free(self->owner);
 	g_free(self->repo_name);
 	g_free(self->host);
-	g_free(self->cli_tool);
 	g_free(self->api_base);
 	g_free(self);
 }
@@ -188,22 +183,6 @@ gctl_forge_context_get_host(const GctlForgeContext *self)
 	g_return_val_if_fail(self != NULL, NULL);
 
 	return self->host;
-}
-
-/**
- * gctl_forge_context_get_cli_tool:
- * @self: a #GctlForgeContext
- *
- * Returns the resolved path to the CLI tool.
- *
- * Returns: (transfer none) (nullable): the CLI tool path
- */
-const gchar *
-gctl_forge_context_get_cli_tool(const GctlForgeContext *self)
-{
-	g_return_val_if_fail(self != NULL, NULL);
-
-	return self->cli_tool;
 }
 
 /**

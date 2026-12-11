@@ -1,5 +1,5 @@
 /*
- * test-forge-build-argv.c - Tests for forge REST request builders
+ * test-forge-build-request.c - Tests for forge REST request builders
  *
  * Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -67,8 +67,7 @@ build_repo(
 		(type == GCTL_FORGE_TYPE_GITHUB) ? "github.com" :
 		(type == GCTL_FORGE_TYPE_GITLAB) ? "gitlab.com" :
 		(type == GCTL_FORGE_TYPE_FORGEJO) ? "codeberg.org" :
-		"gitea.com",
-		NULL);
+		"gitea.com");
 
 	req = gctl_forge_build_request(
 		forge, GCTL_RESOURCE_KIND_REPO, verb, ctx, params, &error);
@@ -111,8 +110,7 @@ build_release_create(GctlForgeType type)
 		(type == GCTL_FORGE_TYPE_GITHUB) ? "github.com" :
 		(type == GCTL_FORGE_TYPE_GITLAB) ? "gitlab.com" :
 		(type == GCTL_FORGE_TYPE_FORGEJO) ? "codeberg.org" :
-		"gitea.com",
-		NULL);
+		"gitea.com");
 
 	req = gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_RELEASE,
 		GCTL_VERB_CREATE, ctx, params, &error);
@@ -206,8 +204,7 @@ build_kind(
 		(type == GCTL_FORGE_TYPE_GITHUB) ? "github.com" :
 		(type == GCTL_FORGE_TYPE_GITLAB) ? "gitlab.com" :
 		(type == GCTL_FORGE_TYPE_FORGEJO) ? "codeberg.org" :
-		"gitea.com",
-		NULL);
+		"gitea.com");
 
 	req = gctl_forge_build_request(forge, kind, verb, ctx, params, &error);
 	g_assert_no_error(error);
@@ -404,7 +401,7 @@ test_gitlab_webhook_unknown_event(void)
 	g_hash_table_insert(params, g_strdup("url"), g_strdup("https://h/x"));
 	g_hash_table_insert(params, g_strdup("events"), g_strdup("push,bogus"));
 	ctx = gctl_forge_context_new(GCTL_FORGE_TYPE_GITLAB, NULL, "me",
-		"tools", "gitlab.com", NULL);
+		"tools", "gitlab.com");
 
 	req = gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_WEBHOOK,
 		GCTL_VERB_CREATE, ctx, params, &error);
@@ -659,7 +656,7 @@ test_github_api_passthrough(void)
 
 	ctx = gctl_forge_context_new(
 		GCTL_FORGE_TYPE_GITHUB, NULL,
-		"alice", "tools", "github.com", NULL);
+		"alice", "tools", "github.com");
 
 	req = gctl_forge_build_api_request(
 		forge, "GET", "/repos/{owner}/{repo}", NULL, ctx, &error);

@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-09-13T00:00:00-04:00
-#+version: 0.2.2
+#+version: 0.3.0
 
 A kubectl-like CLI tool and library for managing git repositories across forges (GitHub, GitLab, Forgejo, Gitea).
 
