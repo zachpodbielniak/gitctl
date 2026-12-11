@@ -104,12 +104,15 @@ gitctl uses a noun-verb command pattern:
 gitctl [global-options] <noun> <verb> [args] [flags]
 #+end_example
 
+Global options are read in two places.  =main()= reads those before the noun and stops at the noun (=g_option_context_set_strict_posix()=); everything after it belongs to the verb.  Each verb's parser (=gctl_cmd_parse_verb_options()=) adds the global options as a "Global Options" group (=gctl_cmd_verb_globals_group()=) and applies what it read after the parse (=gctl_cmd_apply_verb_globals()=), so =gitctl pr list -o json= and globals inside an alias work.  Because only the verb knows which of its options take a value, =-b '-text'= stays the body; reading the whole command line in =main()= took such a value for a cluster of global short flags.  When a verb option uses the same short letter as a global one (=release create -n=, =repo migrate -o= / =-n=, =repo create -c=, =label create -c=), the verb's option wins and the global stays reachable by its long name.
+
 ** Execution Flow
 #+begin_example
 main()
   │
-  ├── Parse global options (GOptionContext)
-  │     --dry-run, --verbose, --output, --forge, --remote, --config
+  ├── Parse global options before the noun (GOptionContext, strict
+  │     POSIX: stops at the noun)
+  │     --dry-run, --verbose, --output, --forge, --remote, --config, --repo
   │
   ├── Create GctlApp
   │     ├── GctlConfig (load YAML)
@@ -117,6 +120,9 @@ main()
   │     ├── GctlContextResolver (forge detection)
   │     ├── GctlOutputFormatter (table/json/yaml/csv)
   │     └── GctlModuleManager (load .so modules)
+  │
+  ├── Register the same global options for every verb parser
+  │     gctl_cmd_set_verb_globals()
   │
   ├── Look up noun in dispatch table
   │     pr → gctl_cmd_pr()

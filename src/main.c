@@ -28,6 +28,7 @@
 #include "core/gitctl-config.h"
 #include "core/gitctl-context-resolver.h"
 #include "core/gitctl-remote-url-private.h"
+#include "commands/gitctl-cmd-common-private.h"
 #include "commands/gitctl-cmd-pr.h"
 #include "commands/gitctl-cmd-issue.h"
 #include "commands/gitctl-cmd-repo.h"
@@ -78,13 +79,65 @@ signal_handler(int signum)
 
 static gboolean opt_version = FALSE;
 static gboolean opt_license = FALSE;
-static gboolean opt_dry_run = FALSE;
-static gboolean opt_verbose = FALSE;
-static gchar *opt_output = NULL;
-static gchar *opt_forge = NULL;
-static gchar *opt_remote = NULL;
-static gchar *opt_config = NULL;
-static gchar *opt_repo = NULL;
+/*
+ * GctlGlobalOptions:
+ *
+ * The global options as one parse read them.  The program's parse
+ * (before the noun) fills early_opts; a verb's parse (after the noun)
+ * fills late_opts, which is applied and cleared after each verb parse.
+ */
+typedef struct {
+	gboolean  dry_run;
+	gboolean  verbose;
+	gchar    *output;
+	gchar    *forge;
+	gchar    *remote;
+	gchar    *config;
+	gchar    *repo;
+} GctlGlobalOptions;
+
+static gint parse_output_format(const gchar *name);
+
+static GctlGlobalOptions early_opts;
+static GctlGlobalOptions late_opts;
+
+/*
+ * GLOBAL_ENTRIES:
+ * @opts: the #GctlGlobalOptions the entries store into
+ *
+ * The global option table, shared by the program's parse and every
+ * verb's parse.  --version and --license are only read before the
+ * noun.
+ */
+#define GLOBAL_ENTRIES(opts) \
+	{ \
+		"dry-run", 'n', 0, G_OPTION_ARG_NONE, &(opts).dry_run, \
+		"Show commands without executing", NULL \
+	}, \
+	{ \
+		"verbose", 0, 0, G_OPTION_ARG_NONE, &(opts).verbose, \
+		"Enable verbose output", NULL \
+	}, \
+	{ \
+		"output", 'o', 0, G_OPTION_ARG_STRING, &(opts).output, \
+		"Output format (table, json, yaml, csv)", "FORMAT" \
+	}, \
+	{ \
+		"forge", 'f', 0, G_OPTION_ARG_STRING, &(opts).forge, \
+		"Force forge type (github, gitlab, forgejo, gitea)", "TYPE" \
+	}, \
+	{ \
+		"remote", 'r', 0, G_OPTION_ARG_STRING, &(opts).remote, \
+		"Git remote to use (default: origin)", "NAME" \
+	}, \
+	{ \
+		"config", 'c', 0, G_OPTION_ARG_STRING, &(opts).config, \
+		"Configuration file path", "PATH" \
+	}, \
+	{ \
+		"repo", 'R', 0, G_OPTION_ARG_STRING, &(opts).repo, \
+		"Override repository (owner/repo)", "OWNER/REPO" \
+	}
 
 static GOptionEntry global_entries[] = {
 	{
@@ -95,36 +148,148 @@ static GOptionEntry global_entries[] = {
 		"license", 0, 0, G_OPTION_ARG_NONE, &opt_license,
 		"Show license (AGPLv3)", NULL
 	},
-	{
-		"dry-run", 'n', 0, G_OPTION_ARG_NONE, &opt_dry_run,
-		"Show commands without executing", NULL
-	},
-	{
-		"verbose", 0, 0, G_OPTION_ARG_NONE, &opt_verbose,
-		"Enable verbose output", NULL
-	},
-	{
-		"output", 'o', 0, G_OPTION_ARG_STRING, &opt_output,
-		"Output format (table, json, yaml, csv)", "FORMAT"
-	},
-	{
-		"forge", 'f', 0, G_OPTION_ARG_STRING, &opt_forge,
-		"Force forge type (github, gitlab, forgejo, gitea)", "TYPE"
-	},
-	{
-		"remote", 'r', 0, G_OPTION_ARG_STRING, &opt_remote,
-		"Git remote to use (default: origin)", "NAME"
-	},
-	{
-		"config", 'c', 0, G_OPTION_ARG_STRING, &opt_config,
-		"Configuration file path", "PATH"
-	},
-	{
-		"repo", 'R', 0, G_OPTION_ARG_STRING, &opt_repo,
-		"Override repository (owner/repo)", "OWNER/REPO"
-	},
+	GLOBAL_ENTRIES(early_opts),
 	{ NULL }
 };
+
+static GOptionEntry verb_global_entries[] = {
+	GLOBAL_ENTRIES(late_opts),
+	{ NULL }
+};
+
+/*
+ * global_options_clear:
+ * @opts: the options to reset
+ *
+ * Frees the strings of @opts and resets every member.
+ */
+static void
+global_options_clear(
+	GctlGlobalOptions *opts
+){
+	g_free(opts->output);
+	g_free(opts->forge);
+	g_free(opts->remote);
+	g_free(opts->config);
+	g_free(opts->repo);
+	memset(opts, 0, sizeof(*opts));
+}
+
+/*
+ * apply_global_options:
+ * @app: the initialized #GctlApp
+ * @opts: the options one parse read
+ * @error: (nullable): return location for a #GError
+ *
+ * Applies every option set in @opts to @app; unset ones are left
+ * alone, so a later parse only changes what it names.
+ *
+ * Returns: %TRUE on success, %FALSE with @error set
+ */
+static gboolean
+apply_global_options(
+	GctlApp            *app,
+	GctlGlobalOptions  *opts,
+	GError            **error
+){
+	/* switches */
+	if (opts->dry_run)
+		gctl_app_set_dry_run(app, TRUE);
+	if (opts->verbose)
+		gctl_app_set_verbose(app, TRUE);
+
+	/* --output: forwarded to the formatter even after initialize */
+	if (opts->output != NULL) {
+		gint fmt;
+
+		fmt = parse_output_format(opts->output);
+		if (fmt < 0) {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			            "unknown output format '%s' "
+			            "(valid: table, json, yaml, csv)",
+			            opts->output);
+			return FALSE;
+		}
+		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
+	}
+
+	/* --config: a failed load is a warning, as before */
+	if (opts->config != NULL) {
+		GctlConfig *config;
+		g_autoptr(GError) cfg_err = NULL;
+
+		config = gctl_app_get_config(app);
+		if (!gctl_config_load(config, opts->config, &cfg_err)) {
+			g_printerr("warning: failed to load config '%s': %s\n",
+			           opts->config, cfg_err->message);
+		}
+	}
+
+	/* --remote */
+	if (opts->remote != NULL) {
+		gctl_config_set_default_remote(gctl_app_get_config(app),
+		                               opts->remote);
+	}
+
+	/* --forge forces the forge type on the resolver */
+	if (opts->forge != NULL) {
+		GctlForgeType forge_type;
+
+		forge_type = gctl_forge_type_from_string(opts->forge);
+		if (forge_type == GCTL_FORGE_TYPE_UNKNOWN) {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			            "unknown forge type '%s' "
+			            "(valid: github, gitlab, forgejo, gitea)",
+			            opts->forge);
+			return FALSE;
+		}
+		gctl_context_resolver_set_forced_forge(
+			gctl_app_get_resolver(app), forge_type);
+	}
+
+	/*
+	 * --repo overrides owner/repo on the resolver.  Nested
+	 * namespaces (group/sub/repo) keep everything before the last
+	 * slash as the owner, matching remote URL parsing.
+	 */
+	if (opts->repo != NULL) {
+		g_autofree gchar *owner = NULL;
+		g_autofree gchar *repo = NULL;
+
+		if (!gctl_split_owner_repo_slug(opts->repo, &owner, &repo)) {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			            "--repo must be in owner/repo format");
+			return FALSE;
+		}
+		gctl_context_resolver_set_forced_repo(
+			gctl_app_get_resolver(app), owner, repo);
+	}
+
+	return TRUE;
+}
+
+/*
+ * apply_late_global_options:
+ * @user_data: the #GctlApp
+ * @error: (nullable): return location for a #GError
+ *
+ * The #GctlCmdGlobalsApplyFunc run after each verb parse: applies the
+ * global options written after the noun, then clears them so a second
+ * parse does not apply them again.
+ *
+ * Returns: %TRUE on success
+ */
+static gboolean
+apply_late_global_options(
+	gpointer   user_data,
+	GError   **error
+){
+	gboolean ok;
+
+	ok = apply_global_options((GctlApp *)user_data, &late_opts, error);
+	global_options_clear(&late_opts);
+	return ok;
+}
 
 /* ===== Command dispatch table ===== */
 
@@ -249,15 +414,21 @@ main(
 	setlocale(LC_ALL, "");
 
 	/*
-	 * Parse global options. We stop at the first non-option argument
-	 * (the command name) by using G_OPTION_CONTEXT_NO_HELP and
-	 * manually handling --help.
+	 * Parse the global options written before the noun.  Strict POSIX
+	 * mode stops at the first non-option argument (the noun): what
+	 * follows is the verb's, and only the verb's parser knows which
+	 * of its options take a value.  Read past the noun, a value such
+	 * as `-b '-dash'` was taken for a cluster of global short flags.
+	 * Global options after the noun are read by the verb's parser
+	 * (gctl_cmd_set_verb_globals() below).  --help is handled by
+	 * hand.
 	 */
 	context = g_option_context_new("<command> [verb] [args]");
 	g_option_context_set_summary(context,
 		"kubectl-like CLI for managing git repositories across forges");
 	g_option_context_add_main_entries(context, global_entries, NULL);
 	g_option_context_set_ignore_unknown_options(context, TRUE);
+	g_option_context_set_strict_posix(context, TRUE);
 	g_option_context_set_help_enabled(context, FALSE);
 
 	if (!g_option_context_parse(context, &argc, &argv, &error)) {
@@ -267,16 +438,16 @@ main(
 	}
 
 	/* Environment variable defaults (CLI flags override) */
-	if (opt_config == NULL)
-		opt_config = g_strdup(g_getenv("GITCTL_CONFIG"));
-	if (opt_forge == NULL)
-		opt_forge = g_strdup(g_getenv("GITCTL_FORGE"));
-	if (opt_remote == NULL)
-		opt_remote = g_strdup(g_getenv("GITCTL_REMOTE"));
-	if (opt_output == NULL)
-		opt_output = g_strdup(g_getenv("GITCTL_OUTPUT"));
-	if (opt_repo == NULL)
-		opt_repo = g_strdup(g_getenv("GITCTL_REPO"));
+	if (early_opts.config == NULL)
+		early_opts.config = g_strdup(g_getenv("GITCTL_CONFIG"));
+	if (early_opts.forge == NULL)
+		early_opts.forge = g_strdup(g_getenv("GITCTL_FORGE"));
+	if (early_opts.remote == NULL)
+		early_opts.remote = g_strdup(g_getenv("GITCTL_REMOTE"));
+	if (early_opts.output == NULL)
+		early_opts.output = g_strdup(g_getenv("GITCTL_OUTPUT"));
+	if (early_opts.repo == NULL)
+		early_opts.repo = g_strdup(g_getenv("GITCTL_REPO"));
 
 	/* Handle --version */
 	if (opt_version) {
@@ -309,24 +480,11 @@ main(
 	/* Create and initialize the app (before command lookup, for alias support) */
 	app = gctl_app_new();
 
-	/* Apply global options */
-	if (opt_dry_run)
+	/* Switches that matter while the app initializes */
+	if (early_opts.dry_run)
 		gctl_app_set_dry_run(app, TRUE);
-
-	if (opt_verbose)
+	if (early_opts.verbose)
 		gctl_app_set_verbose(app, TRUE);
-
-	if (opt_output) {
-		gint fmt;
-
-		fmt = parse_output_format(opt_output);
-		if (fmt < 0) {
-			g_printerr("Error: unknown output format '%s'\n", opt_output);
-			g_printerr("Valid formats: table, json, yaml, csv\n");
-			return 1;
-		}
-		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
-	}
 
 	/* Initialize the app (loads config, modules, etc.) */
 	if (!gctl_app_initialize(app, &error)) {
@@ -334,56 +492,16 @@ main(
 		return 1;
 	}
 
-	/* Apply --config override (or GITCTL_CONFIG env var) */
-	if (opt_config) {
-		GctlConfig *config = gctl_app_get_config(app);
-		g_autoptr(GError) cfg_err = NULL;
-		if (!gctl_config_load(config, opt_config, &cfg_err)) {
-			g_printerr("warning: failed to load config '%s': %s\n",
-			           opt_config, cfg_err->message);
-		}
+	/* Apply the global options read before the noun (and env) */
+	if (!apply_global_options(app, &early_opts, &error)) {
+		g_printerr("Error: %s\n", error->message);
+		return 1;
 	}
+	global_options_clear(&early_opts);
 
-	/* Apply --remote override (or GITCTL_REMOTE env var) */
-	if (opt_remote) {
-		GctlConfig *config = gctl_app_get_config(app);
-		gctl_config_set_default_remote(config, opt_remote);
-	}
-
-	/* If --forge was specified, force the forge type on the resolver */
-	if (opt_forge) {
-		GctlForgeType forge_type;
-		GctlContextResolver *resolver;
-
-		forge_type = gctl_forge_type_from_string(opt_forge);
-		if (forge_type == GCTL_FORGE_TYPE_UNKNOWN) {
-			g_printerr("Error: unknown forge type '%s'\n", opt_forge);
-			g_printerr("Valid forges: github, gitlab, forgejo, gitea\n");
-			return 1;
-		}
-
-		resolver = gctl_app_get_resolver(app);
-		gctl_context_resolver_set_forced_forge(resolver, forge_type);
-	}
-
-	/* If --repo was specified, override owner/repo on the resolver.
-	 * Nested namespaces (group/sub/repo) keep everything before the
-	 * last slash as the owner, matching remote URL parsing. */
-	if (opt_repo) {
-		g_autofree gchar *owner = NULL;
-		g_autofree gchar *repo = NULL;
-
-		if (gctl_split_owner_repo_slug(opt_repo, &owner, &repo)) {
-			GctlContextResolver *resolver;
-
-			resolver = gctl_app_get_resolver(app);
-			gctl_context_resolver_set_forced_repo(
-				resolver, owner, repo);
-		} else {
-			g_printerr("Error: --repo must be in owner/repo format\n");
-			return 1;
-		}
-	}
+	/* Every verb's parser also reads the global options */
+	gctl_cmd_set_verb_globals(verb_global_entries,
+	                          apply_late_global_options, app);
 
 	/* Install signal handlers for graceful interruption */
 	{

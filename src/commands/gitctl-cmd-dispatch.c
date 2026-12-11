@@ -14,6 +14,104 @@
 #include <gio/gio.h>
 #include <string.h>
 
+/* global options every verb also accepts; set once by the program */
+static const GOptionEntry     *verb_globals = NULL;
+static GctlCmdGlobalsApplyFunc verb_globals_apply = NULL;
+static gpointer                verb_globals_data = NULL;
+
+void
+gctl_cmd_set_verb_globals(
+	const GOptionEntry      *entries,
+	GctlCmdGlobalsApplyFunc  apply,
+	gpointer                 user_data
+){
+	verb_globals = entries;
+	verb_globals_apply = apply;
+	verb_globals_data = user_data;
+}
+
+/*
+ * verb_has_long:
+ * verb_has_short:
+ *
+ * Whether the verb's own option table uses this long name or short
+ * letter.
+ */
+static gboolean
+verb_has_long(
+	const GOptionEntry *verb_entries,
+	const gchar        *long_name
+){
+	const GOptionEntry *e;
+
+	if (verb_entries == NULL)
+		return FALSE;
+	for (e = verb_entries; e->long_name != NULL; e++) {
+		if (g_strcmp0(e->long_name, long_name) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+verb_has_short(
+	const GOptionEntry *verb_entries,
+	gchar               short_name
+){
+	const GOptionEntry *e;
+
+	if (verb_entries == NULL || short_name == '\0')
+		return FALSE;
+	for (e = verb_entries; e->long_name != NULL; e++) {
+		if (e->short_name == short_name)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+GOptionGroup *
+gctl_cmd_verb_globals_group(
+	const GOptionEntry *verb_entries
+){
+	g_autofree GOptionEntry *kept = NULL;
+	GOptionGroup *group;
+	const GOptionEntry *e;
+	guint n;
+	guint i;
+
+	if (verb_globals == NULL)
+		return NULL;
+
+	/* copy the globals the verb does not shadow, plus the terminator */
+	for (n = 0; verb_globals[n].long_name != NULL; n++)
+		;
+	kept = g_new0(GOptionEntry, n + 1);
+	i = 0;
+	for (e = verb_globals; e->long_name != NULL; e++) {
+		if (verb_has_long(verb_entries, e->long_name))
+			continue;
+		kept[i] = *e;
+		if (verb_has_short(verb_entries, e->short_name))
+			kept[i].short_name = '\0';
+		i++;
+	}
+
+	/* g_option_group_add_entries() copies the array */
+	group = g_option_group_new("global", "Global Options:",
+	                           "Show global options", NULL, NULL);
+	g_option_group_add_entries(group, kept);
+	return group;
+}
+
+gboolean
+gctl_cmd_apply_verb_globals(
+	GError **error
+){
+	if (verb_globals_apply == NULL)
+		return TRUE;
+	return verb_globals_apply(verb_globals_data, error);
+}
+
 /**
  * gctl_cmd_ensure_repo_visibility:
  * @forge: forge module

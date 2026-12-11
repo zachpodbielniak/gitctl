@@ -22,6 +22,8 @@ These options apply to all commands:
 | =--config PATH=   | =-c=  | Configuration file path                             |
 | =--repo OWNER/REPO= | =-R= | Override repository; last slash splits name from nested groups |
 
+Global options may come before the noun or after the verb: =gitctl -o json pr list= and =gitctl pr list -o json= are the same.  When a verb has its own option with the same short letter, the verb's option wins after the verb (=release create -n= is =--notes=; =repo migrate -o= is =--owner=); use the long name (=--dry-run=, =--output=) there.  =--version= and =--license= are read only before the noun.
+
 Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
 
 * Output Formats
@@ -142,7 +144,7 @@ gitctl issue comment 42 --body "$(cat review.md)"   # Multi-line comment
 #+end_src
 
 ** Comment and body text
-Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the forge's REST API as a JSON string, the same on every forge (Forgejo and Gitea included; no =fj= or =tea= is run). Any text passes as is: several lines, quotes, backslashes, UTF-8. A body that starts with =-= must be attached to its option, as =--body=-text=, or it is read as options.
+Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the forge's REST API as a JSON string, the same on every forge (Forgejo and Gitea included; no =fj= or =tea= is run). Any text passes as is: several lines, quotes, backslashes, UTF-8, and a leading =-= (=-b '-text'= and =--body=-text= are the same).
 
 * repo -- Repositories
 ** Verbs

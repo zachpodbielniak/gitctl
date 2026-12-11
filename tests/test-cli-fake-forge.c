@@ -64,6 +64,10 @@ handle(
 		/* any issue or PR comment is accepted */
 		status = SOUP_STATUS_CREATED;
 		body = "{\"id\":1,\"body\":\"fake\"}";
+	} else if (g_strcmp0(method, "POST") == 0 &&
+	           g_str_has_suffix(path, "/releases")) {
+		status = SOUP_STATUS_CREATED;
+		body = "{\"id\":1,\"tag_name\":\"v1\"}";
 	} else if (g_strcmp0(path, "/api/v1/version") == 0) {
 		body = "{\"version\":\"16.0.6+fake\"}";
 	} else if (g_strcmp0(path,
@@ -417,6 +421,94 @@ test_issue_edit_rest_body(Fixture *fx, gconstpointer data)
 	g_assert_cmpstr(got, ==, AWKWARD_BODY);
 }
 
+/*
+ * Option values that start with '-' belong to the verb option before
+ * them, and verb options win over global ones with the same short
+ * letter (VENTURE #334).  Global options still work after the noun.
+ */
+static void
+test_dash_body_with_short_option(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = {
+		"issue", "comment", "3", "-b", "-dash body", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_method, ==, "POST");
+	got = seen_body_member(fx, "body");
+	g_assert_cmpstr(got, ==, "-dash body");
+}
+
+/* "-v..." was read as --version and nothing was posted. */
+static void
+test_dash_v_body_is_not_version(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = {
+		"issue", "comment", "3", "-b", "-very important", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_null(strstr(fx->out, "gitctl "));
+	g_assert_cmpstr(fx->seen_method, ==, "POST");
+	got = seen_body_member(fx, "body");
+	g_assert_cmpstr(got, ==, "-very important");
+}
+
+/* A global option after the noun and verb still applies. */
+static void
+test_global_option_after_verb(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "pr", "get", "805", "-o", "json", NULL };
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	/* JSON output is an array of resources, not the table */
+	g_assert_true(g_str_has_prefix(g_strstrip(fx->out), "["));
+	g_assert_nonnull(strstr(fx->out, "\"number\" : 805"));
+}
+
+/* --dry-run after the verb applies: nothing reaches the forge. */
+static void
+test_dry_run_after_verb(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"issue", "comment", "3", "-b", "x", "--dry-run", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_null(fx->seen_method);
+	g_assert_nonnull(strstr(fx->err, "[dry-run] POST"));
+}
+
+/* release create -n is --notes, not the global --dry-run. */
+static void
+test_verb_short_option_wins(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"release", "create", "-T", "v1", "-n", "-the notes", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	/* the request was sent: -n did not turn on dry-run */
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_null(strstr(fx->err, "[dry-run]"));
+	g_assert_cmpstr(fx->seen_method, ==, "POST");
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/releases");
+}
+
 int
 main(
 	int     argc,
@@ -452,6 +544,18 @@ main(
 		fixture_setup, test_pr_comment_rest_body, fixture_teardown);
 	g_test_add("/cli/gitea/issue-edit-rest-body", Fixture, "gitea",
 		fixture_setup, test_issue_edit_rest_body, fixture_teardown);
+	g_test_add("/cli/options/dash-body-short-option", Fixture, NULL,
+		fixture_setup, test_dash_body_with_short_option,
+		fixture_teardown);
+	g_test_add("/cli/options/dash-v-body-not-version", Fixture, NULL,
+		fixture_setup, test_dash_v_body_is_not_version,
+		fixture_teardown);
+	g_test_add("/cli/options/global-after-verb", Fixture, NULL,
+		fixture_setup, test_global_option_after_verb, fixture_teardown);
+	g_test_add("/cli/options/dry-run-after-verb", Fixture, NULL,
+		fixture_setup, test_dry_run_after_verb, fixture_teardown);
+	g_test_add("/cli/options/verb-short-option-wins", Fixture, NULL,
+		fixture_setup, test_verb_short_option_wins, fixture_teardown);
 
 	return g_test_run();
 }

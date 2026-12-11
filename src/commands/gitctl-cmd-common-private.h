@@ -131,6 +131,70 @@ gctl_cmd_print_verb_table(
 	           noun);
 }
 
+/**
+ * GctlCmdGlobalsApplyFunc:
+ * @user_data: the data given to gctl_cmd_set_verb_globals()
+ * @error: (nullable): return location for a #GError
+ *
+ * Applies the global options a verb's parser has just read (those
+ * written after the noun) to the running app.
+ *
+ * Returns: %TRUE on success, %FALSE with @error set
+ */
+typedef gboolean (*GctlCmdGlobalsApplyFunc)(
+	gpointer   user_data,
+	GError   **error
+);
+
+/**
+ * gctl_cmd_set_verb_globals:
+ * @entries: (array zero-terminated=1) (nullable): the global options a
+ *     verb also accepts; the array must outlive every verb parse
+ * @apply: (nullable): applies what a verb parse stored through @entries
+ * @user_data: passed to @apply
+ *
+ * Registers the global options for every verb's option parser.  The
+ * program's own parse stops at the noun, so a global option written
+ * after the noun is read by the verb, which knows which of its own
+ * options take a value (so `-b '-text'` stays the body).
+ */
+void
+gctl_cmd_set_verb_globals(
+	const GOptionEntry      *entries,
+	GctlCmdGlobalsApplyFunc  apply,
+	gpointer                 user_data
+);
+
+/**
+ * gctl_cmd_verb_globals_group:
+ * @verb_entries: (array zero-terminated=1) (nullable): the verb's options
+ *
+ * Builds a "Global Options" group from the registered global options.
+ * A global option whose long name the verb also uses is left out; one
+ * whose short letter the verb also uses keeps only its long name, so
+ * the verb's own option wins (`release create -n` is --notes).
+ *
+ * Returns: (transfer full) (nullable): the group, or %NULL when no
+ *     global options are registered
+ */
+GOptionGroup *
+gctl_cmd_verb_globals_group(
+	const GOptionEntry *verb_entries
+);
+
+/**
+ * gctl_cmd_apply_verb_globals:
+ * @error: (nullable): return location for a #GError
+ *
+ * Runs the registered apply function after a verb parse.
+ *
+ * Returns: %TRUE on success or when nothing is registered
+ */
+gboolean
+gctl_cmd_apply_verb_globals(
+	GError **error
+);
+
 static inline gboolean
 gctl_cmd_parse_verb_options(
 	gint          *argc,
@@ -141,11 +205,29 @@ gctl_cmd_parse_verb_options(
 	g_autoptr(GOptionContext) context = NULL;
 	g_autoptr(GError) error = NULL;
 
+	GOptionGroup *globals;
+
 	context = g_option_context_new(parameter_string);
 	if (entries != NULL)
 		g_option_context_add_main_entries(context, entries, NULL);
 
+	/*
+	 * The global options are read here too, so they may follow the
+	 * noun and verb, and so their letters never eat the value of a
+	 * verb option.  The context owns the group.
+	 */
+	globals = gctl_cmd_verb_globals_group(entries);
+	if (globals != NULL)
+		g_option_context_add_group(context, globals);
+
 	if (!g_option_context_parse(context, argc, argv, &error))
+	{
+		g_printerr("error: %s\n", error->message);
+		return FALSE;
+	}
+
+	/* apply any global option this parse read */
+	if (!gctl_cmd_apply_verb_globals(&error))
 	{
 		g_printerr("error: %s\n", error->message);
 		return FALSE;
