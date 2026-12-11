@@ -8,6 +8,7 @@
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <string.h>
 
@@ -106,6 +107,10 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	g_autofree gchar *config_dir = NULL;
 	g_autofree gchar *config_path = NULL;
 	g_autofree gchar *config_yaml = NULL;
+	const gchar *forge_key;
+
+	/* @data names the forge to configure; NULL is forgejo */
+	forge_key = data != NULL ? (const gchar *)data : "forgejo";
 
 	fx->server = soup_server_new(NULL, NULL);
 	soup_server_add_handler(fx->server, NULL, handle, fx, NULL);
@@ -123,14 +128,14 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	config_path = g_build_filename(config_dir, "config.yaml", NULL);
 	config_yaml = g_strdup_printf(
 		"forges:\n"
-		"  forgejo:\n"
+		"  %s:\n"
 		"    hosts:\n"
 		"      - git.fake.test\n"
 		"      - fake-ssh-alias\n"
 		"    default_host: git.fake.test\n"
 		"    ssh_host: fake-ssh-alias\n"
 		"    api_url: http://127.0.0.1:%u/api/v1\n",
-		g_uri_get_port(uris->data));
+		forge_key, g_uri_get_port(uris->data));
 	g_slist_free_full(g_steal_pointer(&uris), (GDestroyNotify)g_uri_unref);
 	g_file_set_contents(config_path, config_yaml, -1, &err);
 	g_assert_no_error(err);
@@ -308,6 +313,110 @@ test_utf8_comment_body(Fixture *fx, gconstpointer data)
 		"em dash \xe2\x80\x94 \xe2\x89\xa5 \xe2\x86\x92 caf\xc3\xa9"));
 }
 
+/*
+ * seen_body_member:
+ * @fx: the fixture
+ * @member: a string member of the JSON object the server received
+ *
+ * Returns: (transfer full) (nullable): the member's value
+ */
+static gchar *
+seen_body_member(Fixture *fx, const gchar *member)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(GError) err = NULL;
+	JsonNode *root;
+
+	parser = json_parser_new();
+	json_parser_load_from_data(parser, fx->seen_body, -1, &err);
+	g_assert_no_error(err);
+	root = json_parser_get_root(parser);
+	g_assert_true(JSON_NODE_HOLDS_OBJECT(root));
+	return g_strdup(json_object_get_string_member_with_default(
+		json_node_get_object(root), member, NULL));
+}
+
+/*
+ * A comment is a POST to the REST API with a JSON body, not an fj/tea
+ * argv (VENTURE #164): a multi-line body with quotes, backslashes and
+ * a leading dash reaches the forge exactly as typed.
+ */
+#define AWKWARD_BODY \
+	"-starts with a dash\nline \"two\"\n\tback\\slash\n"
+
+static void
+test_issue_comment_rest_body(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = {
+		"issue", "comment", "3", "--body=" AWKWARD_BODY, NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_method, ==, "POST");
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/issues/3/comments");
+	got = seen_body_member(fx, "body");
+	g_assert_cmpstr(got, ==, AWKWARD_BODY);
+}
+
+static void
+test_pr_comment_rest_body(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = {
+		"pr", "comment", "805", "--body=" AWKWARD_BODY, NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_method, ==, "POST");
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/issues/805/comments");
+	got = seen_body_member(fx, "body");
+	g_assert_cmpstr(got, ==, AWKWARD_BODY);
+}
+
+/* -R names the repository in the path; no owner/repo#N argv form. */
+static void
+test_issue_comment_other_repo(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = {
+		"-R", "zach/cmacs", "issue", "comment", "3", "-b", "hi", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/zach/cmacs/issues/3/comments");
+	got = seen_body_member(fx, "body");
+	g_assert_cmpstr(got, ==, "hi");
+}
+
+/* issue edit sends the new body as JSON in a PATCH. */
+static void
+test_issue_edit_rest_body(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = {
+		"issue", "edit", "3", "--body=" AWKWARD_BODY, NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->seen_method, ==, "PATCH");
+	g_assert_cmpstr(fx->seen_path, ==,
+		"/api/v1/repos/lightsite/journeys/issues/3");
+	got = seen_body_member(fx, "body");
+	g_assert_cmpstr(got, ==, AWKWARD_BODY);
+}
+
 int
 main(
 	int     argc,
@@ -329,6 +438,20 @@ main(
 		fixture_teardown);
 	g_test_add("/cli/locale/utf8-comment-body", Fixture, NULL,
 		fixture_setup, test_utf8_comment_body, fixture_teardown);
+	g_test_add("/cli/forgejo/issue-comment-rest-body", Fixture, NULL,
+		fixture_setup, test_issue_comment_rest_body, fixture_teardown);
+	g_test_add("/cli/forgejo/pr-comment-rest-body", Fixture, NULL,
+		fixture_setup, test_pr_comment_rest_body, fixture_teardown);
+	g_test_add("/cli/forgejo/issue-comment-other-repo", Fixture, NULL,
+		fixture_setup, test_issue_comment_other_repo, fixture_teardown);
+	g_test_add("/cli/forgejo/issue-edit-rest-body", Fixture, NULL,
+		fixture_setup, test_issue_edit_rest_body, fixture_teardown);
+	g_test_add("/cli/gitea/issue-comment-rest-body", Fixture, "gitea",
+		fixture_setup, test_issue_comment_rest_body, fixture_teardown);
+	g_test_add("/cli/gitea/pr-comment-rest-body", Fixture, "gitea",
+		fixture_setup, test_pr_comment_rest_body, fixture_teardown);
+	g_test_add("/cli/gitea/issue-edit-rest-body", Fixture, "gitea",
+		fixture_setup, test_issue_edit_rest_body, fixture_teardown);
 
 	return g_test_run();
 }
