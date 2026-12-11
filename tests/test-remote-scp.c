@@ -28,6 +28,21 @@
 	"    ssh_host: ours-alias\n" \
 	"    api_url: https://git.ours.example/api/v1\n"
 
+/*
+ * The ssh alias is set only as ssh_host, not listed in hosts, as in a
+ * typical self-hosted config (VENTURE #163).  Only the default host
+ * carries an API origin, so a request that reaches it proves the
+ * alias was mapped to the default host.
+ */
+#define SSH_HOST_ONLY_CONFIG \
+	"forges:\n" \
+	"  forgejo:\n" \
+	"    hosts:\n" \
+	"      - host: git.ours.example\n" \
+	"        api_url: https://api.ours.example/api/v1\n" \
+	"    default_host: git.ours.example\n" \
+	"    ssh_host: git-ssh.ours.example\n"
+
 typedef struct {
 	gchar *tmpdir;
 	gchar *config_path;
@@ -50,7 +65,7 @@ run_git(const gchar *dir, const gchar *a, const gchar *b,
 }
 
 static void
-fixture_setup(Fixture *fx, const gchar *remote)
+fixture_setup(Fixture *fx, const gchar *config_yaml, const gchar *remote)
 {
 	g_autoptr(GError) err = NULL;
 
@@ -58,7 +73,7 @@ fixture_setup(Fixture *fx, const gchar *remote)
 	g_assert_no_error(err);
 
 	fx->config_path = g_build_filename(fx->tmpdir, "config.yaml", NULL);
-	g_file_set_contents(fx->config_path, ALIAS_CONFIG, -1, &err);
+	g_file_set_contents(fx->config_path, config_yaml, -1, &err);
 	g_assert_no_error(err);
 
 	run_git(fx->tmpdir, "init", "-q", NULL, NULL);
@@ -80,6 +95,7 @@ fixture_teardown(Fixture *fx)
 
 /*
  * resolve_remote:
+ * @config_yaml: the config.yaml text
  * @remote: the origin URL
  * @forced: forge to force, or %GCTL_FORGE_TYPE_UNKNOWN
  * @out_config: (out) (transfer full): the loaded config
@@ -89,6 +105,7 @@ fixture_teardown(Fixture *fx)
  */
 static GctlForgeContext *
 resolve_remote(
+	const gchar    *config_yaml,
 	const gchar    *remote,
 	GctlForgeType   forced,
 	GctlConfig    **out_config,
@@ -100,7 +117,7 @@ resolve_remote(
 	GctlConfig *config;
 	GctlForgeContext *ctx;
 
-	fixture_setup(&fx, remote);
+	fixture_setup(&fx, config_yaml, remote);
 
 	config = gctl_config_new();
 	g_assert_true(gctl_config_load(config, fx.config_path, &load_err));
@@ -131,7 +148,8 @@ pr_list_url(GctlForgeContext *ctx)
 
 /*
  * "alias:owner/repo[.git]" parses like "git@alias:owner/repo", maps to
- * the forge whose ssh_host is the alias and talks to its API origin.
+ * the forge whose ssh_host is the alias and talks to its default host,
+ * with or without --forge.
  */
 static void
 check_bare_alias(const gchar *remote, GctlForgeType forced)
@@ -141,7 +159,7 @@ check_bare_alias(const gchar *remote, GctlForgeType forced)
 	g_autoptr(GError) err = NULL;
 	g_autofree gchar *url = NULL;
 
-	ctx = resolve_remote(remote, forced, &config, &err);
+	ctx = resolve_remote(ALIAS_CONFIG, remote, forced, &config, &err);
 	g_assert_no_error(err);
 	g_assert_nonnull(ctx);
 
@@ -154,10 +172,7 @@ check_bare_alias(const gchar *remote, GctlForgeType forced)
 	                GCTL_FORGE_TYPE_FORGEJO), ==, "ours-alias");
 	g_assert_cmpint(gctl_config_get_forge_for_host(config, "ours-alias"),
 	                ==, GCTL_FORGE_TYPE_FORGEJO);
-	if (forced == GCTL_FORGE_TYPE_UNKNOWN)
-		g_assert_cmpstr(ctx->host, ==, "ours-alias");
-	else
-		g_assert_cmpstr(ctx->host, ==, "git.ours.example");
+	g_assert_cmpstr(ctx->host, ==, "git.ours.example");
 
 	url = pr_list_url(ctx);
 	g_assert_cmpstr(url, ==,
@@ -186,6 +201,59 @@ test_alias_with_user(void)
 	                 GCTL_FORGE_TYPE_UNKNOWN);
 }
 
+/*
+ * A host set only as ssh_host is detected as its forge, and the API
+ * goes to the default host's origin, with or without --forge.
+ */
+static void
+check_ssh_host_only(const gchar *remote, GctlForgeType forced)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *url = NULL;
+
+	ctx = resolve_remote(SSH_HOST_ONLY_CONFIG, remote, forced,
+	                     &config, &err);
+	g_assert_no_error(err);
+	g_assert_nonnull(ctx);
+
+	g_assert_cmpint(gctl_config_get_forge_for_host(config,
+	                "git-ssh.ours.example"), ==, GCTL_FORGE_TYPE_FORGEJO);
+	g_assert_cmpint(ctx->forge_type, ==, GCTL_FORGE_TYPE_FORGEJO);
+	g_assert_cmpstr(ctx->owner, ==, "acme");
+	g_assert_cmpstr(ctx->repo_name, ==, "widget");
+	g_assert_cmpstr(ctx->host, ==, "git.ours.example");
+
+	url = pr_list_url(ctx);
+	g_assert_cmpstr(url, ==,
+	                "https://api.ours.example/api/v1/repos/acme/widget/pulls");
+}
+
+static void
+test_ssh_host_only_detected(void)
+{
+	check_ssh_host_only("git@git-ssh.ours.example:acme/widget.git",
+	                    GCTL_FORGE_TYPE_UNKNOWN);
+	check_ssh_host_only("git@git-ssh.ours.example:acme/widget.git",
+	                    GCTL_FORGE_TYPE_FORGEJO);
+}
+
+/* An unrelated host is still not detected. */
+static void
+test_unknown_host_not_detected(void)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) err = NULL;
+
+	ctx = resolve_remote(SSH_HOST_ONLY_CONFIG,
+	                     "git@elsewhere.example:acme/widget.git",
+	                     GCTL_FORGE_TYPE_UNKNOWN, &config, &err);
+	g_assert_null(ctx);
+	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
+}
+
 /* Strings git treats as local paths or that have no host. */
 static void
 check_rejected(const gchar *remote)
@@ -194,7 +262,7 @@ check_rejected(const gchar *remote)
 	g_autoptr(GctlForgeContext) ctx = NULL;
 	g_autoptr(GError) err = NULL;
 
-	ctx = resolve_remote(remote, GCTL_FORGE_TYPE_UNKNOWN, &config, &err);
+	ctx = resolve_remote(ALIAS_CONFIG, remote, GCTL_FORGE_TYPE_UNKNOWN, &config, &err);
 	g_assert_null(ctx);
 	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
 	g_test_message("%s -> %s", remote, err->message);
@@ -202,7 +270,7 @@ check_rejected(const gchar *remote)
 	/* --forge must not turn a local path into a remote either. */
 	g_clear_error(&err);
 	g_clear_object(&config);
-	ctx = resolve_remote(remote, GCTL_FORGE_TYPE_FORGEJO, &config, &err);
+	ctx = resolve_remote(ALIAS_CONFIG, remote, GCTL_FORGE_TYPE_FORGEJO, &config, &err);
 	g_assert_null(ctx);
 	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
 }
@@ -250,6 +318,10 @@ main(int argc, char *argv[])
 	                test_bare_alias_without_git_suffix);
 	g_test_add_func("/remote-scp/alias-with-user",
 	                test_alias_with_user);
+	g_test_add_func("/remote-scp/ssh-host-only-detected",
+	                test_ssh_host_only_detected);
+	g_test_add_func("/remote-scp/unknown-host-not-detected",
+	                test_unknown_host_not_detected);
 	g_test_add_func("/remote-scp/rejects-local-relative-path",
 	                test_local_relative_path);
 	g_test_add_func("/remote-scp/rejects-local-absolute-path",

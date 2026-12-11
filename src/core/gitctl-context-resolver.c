@@ -561,6 +561,29 @@ gctl_context_resolver_resolve(
 				            "explicitly.", host);
 				return NULL;
 			}
+
+			/*
+			 * An ssh alias is not an HTTPS endpoint.  When the
+			 * remote host is this forge's ssh_host, talk to the
+			 * forge's default_host instead, as the --forge path
+			 * above does.  The API origin and token are then
+			 * those of the default host.
+			 */
+			{
+				const gchar *ssh_host;
+				const gchar *default_host;
+
+				ssh_host = gctl_config_get_ssh_host(
+					self->config, forge_type);
+				default_host = gctl_config_get_default_host(
+					self->config, forge_type);
+				if (default_host != NULL &&
+				    g_strcmp0(host, ssh_host) == 0)
+				{
+					g_free(host);
+					host = g_strdup(default_host);
+				}
+			}
 		}
 	}
 

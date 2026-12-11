@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
-#+updated: 2026-09-13T00:00:00-04:00
+#+updated: 2026-12-11T00:00:00-05:00
 #+version: 0.2.0
 
 * Overview
@@ -211,6 +211,21 @@ talks to its own https origin, never to another server's =api_url=.
 With =--forge=, the remote host is kept unless it is listed for a
 different forge or is this forge's =ssh_host=; then =default_host= is
 used.
+
+A forge's =ssh_host= identifies that forge as well, so it does not have
+to be repeated under =hosts=.  A host listed under =hosts= wins over an
+=ssh_host= of another forge.  An ssh alias is never an HTTPS endpoint:
+when the remote host is the forge's =ssh_host=, with or without
+=--forge=, requests go to =default_host= (its =api_url= and token).
+This is the usual self-hosted layout:
+
+#+begin_src yaml
+forges:
+  forgejo:
+    default_host: git.example.com
+    ssh_host: git-ssh.example.com     # git@git-ssh.example.com:o/r.git
+    hosts: [git.example.com, codeberg.org]
+#+end_src
 
 #+begin_src yaml
 forges:

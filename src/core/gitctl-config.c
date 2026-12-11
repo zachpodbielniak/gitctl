@@ -699,14 +699,36 @@ gctl_config_get_forge_for_host(
 	const gchar  *hostname
 ){
 	gpointer value;
+	GctlForgeType ft;
+	static const GctlForgeType forge_types[] = {
+		GCTL_FORGE_TYPE_GITHUB,
+		GCTL_FORGE_TYPE_GITLAB,
+		GCTL_FORGE_TYPE_FORGEJO,
+		GCTL_FORGE_TYPE_GITEA
+	};
+	guint i;
 
 	g_return_val_if_fail(GCTL_IS_CONFIG(self), GCTL_FORGE_TYPE_UNKNOWN);
 	g_return_val_if_fail(hostname != NULL, GCTL_FORGE_TYPE_UNKNOWN);
 
+	/* A host listed under a forge's `hosts` (or built in) wins. */
 	if (g_hash_table_lookup_extended(self->forge_hosts, hostname,
 	                                 NULL, &value))
 	{
 		return (GctlForgeType)GPOINTER_TO_INT(value);
+	}
+
+	/*
+	 * Otherwise a forge's explicit `ssh_host` names it too: the
+	 * ssh alias of a forge whose HTTPS name is different.  Only
+	 * the explicit table is read here, not the default_host
+	 * fallback of gctl_config_get_ssh_host().
+	 */
+	for (i = 0; i < G_N_ELEMENTS(forge_types); i++) {
+		ft = forge_types[i];
+		if (g_strcmp0(hostname, (const gchar *)g_hash_table_lookup(
+		        self->ssh_hosts, forge_type_key(ft))) == 0)
+			return ft;
 	}
 
 	return GCTL_FORGE_TYPE_UNKNOWN;
