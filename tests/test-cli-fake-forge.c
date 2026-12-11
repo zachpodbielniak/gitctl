@@ -569,6 +569,28 @@ test_release_create_positional_tag(Fixture *fx, gconstpointer data)
 	g_assert_cmpstr(tag, ==, "v2.0.0");
 }
 
+/*
+ * repo create --default-branch escapes the branch in its JSON body
+ * (VENTURE #339).  Dry run: the PATCH body is printed by --verbose.
+ */
+static void
+test_repo_create_default_branch_escaped(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"-n", "--verbose", "-f", "forgejo", "repo", "create", "tools",
+		"--default-branch", "ma\"in", NULL
+	};
+
+	/* the branch PATCH needs an owner; the launcher copies this */
+	g_setenv("GITCTL_USER", "me", TRUE);
+	run_gitctl_without_token(fx, args);
+	g_unsetenv("GITCTL_USER");
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->err,
+		"[http] body: {\"default_branch\":\"ma\\\"in\"}"));
+}
+
 int
 main(
 	int     argc,
@@ -610,6 +632,9 @@ main(
 		fixture_setup, test_release_create_body, fixture_teardown);
 	g_test_add("/cli/forgejo/release-create-positional-tag", Fixture,
 		NULL, fixture_setup, test_release_create_positional_tag,
+		fixture_teardown);
+	g_test_add("/cli/forgejo/repo-create-default-branch-escaped", Fixture,
+		NULL, fixture_setup, test_repo_create_default_branch_escaped,
 		fixture_teardown);
 	g_test_add("/cli/options/dash-body-short-option", Fixture, NULL,
 		fixture_setup, test_dash_body_with_short_option,

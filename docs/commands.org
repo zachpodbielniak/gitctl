@@ -286,6 +286,29 @@ gitctl mirror remove 7 --yes                         # Remove mirror 7
 gitctl --dry-run mirror add --url <url> --branches master
 #+end_src
 
+* webhook -- Repository Webhooks
+** Verbs
+| Verb          | Description          |
+|---------------+----------------------|
+| =list=        | List webhooks        |
+| =get <id>=    | View webhook details |
+| =create=      | Create a webhook     |
+| =delete <id>= | Delete a webhook     |
+
+** Create Options
+| Option                | Description                                                  |
+|-----------------------+--------------------------------------------------------------|
+| =--url URL= (=-u=)      | Payload URL (required)                                       |
+| =--events LIST= (=-e=)  | Comma-separated events; default =push= (not sent on GitLab) |
+
+=--events push,pull_request= is sent as the array =["push","pull_request"]=.
+
+** Examples
+#+begin_src bash
+gitctl webhook create --url https://ci.example/hook --events push,pull_request
+gitctl webhook list
+#+end_src
+
 * api -- Raw API Requests
 The =api= command does not use the verb dispatch pattern. Instead it sends a raw HTTP method and endpoint to the detected forge's REST API.
 

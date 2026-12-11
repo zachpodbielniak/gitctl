@@ -34,6 +34,7 @@
 #include "core/gitctl-http-client.h"
 #include "core/gitctl-context-resolver.h"
 #include "core/gitctl-config.h"
+#include "core/gitctl-api-util.h"
 #include "core/gitctl-output-formatter.h"
 #include "boxed/gitctl-command-result.h"
 #include "boxed/gitctl-forge-context.h"
@@ -401,56 +402,6 @@ gctl_str_replace(
 	g_auto(GStrv) parts = NULL;
 	parts = g_strsplit(haystack, needle, -1);
 	return g_strjoinv(replacement, parts);
-}
-
-/**
- * gctl_json_escape:
- * @s: (nullable): raw string
- *
- * Escapes @s for embedding in a JSON string value (quotes, backslashes,
- * and control characters).  %NULL becomes an empty string.
- *
- * Returns: (transfer full): a newly allocated escaped string
- */
-static inline gchar *
-gctl_json_escape(const gchar *s)
-{
-	GString *out;
-	const guchar *p;
-
-	out = g_string_new(NULL);
-	if (s == NULL)
-		return g_string_free(out, FALSE);
-
-	for (p = (const guchar *)s; *p != '\0'; p++)
-	{
-		switch (*p)
-		{
-		case '"':
-			g_string_append(out, "\\\"");
-			break;
-		case '\\':
-			g_string_append(out, "\\\\");
-			break;
-		case '\n':
-			g_string_append(out, "\\n");
-			break;
-		case '\r':
-			g_string_append(out, "\\r");
-			break;
-		case '\t':
-			g_string_append(out, "\\t");
-			break;
-		default:
-			if (*p < 0x20)
-				g_string_append_printf(out, "\\u%04x", (guint)*p);
-			else
-				g_string_append_c(out, (gchar)*p);
-			break;
-		}
-	}
-
-	return g_string_free(out, FALSE);
 }
 
 typedef struct

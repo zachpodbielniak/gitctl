@@ -154,7 +154,12 @@ github_build_body(
 		val = gctl_api_param(params, "strategy");
 		if (val == NULL)
 			val = "merge";
-		return g_strdup_printf("{\"merge_method\":\"%s\"}", val);
+		{
+			g_autofree gchar *esc = NULL;
+
+			esc = gctl_api_json_escape(val);
+			return g_strdup_printf("{\"merge_method\":\"%s\"}", esc);
+		}
 	}
 
 	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_REVIEW) {
@@ -241,9 +246,17 @@ github_build_body(
 			return NULL;
 		if (events == NULL)
 			events = "push";
-		return g_strdup_printf(
-			"{\"config\":{\"url\":\"%s\",\"content_type\":\"json\"},\"events\":[\"%s\"]}",
-			hook_url, events);
+		{
+			g_autofree gchar *esc_url = NULL;
+			g_autofree gchar *events_json = NULL;
+
+			/* --events is comma-separated: one array item each */
+			esc_url = gctl_api_json_escape(hook_url);
+			events_json = gctl_api_json_csv_array(events);
+			return g_strdup_printf(
+				"{\"config\":{\"url\":\"%s\",\"content_type\":\"json\"},\"events\":%s}",
+				esc_url, events_json);
+		}
 	}
 
 	return json_keys(params, NULL);

@@ -66,6 +66,12 @@ gchar *
 gctl_api_json_literal(const gchar *json);
 
 gchar *
+gctl_api_json_escape(const gchar *s);
+
+gchar *
+gctl_api_json_csv_array(const gchar *csv);
+
+gchar *
 gctl_api_default_base(
 	GctlForgeType  forge_type,
 	const gchar   *host

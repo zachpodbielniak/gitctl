@@ -220,11 +220,16 @@ gctl_api_append_query(
 
 /**
  * gctl_api_json_escape:
- * @s: (nullable): raw string
+ * @s: (nullable): raw UTF-8 string
  *
- * Returns: (transfer full): JSON-escaped string
+ * Escapes @s for use between the quotes of a JSON string: quotes,
+ * backslashes and control characters are escaped, and UTF-8 is kept
+ * as is.  Use this, not g_strescape(), which writes non-ASCII bytes
+ * as octal escapes that are not valid JSON.
+ *
+ * Returns: (transfer full): the escaped string; empty for %NULL
  */
-static gchar *
+gchar *
 gctl_api_json_escape(const gchar *s)
 {
 	GString *out;
@@ -326,6 +331,52 @@ gchar *
 gctl_api_json_literal(const gchar *json)
 {
 	return g_strdup(json);
+}
+
+/**
+ * gctl_api_json_csv_array:
+ * @csv: (nullable): comma-separated values, e.g. "push, pull_request"
+ *
+ * Builds a JSON array of strings from @csv.  Each item is trimmed and
+ * escaped; empty items are dropped.
+ *
+ * Returns: (transfer full): the array text, "[]" for %NULL or no items
+ */
+gchar *
+gctl_api_json_csv_array(const gchar *csv)
+{
+	g_auto(GStrv) parts = NULL;
+	GString *out;
+	gboolean first;
+	gint i;
+
+	out = g_string_new("[");
+	if (csv == NULL) {
+		g_string_append_c(out, ']');
+		return g_string_free(out, FALSE);
+	}
+
+	parts = g_strsplit(csv, ",", -1);
+	first = TRUE;
+	for (i = 0; parts[i] != NULL; i++) {
+		g_autofree gchar *esc = NULL;
+		gchar *item;
+
+		/* g_strstrip() trims in place */
+		item = g_strstrip(parts[i]);
+		if (item[0] == '\0')
+			continue;
+
+		if (!first)
+			g_string_append_c(out, ',');
+		first = FALSE;
+
+		esc = gctl_api_json_escape(item);
+		g_string_append_printf(out, "\"%s\"", esc);
+	}
+
+	g_string_append_c(out, ']');
+	return g_string_free(out, FALSE);
 }
 
 /**

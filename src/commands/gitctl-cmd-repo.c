@@ -1013,8 +1013,13 @@ cmd_repo_create(
 				    ft, NULL, bowner, repo_name, bhost,
 				    gctl_config_get_cli_path(bcfg, ft));
 
-				body = g_strdup_printf(
-				    "{\"default_branch\":\"%s\"}", branch);
+				{
+					g_autofree gchar *esc = NULL;
+
+					esc = gctl_api_json_escape(branch);
+					body = g_strdup_printf(
+					    "{\"default_branch\":\"%s\"}", esc);
+				}
 				endpoint = g_strdup_printf(
 				    "/repos/%s/%s", bowner, repo_name);
 

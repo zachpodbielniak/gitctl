@@ -153,7 +153,7 @@ gitlab_build_body(
 			g_autofree gchar *esc = NULL; \
 			if (!first) g_string_append_c(out, ','); \
 			first = FALSE; \
-			esc = g_strescape(val, NULL); \
+			esc = gctl_api_json_escape(val); \
 			g_string_append_printf(out, "\"%s\":\"%s\"", (json_key), esc); \
 		} \
 	} while (0)

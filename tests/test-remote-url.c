@@ -73,16 +73,16 @@ test_json_escape(void)
 	g_autofree gchar *nl = NULL;
 	g_autofree gchar *empty = NULL;
 
-	quoted = gctl_json_escape("say \"hi\"");
+	quoted = gctl_api_json_escape("say \"hi\"");
 	g_assert_cmpstr(quoted, ==, "say \\\"hi\\\"");
 
-	slash = gctl_json_escape("a\\b");
+	slash = gctl_api_json_escape("a\\b");
 	g_assert_cmpstr(slash, ==, "a\\\\b");
 
-	nl = gctl_json_escape("a\nb");
+	nl = gctl_api_json_escape("a\nb");
 	g_assert_cmpstr(nl, ==, "a\\nb");
 
-	empty = gctl_json_escape(NULL);
+	empty = gctl_api_json_escape(NULL);
 	g_assert_cmpstr(empty, ==, "");
 }
 

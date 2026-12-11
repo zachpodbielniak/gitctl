@@ -8,6 +8,7 @@
 #define GCTL_COMPILATION
 #include <gitctl.h>
 
+#include <json-glib/json-glib.h>
 #include <string.h>
 
 static GctlModuleManager *shared_mgr = NULL;
@@ -174,6 +175,189 @@ test_gitlab_release_create(void)
 	g_assert_nonnull(strstr(body, "\"name\":\"Title\""));
 	g_assert_nonnull(strstr(body,
 		"\"description\":\"line one\\nline two\""));
+}
+
+/*
+ * build_kind:
+ * @type: the forge
+ * @kind: the resource
+ * @verb: the verb
+ * @params: the params, as the CLI sends them
+ *
+ * Returns: (transfer full) (nullable): the request, %NULL when skipped
+ */
+static GctlHttpRequest *
+build_kind(
+	GctlForgeType     type,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	GHashTable       *params
+){
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+	GctlHttpRequest *req;
+
+	forge = get_forge(type);
+	if (forge == NULL)
+		return NULL;
+
+	ctx = gctl_forge_context_new(type, NULL, "me", "tools",
+		(type == GCTL_FORGE_TYPE_GITHUB) ? "github.com" :
+		(type == GCTL_FORGE_TYPE_GITLAB) ? "gitlab.com" :
+		(type == GCTL_FORGE_TYPE_FORGEJO) ? "codeberg.org" :
+		"gitea.com",
+		NULL);
+
+	req = gctl_forge_build_request(forge, kind, verb, ctx, params, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(req);
+	return req;
+}
+
+/*
+ * body_object:
+ * @req: a request
+ *
+ * Parses the request body, asserting that it is a JSON object.
+ *
+ * Returns: (transfer full): the parser holding the object
+ */
+static JsonParser *
+body_object(GctlHttpRequest *req)
+{
+	g_autoptr(GError) error = NULL;
+	JsonParser *parser;
+
+	parser = json_parser_new();
+	json_parser_load_from_data(parser, gctl_http_request_get_body(req),
+		-1, &error);
+	g_assert_no_error(error);
+	g_assert_true(JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)));
+	return parser;
+}
+
+/* UTF-8, quotes, backslashes and a newline, as typed */
+#define AWKWARD_TEXT \
+	"caf\xc3\xa9 \xe2\x80\x94 \"quoted\" back\\slash\nline two"
+
+/* GitLab bodies are valid JSON for UTF-8 text (VENTURE #339) */
+static void
+test_gitlab_issue_create_utf8(void)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *obj;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("title"), g_strdup(AWKWARD_TEXT));
+	g_hash_table_insert(params, g_strdup("body"), g_strdup(AWKWARD_TEXT));
+
+	req = build_kind(GCTL_FORGE_TYPE_GITLAB, GCTL_RESOURCE_KIND_ISSUE,
+		GCTL_VERB_CREATE, params);
+	if (req == NULL)
+		return;
+
+	parser = body_object(req);
+	obj = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(obj, "title"), ==,
+		AWKWARD_TEXT);
+	g_assert_cmpstr(json_object_get_string_member(obj, "description"), ==,
+		AWKWARD_TEXT);
+}
+
+/* webhook url is escaped and --events becomes a JSON array */
+static void
+check_webhook_create(GctlForgeType type)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *obj;
+	JsonArray *events;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("url"),
+		g_strdup("https://hook.example/x?a=\"b\""));
+	g_hash_table_insert(params, g_strdup("events"),
+		g_strdup("push, pull_request"));
+
+	req = build_kind(type, GCTL_RESOURCE_KIND_WEBHOOK,
+		GCTL_VERB_CREATE, params);
+	if (req == NULL)
+		return;
+
+	parser = body_object(req);
+	obj = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(
+		json_object_get_object_member(obj, "config"), "url"), ==,
+		"https://hook.example/x?a=\"b\"");
+	events = json_object_get_array_member(obj, "events");
+	g_assert_cmpuint(json_array_get_length(events), ==, 2);
+	g_assert_cmpstr(json_array_get_string_element(events, 0), ==, "push");
+	g_assert_cmpstr(json_array_get_string_element(events, 1), ==,
+		"pull_request");
+}
+
+static void
+test_github_webhook_create(void)
+{
+	check_webhook_create(GCTL_FORGE_TYPE_GITHUB);
+}
+
+static void
+test_forgejo_webhook_create(void)
+{
+	check_webhook_create(GCTL_FORGE_TYPE_FORGEJO);
+}
+
+static void
+test_gitea_webhook_create(void)
+{
+	check_webhook_create(GCTL_FORGE_TYPE_GITEA);
+}
+
+/* pr merge --strategy is escaped */
+static void
+test_forgejo_merge_strategy_escaped(void)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *obj;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("number"), g_strdup("7"));
+	g_hash_table_insert(params, g_strdup("strategy"),
+		g_strdup("squash\"x"));
+
+	req = build_kind(GCTL_FORGE_TYPE_FORGEJO, GCTL_RESOURCE_KIND_PR,
+		GCTL_VERB_MERGE, params);
+	if (req == NULL)
+		return;
+
+	parser = body_object(req);
+	obj = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(obj, "merge_method"),
+		==, "squash\"x");
+}
+
+/* the exported escaper keeps UTF-8 and escapes the rest */
+static void
+test_api_json_escape(void)
+{
+	g_autofree gchar *esc = NULL;
+	g_autofree gchar *arr = NULL;
+
+	esc = gctl_api_json_escape("a\"b\\c\n\x01 caf\xc3\xa9");
+	g_assert_cmpstr(esc, ==, "a\\\"b\\\\c\\n\\u0001 caf\xc3\xa9");
+
+	arr = gctl_api_json_csv_array(" push ,, pull_request,\"x\" ");
+	g_assert_cmpstr(arr, ==, "[\"push\",\"pull_request\",\"\\\"x\\\"\"]");
+	g_clear_pointer(&arr, g_free);
+	arr = gctl_api_json_csv_array(NULL);
+	g_assert_cmpstr(arr, ==, "[]");
 }
 
 static void
@@ -415,6 +599,17 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	init_shared_modules();
 
+	g_test_add_func("/forge-request/gitlab/issue-create-utf8",
+		test_gitlab_issue_create_utf8);
+	g_test_add_func("/forge-request/github/webhook-create",
+		test_github_webhook_create);
+	g_test_add_func("/forge-request/forgejo/webhook-create",
+		test_forgejo_webhook_create);
+	g_test_add_func("/forge-request/gitea/webhook-create",
+		test_gitea_webhook_create);
+	g_test_add_func("/forge-request/forgejo/merge-strategy-escaped",
+		test_forgejo_merge_strategy_escaped);
+	g_test_add_func("/api-util/json-escape", test_api_json_escape);
 	g_test_add_func("/forge-request/github/release-create",
 		test_github_release_create);
 	g_test_add_func("/forge-request/forgejo/release-create",
