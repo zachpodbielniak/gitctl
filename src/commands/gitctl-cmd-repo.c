@@ -552,9 +552,12 @@ repo_select_target(
 	    (g_strcmp0(owner, forced_owner) != 0 ||
 	     g_strcmp0(repo, forced_repo) != 0))
 	{
-		g_printerr("error: argument '%s/%s' and --repo (or GITCTL_REPO) "
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(argv[1]);
+		g_printerr("error: argument '%s' and --repo (or GITCTL_REPO) "
 		           "'%s/%s' name different repositories\n",
-		           owner, repo, forced_owner, forced_repo);
+		           shown, forced_owner, forced_repo);
 		return FALSE;
 	}
 

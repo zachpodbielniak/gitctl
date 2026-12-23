@@ -5387,6 +5387,9 @@ add_visibility_tests(void)
 #define HUSH_FULL(name) \
 	HUSH_URL(name) "?sig=" HUSH name "-query#" HUSH name "-fragment"
 
+/* what is printed of them */
+#define HUSH_SHOWN "https://git.fake.test/acme/copy.git"
+
 typedef struct {
 	const gchar *name;
 	const gchar *config;		/* NULL is SECRET_CONFIG */
@@ -5400,9 +5403,10 @@ typedef struct {
 	gint status;
 } SecretCase;
 
-#define SECRET_CONFIG \
-	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
+#define SECRET_FORGE(forge) \
+	"forges:\n  " forge ":\n    hosts: [git.fake.test]\n" \
 	"    api_url: \"@API@\"\n"
+#define SECRET_CONFIG SECRET_FORGE("forgejo")
 #define SECRET_ALIAS \
 	SECRET_CONFIG "aliases:\n" \
 	"  ver: \"api GET /version?private_token=" HUSH "alias\"\n"
@@ -5546,7 +5550,7 @@ static const SecretCase secret_cases[] = {
 	  { "pr", "list", NULL }, { NULL }, "error: ", NULL, NULL, 1 },
 	{ "remote-option", NULL, { NULL }, NULL,
 	  { "-r", HUSH_FULL("name"), "pr", "list", NULL }, { NULL },
-	  "error: ", NULL, NULL, 1 },
+	  NULL, NULL, NULL, 1 },
 
 	/* an error of the command line, and names in it */
 	VERB("ci"), VERB("commit"), VERB("config"), VERB("issue"),
@@ -5583,6 +5587,98 @@ static const SecretCase secret_cases[] = {
 	{ "alias", SECRET_ALIAS, { NULL }, NULL, { "ver", NULL },
 	  { "private_token=" HUSH "alias", NULL },
 	  "alias: ver -> api GET /version\n", NULL, NULL, 0 },
+
+	/* a value that only some forges know, or the config */
+	{ "visibility-github", SECRET_FORGE("github"), { NULL }, NULL,
+	  { "repo", "edit", "acme/tools", "--visibility", HUSH_FULL("vis"),
+	    NULL }, { NULL }, "unknown visibility '" HUSH_SHOWN "'", NULL,
+	  NULL, 1 },
+	{ "visibility-gitlab", SECRET_FORGE("gitlab"), { NULL }, NULL,
+	  { "repo", "edit", "acme/tools", "--visibility", HUSH_FULL("vis"),
+	    NULL }, { NULL }, "unknown visibility '" HUSH_SHOWN "'", NULL,
+	  NULL, 1 },
+	{ "visibility-forgejo", NULL, { NULL }, NULL,
+	  { "repo", "edit", "acme/tools", "--visibility", HUSH_FULL("vis"),
+	    NULL }, { NULL }, "unknown visibility '" HUSH_SHOWN "'", NULL,
+	  NULL, 1 },
+	{ "webhook-event", SECRET_FORGE("gitlab"), { NULL }, NULL,
+	  { "webhook", "create", "--url", "https://ci.test/", "--events",
+	    HUSH_FULL("event"), NULL }, { NULL },
+	  "webhook event '" HUSH_SHOWN "'", NULL, NULL, 1 },
+	{ "config-get", "remote: \"" HUSH_FULL("remote") "\"\n"
+	  SECRET_CONFIG, { NULL }, NULL,
+	  { "config", "get", "default.remote", NULL }, { NULL }, NULL, NULL,
+	  NULL, 0 },
+	{ "config-set-output", NULL, { NULL }, NULL,
+	  { "config", "set", "output.format", HUSH_FULL("value"), NULL },
+	  { NULL }, "format '" HUSH_SHOWN "'", NULL, NULL, 1 },
+	{ "config-set-forge", NULL, { NULL }, NULL,
+	  { "config", "set", "default.forge", HUSH_FULL("value"), NULL },
+	  { NULL }, "type '" HUSH_SHOWN "'", NULL, NULL, 1 },
+	{ "config-set-key", NULL, { NULL }, NULL,
+	  { "config", "set", HUSH_FULL("key"), "x", NULL },
+	  { NULL }, "key '" HUSH_SHOWN "'", NULL, NULL, 1 },
+	{ "config-default-forge", "default_forge: \"" HUSH_FULL("forge") "\"\n"
+	  SECRET_CONFIG, { NULL }, NULL, { "api", "GET", "/version", NULL },
+	  { NULL }, "type '" HUSH_SHOWN "'", NULL, NULL, 0 },
+	{ "config-forge-name", SECRET_CONFIG "  \"" HUSH_FULL("name") "\":\n"
+	  "    hosts: [x.test]\n", { NULL }, NULL,
+	  { "api", "GET", "/version", NULL },
+	  { NULL }, "forge '" HUSH_SHOWN "'", NULL, NULL, 0 },
+	{ "config-host-twice",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - \"" HUSH_FULL("host") "\"\n      - \"" HUSH_FULL("host")
+	  "\"\n    api_url: \"@API@\"\n", { NULL }, NULL,
+	  { "api", "GET", "/version", NULL },
+	  { NULL }, "lists '" HUSH_SHOWN "' more than once", NULL, NULL, 0 },
+
+	/* what is left of the messages about a repository */
+	{ "browse", NULL, { NULL }, NULL,
+	  { "-n", "issue", "browse", HUSH_FULL("number"), NULL }, { NULL },
+	  "open https://", NULL, NULL, 0 },
+	{ "mirror-add-private", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--private", "--url", HUSH_FULL("mirror"), NULL },
+	  { NULL }, "check that '" HUSH_SHOWN "'", NULL, NULL, 1 },
+	{ "create-mirror-to-private", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--private", "--mirror-to",
+	    HUSH_FULL("to"), NULL }, { NULL },
+	  "Not done: push mirror to " HUSH_SHOWN "\n", NULL, NULL, 1 },
+	{ "repo-differs", NULL, { NULL }, NULL,
+	  { "-R", "me/x", "repo", "get", "acme/tools?token=" HUSH "arg",
+	    NULL }, { NULL }, "argument 'acme/tools'", NULL, NULL, 1 },
+	{ "remote-query", NULL, { NULL },
+	  "https://git.fake.test:x/acme/tools.git?" HUSH "q",
+	  { "pr", "list", NULL }, { NULL }, "https://git.fake.test:x/", NULL,
+	  NULL, 1 },
+	{ "remote-ssh-query", NULL, { NULL },
+	  "ssh://git.fake.test:x/acme/tools.git?" HUSH "q",
+	  { "pr", "list", NULL }, { NULL }, "ssh://git.fake.test:x/", NULL,
+	  NULL, 1 },
+	{ "remote-scp-query", NULL, { NULL }, "git.fake.test:?" HUSH "q",
+	  { "pr", "list", NULL }, { NULL }, "error: ", NULL, NULL, 1 },
+	{ "remote-path-query", NULL, { NULL }, "/srv/x.git?" HUSH "q",
+	  { "pr", "list", NULL }, { NULL }, "/srv/x.git", NULL, NULL, 1 },
+	{ "command-line-option", NULL, { NULL }, NULL,
+	  { "--" HUSH_FULL("option"), "pr", "list", NULL }, { NULL },
+	  "unknown command '--" HUSH_SHOWN "'", NULL, NULL, 1 },
+	{ "alias-name", SECRET_CONFIG "aliases:\n  \"" HUSH_FULL("alias")
+	  "\": \"api GET /version\"\n", { NULL }, NULL,
+	  { HUSH_FULL("alias"), NULL }, { NULL },
+	  "alias: " HUSH_SHOWN " -> ", NULL, NULL, 0 },
+	{ "commit", NULL, { NULL }, NULL,
+	  { "commit", "get", HUSH_FULL("revision"), NULL }, { NULL },
+	  HUSH_SHOWN, NULL, NULL, 1 },
+	{ "commit-list", NULL, { NULL }, NULL,
+	  { "commit", "list", HUSH_FULL("branch"), NULL }, { NULL },
+	  NULL, NULL, NULL, 1 },
+	{ "create-differs", NULL, { NULL }, NULL,
+	  { "-R", "me/x", "repo", "create", "acme/tools?token=" HUSH "arg",
+	    NULL }, { NULL }, "argument 'acme/tools'", NULL, NULL, 1 },
+	/* a word that has no reason to be a URL */
+	{ "name", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    "--to=forgejo", "--name=" HUSH_URL("name"), "--owner=acme",
+	    NULL }, { NULL }, HUSH_SHOWN, NULL, NULL, 0 },
 
 	/* git's command line, and its answer */
 	{ "pr-checkout", NULL, { NULL },

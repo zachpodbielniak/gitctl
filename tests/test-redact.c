@@ -87,6 +87,8 @@ static const Row request_rows[] = {
 	{ "https://a.test/x?url=https://bob:p&w@b.test/y&p=1",
 	  "https://a.test/x?url=***&p=1" },
 	{ "https://a.test/x?page=2#pw", "https://a.test/x?page=2" },
+	{ "https://a.test/x?url=https://bob:p#w@b.test/y",
+	  "https://a.test/x?url=***" },
 	{ "https://a.test/pulls/https://bob:pw@b.test/o?t=pw",
 	  "https://a.test/pulls/https://b.test/o" },
 	{ "https://a.test/pulls/https%3A%2F%2Fbob:pw%40b.test%2Fo",

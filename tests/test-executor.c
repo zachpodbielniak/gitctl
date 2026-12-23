@@ -178,6 +178,30 @@ test_executor_run_captures_stderr(void)
 }
 
 /*
+ * test_executor_run_hides_user_info: git repeats its arguments and names
+ * URLs of its own; stderr is there to be printed, and stdout is not.
+ */
+static void
+test_executor_run_hides_user_info(void)
+{
+	g_autoptr(GctlExecutor) exec = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = {
+		"sh", "-c", "echo \"$1\"; echo \"bad $1 at $2/x?t=pw2\" >&2",
+		"sh", "bob:pw1@a.test/o", "https://bob:pw3@b.test", NULL
+	};
+
+	exec = gctl_executor_new();
+	result = gctl_executor_run(exec, argv, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_command_result_get_stderr(result), ==,
+		"bad a.test/o at https://b.test/x\n");
+	g_assert_cmpstr(gctl_command_result_get_stdout(result), ==,
+		"bob:pw1@a.test/o\n");
+}
+
+/*
  * test_executor_run_nonexistent_command: run a command that doesn't
  * exist, verify error
  */
@@ -386,6 +410,8 @@ main(
 	g_test_add_func("/executor/verbose-default", test_executor_verbose_default);
 	g_test_add_func("/executor/set-verbose", test_executor_set_verbose);
 	g_test_add_func("/executor/run-captures-stderr", test_executor_run_captures_stderr);
+	g_test_add_func("/executor/run-hides-user-info",
+		test_executor_run_hides_user_info);
 	g_test_add_func("/executor/run-nonexistent-command", test_executor_run_nonexistent_command);
 	g_test_add_func("/executor/dry-run-preserves-argv", test_executor_dry_run_preserves_argv);
 	g_test_add_func("/executor/set-timeout", test_executor_set_timeout);

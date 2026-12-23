@@ -588,6 +588,40 @@ config_from_yaml(const gchar *yaml)
 }
 
 /*
+ * test_config_host_is_url: a URL that somebody gave as a host does not
+ * show its password or query in an error about the token.
+ */
+static void
+test_config_host_is_url(void)
+{
+	static const gchar host[] = "https://bob:pw@h.test/x?sig=pw";
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	g_autoptr(GctlConfig) bad = NULL;
+	g_autoptr(GctlConfig) no_url = NULL;
+	g_autoptr(GError) error = NULL;
+
+	bad = config_from_yaml(
+		"forges:\n  forgejo:\n    hosts:\n      - git.test\n"
+		"      - { host: \"https://bob:pw@h.test/x?sig=pw\", "
+		"token: \"a b\" }\n");
+	g_assert_null(gctl_config_get_host_token(bad, fj, host, &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+	g_assert_nonnull(strstr(error->message, "'https://h.test/x'"));
+	g_assert_null(strstr(error->message, "pw"));
+	g_clear_error(&error);
+
+	no_url = config_from_yaml(
+		"forges:\n  forgejo:\n    hosts:\n      - git.test\n"
+		"      - { host: \"https://bob:pw@h.test/x?sig=pw\", "
+		"token: ab }\n    api_url: https://git.test/api\n");
+	g_assert_null(gctl_config_get_host_token_for_url(no_url, fj, host,
+		"https://git.test/api/version", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+	g_assert_nonnull(strstr(error->message, "'https://h.test/x'"));
+	g_assert_null(strstr(error->message, "pw"));
+}
+
+/*
  * test_config_host_credentials: a host has its own token, takes the
  * forge-level one, or neither; an unusable own token is an error.
  */
@@ -892,6 +926,7 @@ main(
 	g_test_add_func("/config/forge-token-origins", test_config_forge_token_origins);
 	g_test_add_func("/config/host-credentials", test_config_host_credentials);
 	g_test_add_func("/config/host-records", test_config_host_records);
+	g_test_add_func("/config/host-is-url", test_config_host_is_url);
 	g_test_add_func("/config/nul-in-token-file",
 		test_config_nul_in_token_file);
 	g_test_add_func("/config/default-host-choice", test_config_default_host_choice);
