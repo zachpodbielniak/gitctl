@@ -24,6 +24,9 @@ typedef struct {
 	gchar *seen_auth;
 	gchar *seen_method;
 	gchar *seen_body;
+	GString *requests;		/* every "METHOD path", one a line */
+	const gchar *create_reply;	/* body answering a repo create */
+	const gchar *env_repo;		/* GITCTL_REPO, or NULL */
 	gchar *out;
 	gchar *err;
 	gint status;
@@ -57,6 +60,7 @@ handle(
 	request_body = soup_server_message_get_request_body(msg);
 	g_free(fx->seen_body);
 	fx->seen_body = g_strndup(request_body->data, request_body->length);
+	g_string_append_printf(fx->requests, "%s %s\n", method, path);
 
 	status = SOUP_STATUS_OK;
 	if (g_strcmp0(method, "POST") == 0 &&
@@ -68,6 +72,16 @@ handle(
 	           g_str_has_suffix(path, "/releases")) {
 		status = SOUP_STATUS_CREATED;
 		body = "{\"id\":1,\"tag_name\":\"v1\"}";
+	} else if (g_strcmp0(method, "POST") == 0 &&
+	           fx->create_reply != NULL &&
+	           (g_strcmp0(path, "/api/v1/user/repos") == 0 ||
+	            g_strcmp0(path, "/api/v1/orgs/acme/repos") == 0 ||
+	            g_strcmp0(path, "/api/v1/projects") == 0)) {
+		status = SOUP_STATUS_CREATED;
+		body = fx->create_reply;
+	} else if (fx->create_reply != NULL && strstr(path, "tools") != NULL) {
+		/* whatever is done next to the created repository */
+		body = "{}";
 	} else if (g_strcmp0(path, "/api/v1/version") == 0) {
 		body = "{\"version\":\"16.0.6+fake\"}";
 	} else if (g_strcmp0(path,
@@ -121,6 +135,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 
 	/* @data names the forge to configure; NULL is forgejo */
 	forge_key = data != NULL ? (const gchar *)data : "forgejo";
+	fx->requests = g_string_new(NULL);
 
 	fx->server = soup_server_new(NULL, NULL);
 	soup_server_add_handler(fx->server, NULL, handle, fx, NULL);
@@ -143,6 +158,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 		"      - git.fake.test\n"
 		"      - fake-ssh-alias\n"
 		"      - second.fake.test\n"
+		"      - 127.0.0.1\n"
 		"    default_host: git.fake.test\n"
 		"    ssh_host: fake-ssh-alias\n"
 		"    api_url: http://127.0.0.1:%u/api/v1\n",
@@ -181,6 +197,7 @@ fixture_teardown(Fixture *fx, gconstpointer data)
 	g_free(fx->seen_auth);
 	g_free(fx->seen_method);
 	g_free(fx->seen_body);
+	g_string_free(fx->requests, TRUE);
 	g_free(fx->out);
 	g_free(fx->err);
 }
@@ -210,6 +227,14 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 		"GITCTL_CONFIG", "GITCTL_FORGE", "GITCTL_REMOTE",
 		"GITCTL_OUTPUT", "GITCTL_REPO", NULL
 	};
+	static const struct {
+		const gchar *owner;
+		const gchar *url;
+	} local_owners[] = {
+		{ "me", "https://git.fake.test/me/" },
+		{ "group", "https://git.fake.test/group/" },
+		{ "x", "git@fake-ssh-alias:x/" }
+	};
 	guint i;
 
 	argv = g_ptr_array_new();
@@ -225,6 +250,32 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	g_subprocess_launcher_setenv(launcher, "XDG_CONFIG_HOME", xdg, TRUE);
 	for (i = 0; token_vars[i] != NULL; i++)
 		g_subprocess_launcher_unsetenv(launcher, token_vars[i]);
+	if (fx->env_repo != NULL)
+		g_subprocess_launcher_setenv(launcher, "GITCTL_REPO",
+			fx->env_repo, TRUE);
+
+	/*
+	 * git reads the fake forge's repositories from TMPDIR/forge, so a
+	 * real clone or fetch stays local.  Only these owners: `git
+	 * remote get-url` applies insteadOf too, and origin must keep its
+	 * URL for the resolver.
+	 */
+	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
+		"/dev/null", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_COUNT", "3", TRUE);
+	for (i = 0; i < G_N_ELEMENTS(local_owners); i++) {
+		g_autofree gchar *key_var = NULL;
+		g_autofree gchar *key = NULL;
+		g_autofree gchar *value_var = NULL;
+
+		key_var = g_strdup_printf("GIT_CONFIG_KEY_%u", i);
+		value_var = g_strdup_printf("GIT_CONFIG_VALUE_%u", i);
+		key = g_strdup_printf("url.%s/forge/%s/.insteadOf",
+			fx->tmpdir, local_owners[i].owner);
+		g_subprocess_launcher_setenv(launcher, key_var, key, TRUE);
+		g_subprocess_launcher_setenv(launcher, value_var,
+			local_owners[i].url, TRUE);
+	}
 
 	/* a UTF-8 locale, as a user's terminal has */
 	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C.UTF-8", TRUE);
@@ -742,6 +793,45 @@ static const RepoRefusalCase repo_refusal_cases[] = {
 	  "no internal visibility" },
 	{ "clone-needs-argument", { "repo", "clone", NULL },
 	  "identifier required" },
+	/* repo browse takes the same argument (VENTURE #942) */
+	{ "browse-no-slash", { "-n", "repo", "browse", "thing", NULL },
+	  "owner/repo format" },
+	{ "browse-R-differs",
+	  { "-n", "-R", "x/y", "repo", "browse", "other/thing", NULL },
+	  "different repositories" },
+	/* no repo verb ignores an argument */
+	{ "list-two-arguments", { "repo", "list", "a", "b", NULL },
+	  "extra argument 'b'" },
+	{ "list-owner-twice",
+	  { "repo", "list", "--owner", "a", "b", NULL },
+	  "extra argument 'b'" },
+	{ "create-two-arguments", { "repo", "create", "a", "b", NULL },
+	  "extra argument 'b'" },
+	{ "migrate-two-arguments",
+	  { "repo", "migrate", "https://git.fake.test/a/b", "c/d",
+	    "--to", "forgejo", NULL },
+	  "extra argument 'c/d'" },
+	/* --repo is checked like the argument, on either side of the noun */
+	{ "early-R-url",
+	  { "-R", "https://git.fake.test/a/b", "pr", "get", "3", NULL },
+	  "--repo: 'https://git.fake.test/a/b' is a URL" },
+	{ "late-R-url",
+	  { "pr", "get", "3", "-R", "https://git.fake.test/a/b", NULL },
+	  "--repo: 'https://git.fake.test/a/b' is a URL" },
+	{ "R-scp-remote",
+	  { "-R", "git@git.fake.test:a/b.git", "pr", "get", "3", NULL },
+	  "--repo: 'git@git.fake.test:a/b.git' is a URL" },
+	{ "R-local-path", { "-R", "../thing", "pr", "get", "3", NULL },
+	  "--repo: '../thing' is not a repository" },
+	{ "R-empty-middle", { "pr", "get", "3", "-R", "a//b", NULL },
+	  "--repo: 'a//b' is not a repository" },
+	/* repo create: -R and the argument name one repository */
+	{ "create-R-differs",
+	  { "-R", "acme/other", "repo", "create", "tools", NULL },
+	  "different repositories" },
+	{ "create-url",
+	  { "repo", "create", "https://git.fake.test/a/b", NULL },
+	  "is a URL" },
 	/* without --yes the warning names the repository, not the checkout */
 	{ "delete-warning", { "repo", "delete", "other/thing.git", NULL },
 	  "delete repository 'other/thing'" }
@@ -882,6 +972,460 @@ test_repo_edit_refused_unsent(Fixture *fx, gconstpointer data)
 		"--homepage" : "unknown visibility"));
 }
 
+/* GITCTL_REPO gets the checks of --repo and is named in the message */
+static void
+test_env_repo_url_refused(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "pr", "get", "3", NULL };
+
+	fx->env_repo = "https://git.fake.test/a/b";
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	g_assert_null(fx->seen_method);
+	g_assert_nonnull(strstr(fx->err,
+		"GITCTL_REPO: 'https://git.fake.test/a/b' is a URL"));
+}
+
+/* repo browse opens the named repository, else the checkout's */
+typedef struct {
+	const gchar *name;
+	const gchar *args[8];
+	const gchar *url;
+} RepoBrowseCase;
+
+static const RepoBrowseCase repo_browse_cases[] = {
+	{ "argument", { "-n", "repo", "browse", "other/thing", NULL },
+	  "open https://git.fake.test/other/thing\n" },
+	{ "R", { "-n", "-R", "other/thing", "repo", "browse", NULL },
+	  "open https://git.fake.test/other/thing\n" },
+	{ "checkout", { "-n", "repo", "browse", NULL },
+	  "open https://git.fake.test/lightsite/journeys\n" }
+};
+
+static void
+test_repo_browse_url(Fixture *fx, gconstpointer data)
+{
+	const RepoBrowseCase *c = data;
+
+	run_gitctl_without_token(fx, c->args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->err, c->url));
+}
+
+/*
+ * pr checkout fetches from the configured remote, or from the URL of
+ * the repository -R names (VENTURE #942).  The checkout has origin and
+ * "up", a second remote on another repository.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *forge;	/* NULL is forgejo */
+	const gchar *origin;	/* NULL for no origin */
+	const gchar *args[10];
+	const gchar *fetch;	/* the fetch's arguments, as printed */
+} PrCheckoutCase;
+
+static const PrCheckoutCase pr_checkout_cases[] = {
+	{ "origin", NULL, ALIAS_REMOTE,
+	  { "-n", "pr", "checkout", "5", NULL },
+	  "'origin' 'pull/5/head:pr-5'" },
+	{ "remote", NULL, ALIAS_REMOTE,
+	  { "-n", "--remote", "up", "pr", "checkout", "5", NULL },
+	  "'up' 'pull/5/head:pr-5'" },
+	{ "other-repo-ssh", NULL, ALIAS_REMOTE,
+	  { "-n", "-R", "x/y", "pr", "checkout", "5", NULL },
+	  "'git@fake-ssh-alias:x/y.git' 'pull/5/head:pr-5'" },
+	{ "other-repo-late-R", NULL, ALIAS_REMOTE,
+	  { "-n", "pr", "checkout", "5", "-R", "x/y", NULL },
+	  "'git@fake-ssh-alias:x/y.git' 'pull/5/head:pr-5'" },
+	{ "other-repo-https", NULL, "https://git.fake.test/a/b.git",
+	  { "-n", "-R", "x/y", "pr", "checkout", "5", NULL },
+	  "'https://git.fake.test/x/y.git' 'pull/5/head:pr-5'" },
+	{ "other-repo-no-remote", NULL, NULL,
+	  { "-n", "-f", "forgejo", "-R", "x/y", "pr", "checkout", "5", NULL },
+	  "'https://git.fake.test/x/y.git' 'pull/5/head:pr-5'" },
+	/* the same repository: keep the remote, with its port and user */
+	{ "same-repo", NULL, ALIAS_REMOTE,
+	  { "-n", "-R", "lightsite/journeys", "pr", "checkout", "5", NULL },
+	  "'origin' 'pull/5/head:pr-5'" },
+	{ "same-repo-case", NULL, ALIAS_REMOTE,
+	  { "-n", "-R", "LightSite/Journeys", "pr", "checkout", "5", NULL },
+	  "'origin' 'pull/5/head:pr-5'" },
+	{ "same-as-other-remote", NULL, ALIAS_REMOTE,
+	  { "-n", "--remote", "up", "-R", "up/stream", "pr", "checkout",
+	    "5", NULL },
+	  "'up' 'pull/5/head:pr-5'" },
+	/* origin's repository is not the one of the remote selected */
+	{ "origin-repo-with-other-remote", NULL, ALIAS_REMOTE,
+	  { "-n", "--remote", "up", "-R", "lightsite/journeys", "pr",
+	    "checkout", "5", NULL },
+	  "'git@fake-ssh-alias:lightsite/journeys.git' 'pull/5/head:pr-5'" },
+	/* same owner/repo on a host of another forge is another repository */
+	{ "same-name-other-host", NULL, "git@github.com:x/y.git",
+	  { "-n", "-f", "forgejo", "-R", "x/y", "pr", "checkout", "5", NULL },
+	  "'git@fake-ssh-alias:x/y.git' 'pull/5/head:pr-5'" },
+	{ "gitlab-nested", "gitlab", ALIAS_REMOTE,
+	  { "-n", "-R", "group/sub/repo", "pr", "checkout", "5", NULL },
+	  "'git@fake-ssh-alias:group/sub/repo.git' "
+	  "'merge-requests/5/head:mr-5'" }
+};
+
+static void
+pr_checkout_setup(Fixture *fx, gconstpointer data)
+{
+	const PrCheckoutCase *c = data;
+
+	fixture_setup(fx, c->forge);
+	run_git(fx->git_dir, "remote", "add", "up",
+		"git@fake-ssh-alias:up/stream.git");
+	if (c->origin != NULL)
+		run_git(fx->git_dir, "remote", "set-url", "origin", c->origin);
+	else
+		run_git(fx->git_dir, "remote", "remove", "origin", NULL);
+}
+
+static void
+test_pr_checkout_source(Fixture *fx, gconstpointer data)
+{
+	const PrCheckoutCase *c = data;
+	g_autofree gchar *want = NULL;
+
+	run_gitctl_without_token(fx, c->args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	want = g_strdup_printf("[dry-run] 'git' 'fetch' %s\n", c->fetch);
+	g_assert_nonnull(strstr(fx->out, want));
+}
+
+/*
+ * git_output:
+ * @dir: a repository
+ * @rev: a revision
+ *
+ * Returns: (transfer full): the commit @rev names in @dir
+ */
+static gchar *
+git_output(const gchar *dir, const gchar *rev)
+{
+	g_autoptr(GSubprocess) proc = NULL;
+	g_autoptr(GError) err = NULL;
+	gchar *out = NULL;
+
+	proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, &err,
+		"git", "-C", dir, "rev-parse", "--verify", rev, NULL);
+	g_assert_no_error(err);
+	g_assert_true(g_subprocess_communicate_utf8(
+		proc, NULL, NULL, &out, NULL, &err));
+	g_assert_no_error(err);
+	return g_strstrip(out);
+}
+
+/*
+ * make_forge_repo:
+ * @fx: the fixture
+ * @path: OWNER/REPO.git below the fake forge
+ *
+ * Creates a repository with one commit, which pull request 5 has too.
+ *
+ * Returns: (transfer full): its directory
+ */
+static gchar *
+make_forge_repo(Fixture *fx, const gchar *path)
+{
+	gchar *dir;
+	g_autofree gchar *message = NULL;
+
+	dir = g_build_filename(fx->tmpdir, "forge", path, NULL);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	message = g_strdup_printf("-m%s", path);
+	run_git(dir, "init", "-q", NULL, NULL);
+	run_git(dir, "config", "user.name", "t", NULL);
+	run_git(dir, "config", "user.email", "t@fake.test", NULL);
+	run_git(dir, "commit", "-q", "--allow-empty", message);
+	run_git(dir, "update-ref", "refs/pull/5/head", "HEAD", NULL);
+	return dir;
+}
+
+/* a real fetch: HEAD becomes x/y's pull request 5 */
+static void
+test_pr_checkout_other_repo_fetches(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *forge = NULL;
+	g_autofree gchar *want = NULL;
+	g_autofree gchar *got = NULL;
+	const gchar *args[] = { "-R", "x/y", "pr", "checkout", "5", NULL };
+
+	forge = make_forge_repo(fx, "x/y.git");
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	want = git_output(forge, "HEAD");
+	got = git_output(fx->git_dir, "HEAD");
+	g_assert_cmpstr(got, ==, want);
+}
+
+/* a pr-5 with other commits is refused by git and stays as it was */
+static void
+test_pr_checkout_keeps_existing_branch(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *forge = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+	const gchar *args[] = { "-R", "x/y", "pr", "checkout", "5", NULL };
+
+	forge = make_forge_repo(fx, "x/y.git");
+	run_git(fx->git_dir, "config", "user.name", "t", NULL);
+	run_git(fx->git_dir, "config", "user.email", "t@fake.test", NULL);
+	run_git(fx->git_dir, "commit", "-q", "--allow-empty", "-mmine");
+	run_git(fx->git_dir, "branch", "pr-5", NULL, NULL);
+	before = git_output(fx->git_dir, "pr-5");
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	g_assert_nonnull(strstr(fx->err, "rejected"));
+	after = git_output(fx->git_dir, "pr-5");
+	g_assert_cmpstr(after, ==, before);
+}
+
+/*
+ * What follows a repo create acts on the repository the response names,
+ * run from a checkout of lightsite/journeys (VENTURE #942).
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *forge;	/* NULL is forgejo */
+	const gchar *user;	/* GITCTL_USER, or NULL */
+	const gchar *reply;
+	const gchar *args[12];
+	const gchar *requests;	/* exactly what the server must see */
+	const gchar *err_part;
+	gint status;
+} RepoCreateCase;
+
+#define MIRROR_TO "--mirror-to=https://127.0.0.1/dst/copy.git"
+
+static const RepoCreateCase repo_create_cases[] = {
+	{ "clone-response-owner", NULL, NULL,
+	  "{\"full_name\":\"me/tools\",\"owner\":{\"login\":\"me\"}}",
+	  { "repo", "create", "tools", "--clone", NULL },
+	  "POST /api/v1/user/repos\n",
+	  "Cloning https://git.fake.test/me/tools.git...", 0 },
+	/* the response beats GITCTL_USER */
+	{ "visibility-and-branch", NULL, "someone",
+	  "{\"full_name\":\"me/tools\"}",
+	  { "repo", "create", "tools", "--private", "--default-branch=trunk",
+	    NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/me/tools\n"
+	  "PATCH /api/v1/repos/me/tools\n", "", 0 },
+	{ "mirror", NULL, NULL,
+	  "{\"full_name\":\"me/tools\"}",
+	  { "repo", "create", "tools", "--default-branch=trunk", MIRROR_TO,
+	    NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/me/tools\n"
+	  "POST /api/v1/repos/me/tools/push_mirrors\n", "", 0 },
+	{ "login-only", NULL, NULL,
+	  "{\"id\":1,\"owner\":{\"login\":\"me\"}}",
+	  { "repo", "create", "tools", "--private", NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/me/tools\n", "", 0 },
+	/* the forge may change the name as well */
+	{ "renamed", NULL, NULL,
+	  "{\"full_name\":\"me/my-tools\"}",
+	  { "repo", "create", "my tools", "--private", NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/me/my-tools\n", "", 0 },
+	{ "gitlab-nested", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"group/sub/tools\"}",
+	  { "repo", "create", "tools", "--private", "--clone",
+	    "--default-branch=trunk", MIRROR_TO, NULL },
+	  "POST /api/v1/projects\n"
+	  "PUT /api/v1/projects/group/sub/tools\n"
+	  "PUT /api/v1/projects/group/sub/tools\n"
+	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n",
+	  "Cloning https://git.fake.test/group/sub/tools.git...", 0 },
+	{ "gitlab-namespace-only", "gitlab", NULL,
+	  "{\"namespace\":{\"full_path\":\"group/sub\"}}",
+	  { "repo", "create", "tools", "--private", NULL },
+	  "POST /api/v1/projects\n"
+	  "PUT /api/v1/projects/group/sub/tools\n", "", 0 },
+
+	/* an owner on the command line is the one the request uses */
+	{ "owner-argument", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\"}",
+	  { "repo", "create", "acme/tools", "--private", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "PATCH /api/v1/repos/acme/tools\n", "", 0 },
+	{ "owner-R", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\"}",
+	  { "-R", "acme/tools", "repo", "create", "tools", "--private", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "PATCH /api/v1/repos/acme/tools\n", "", 0 },
+	{ "owner-is-user", NULL, "me",
+	  "{\"full_name\":\"me/tools\"}",
+	  { "repo", "create", "me/tools", "--private", NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/me/tools\n", "", 0 },
+	{ "owner-argument-no-response-owner", NULL, NULL, "{\"id\":1}",
+	  { "repo", "create", "acme/tools", "--private", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "PATCH /api/v1/repos/acme/tools\n", "", 0 },
+	{ "owner-differs", NULL, "acme",
+	  "{\"full_name\":\"me/tools\"}",
+	  { "repo", "create", "acme/tools", "--private", "--clone", NULL },
+	  "POST /api/v1/user/repos\n",
+	  "WAS created, but as 'me/tools' and not under 'acme'. "
+	  "Not done: visibility, clone", 1 },
+
+	/* no owner: nothing is guessed, not even from GITCTL_USER */
+	{ "no-owner", NULL, "someone", "{\"id\":1}",
+	  { "repo", "create", "tools", "--private", "--clone",
+	    "--default-branch=trunk", MIRROR_TO, NULL },
+	  "POST /api/v1/user/repos\n",
+	  "repository 'tools' WAS created, but the response does not say "
+	  "under which owner. Not done: default branch, visibility, push "
+	  "mirrors, clone", 1 },
+	{ "not-json", NULL, NULL, "<html>",
+	  { "repo", "create", "tools", "--clone", NULL },
+	  "POST /api/v1/user/repos\n", "WAS created", 1 },
+	/* with nothing left to do the owner does not matter */
+	{ "no-owner-plain", NULL, NULL, "{\"id\":1}",
+	  { "repo", "create", "tools", NULL },
+	  "POST /api/v1/user/repos\n", "", 0 }
+};
+
+static void
+repo_create_setup(Fixture *fx, gconstpointer data)
+{
+	const RepoCreateCase *c = data;
+
+	fixture_setup(fx, c->forge);
+	fx->create_reply = c->reply;
+}
+
+static void
+test_repo_create_steps(Fixture *fx, gconstpointer data)
+{
+	const RepoCreateCase *c = data;
+
+	if (c->user != NULL)
+		g_setenv("GITCTL_USER", c->user, TRUE);
+	run_gitctl_without_token(fx, c->args);
+	g_unsetenv("GITCTL_USER");
+
+	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	g_assert_nonnull(strstr(fx->err, c->err_part));
+	g_assert_cmpint(fx->status, ==, c->status);
+	g_assert_null(strstr(fx->err, "lightsite"));
+	if (c->status != 0)
+		g_assert_null(strstr(fx->err, "Cloning"));
+}
+
+/* the clone is me/tools, and its HEAD the default branch asked for */
+static void
+test_repo_create_clones_created(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *forge = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree gchar *head_text = NULL;
+	const gchar *args[] = {
+		"repo", "create", "tools", "--clone",
+		"--default-branch=trunk", NULL
+	};
+
+	fx->create_reply = "{\"full_name\":\"me/tools\"}";
+	forge = make_forge_repo(fx, "me/tools.git");
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	head = g_build_filename(fx->git_dir, "tools", ".git", "HEAD", NULL);
+	g_assert_true(g_file_get_contents(head, &head_text, NULL, NULL));
+	g_assert_cmpstr(head_text, ==, "ref: refs/heads/trunk\n");
+}
+
+/*
+ * A failed clone into a directory of the checkout that already exists
+ * must not move a HEAD: git -C there means the checkout itself.
+ */
+static void
+test_repo_create_failed_clone_keeps_head(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+	const gchar *args[] = {
+		"repo", "create", "tools", "--clone",
+		"--default-branch=trunk", NULL
+	};
+
+	fx->create_reply = "{\"full_name\":\"me/tools\"}";
+	dir = g_build_filename(fx->git_dir, "tools", NULL);
+	file = g_build_filename(dir, "file", NULL);
+	head = g_build_filename(fx->git_dir, ".git", "HEAD", NULL);
+	g_assert_cmpint(g_mkdir(dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(file, "x", -1, NULL));
+	g_assert_true(g_file_get_contents(head, &before, NULL, NULL));
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_nonnull(strstr(fx->err, "warning: clone failed"));
+	g_assert_true(g_file_get_contents(head, &after, NULL, NULL));
+	g_assert_cmpstr(after, ==, before);
+}
+
+/* a dry run shows the request's owner, GITCTL_USER or a placeholder */
+typedef struct {
+	const gchar *name;
+	const gchar *user;
+	const gchar *arg;
+	const gchar *slug;
+} RepoCreateDryCase;
+
+static const RepoCreateDryCase repo_create_dry_cases[] = {
+	{ "request-owner", "me", "acme/tools", "acme/tools" },
+	{ "user", "me", "tools", "me/tools" },
+	{ "placeholder", NULL, "tools", "OWNER/tools" }
+};
+
+static void
+test_repo_create_dry_run(Fixture *fx, gconstpointer data)
+{
+	const RepoCreateDryCase *c = data;
+	g_autofree gchar *clone = NULL;
+	g_autofree gchar *mirror = NULL;
+	g_autofree gchar *patch = NULL;
+	const gchar *args[] = {
+		"-n", "repo", "create", NULL, "--clone", "--private",
+		MIRROR_TO, NULL
+	};
+
+	args[3] = c->arg;
+	if (c->user != NULL)
+		g_setenv("GITCTL_USER", c->user, TRUE);
+	run_gitctl_without_token(fx, args);
+	g_unsetenv("GITCTL_USER");
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->requests->str, ==, "");
+	clone = g_strdup_printf("'https://git.fake.test/%s.git'", c->slug);
+	g_assert_nonnull(strstr(fx->out, clone));
+	mirror = g_strdup_printf("/repos/%s/push_mirrors\n", c->slug);
+	g_assert_nonnull(strstr(fx->err, mirror));
+	patch = g_strdup_printf("/repos/%s\n", c->slug);
+	g_assert_nonnull(strstr(fx->err, patch));
+	g_assert_null(strstr(fx->err, "lightsite"));
+	g_assert_cmpint(strstr(fx->err, "note: OWNER stands for") != NULL,
+		==, c->user == NULL);
+}
+
 /*
  * add_repo_target_tests:
  *
@@ -920,6 +1464,49 @@ add_repo_target_tests(void)
 			fixture_setup_forgejo, test_repo_clone_url,
 			fixture_teardown);
 	}
+	for (i = 0; i < G_N_ELEMENTS(repo_browse_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-browse/", repo_browse_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_browse_cases[i],
+			fixture_setup_forgejo, test_repo_browse_url, fixture_teardown);
+	}
+	for (i = 0; i < G_N_ELEMENTS(pr_checkout_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/pr-checkout/", pr_checkout_cases[i].name, NULL);
+		g_test_add(path, Fixture, &pr_checkout_cases[i],
+			pr_checkout_setup, test_pr_checkout_source, fixture_teardown);
+	}
+	for (i = 0; i < G_N_ELEMENTS(repo_create_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-create/", repo_create_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_create_cases[i],
+			repo_create_setup, test_repo_create_steps, fixture_teardown);
+	}
+	for (i = 0; i < G_N_ELEMENTS(repo_create_dry_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-create-dry/", repo_create_dry_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_create_dry_cases[i],
+			fixture_setup_forgejo, test_repo_create_dry_run, fixture_teardown);
+	}
+	g_test_add("/cli/pr-checkout/other-repo-fetches", Fixture, NULL,
+		fixture_setup, test_pr_checkout_other_repo_fetches,
+		fixture_teardown);
+	g_test_add("/cli/pr-checkout/keeps-existing-branch", Fixture, NULL,
+		fixture_setup, test_pr_checkout_keeps_existing_branch,
+		fixture_teardown);
+	g_test_add("/cli/repo-create/clones-created", Fixture, NULL,
+		fixture_setup, test_repo_create_clones_created,
+		fixture_teardown);
+	g_test_add("/cli/repo-create/failed-clone-keeps-head", Fixture, NULL,
+		fixture_setup, test_repo_create_failed_clone_keeps_head,
+		fixture_teardown);
+	g_test_add("/cli/repo-refusal/env-repo-url", Fixture, NULL,
+		fixture_setup, test_env_repo_url_refused,
+		fixture_teardown);
 	g_test_add("/cli/repo-refusal/get-outside-checkout", Fixture, NULL,
 		fixture_setup, test_repo_get_outside_checkout,
 		fixture_teardown);
@@ -946,6 +1533,9 @@ main(
 	char  **argv
 ){
 	g_test_init(&argc, &argv, NULL);
+
+	/* tests that need it set it for one run */
+	g_unsetenv("GITCTL_USER");
 
 	g_test_add("/cli/api/get-prints-body", Fixture, NULL,
 		fixture_setup, test_api_get_prints_body, fixture_teardown);
