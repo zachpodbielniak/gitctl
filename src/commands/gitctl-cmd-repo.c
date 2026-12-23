@@ -58,13 +58,191 @@ print_usage(void)
 
 /* ── repo list ───────────────────────────────────────────────────────── */
 
+/*
+ * repo_list_forge_for_host:
+ * @config: the #GctlConfig
+ * @host: the host of a URL
+ * @forced: the forge of --forge, or %GCTL_FORGE_TYPE_UNKNOWN
+ *
+ * Finds the forge @host belongs to.  A host can belong to two forges,
+ * so @forced is the answer whenever @host is one of its hosts, and
+ * gctl_config_get_forge_for_host() decides only for the rest.  Beyond
+ * that function this knows a `default_host` that the config (or
+ * GITCTL_HOST_*) names without listing it under `hosts`.
+ *
+ * Returns: the forge type, or %GCTL_FORGE_TYPE_UNKNOWN
+ */
+static GctlForgeType
+repo_list_forge_for_host(
+	GctlConfig    *config,
+	const gchar   *host,
+	GctlForgeType  forced
+){
+	static const GctlForgeType forge_types[] = {
+		GCTL_FORGE_TYPE_GITHUB,
+		GCTL_FORGE_TYPE_GITLAB,
+		GCTL_FORGE_TYPE_FORGEJO,
+		GCTL_FORGE_TYPE_GITEA
+	};
+	GctlForgeType forge_type;
+	guint i;
+
+	/* without an ssh_host, get_ssh_host() is the default_host */
+	if (forced != GCTL_FORGE_TYPE_UNKNOWN &&
+	    (gctl_config_has_host(config, forced, host) ||
+	     gctl_same_host(host, gctl_config_get_default_host(
+	        config, forced)) ||
+	     gctl_same_host(host, gctl_config_get_ssh_host(config, forced))))
+		return forced;
+
+	forge_type = gctl_config_get_forge_for_host(config, host);
+	for (i = 0; forge_type == GCTL_FORGE_TYPE_UNKNOWN &&
+	            i < G_N_ELEMENTS(forge_types); i++)
+	{
+		if (gctl_same_host(host, gctl_config_get_default_host(
+		        config, forge_types[i])))
+			forge_type = forge_types[i];
+	}
+
+	return forge_type;
+}
+
+/*
+ * repo_list_owner_from_path:
+ * @path: the path of a parsed forge URL
+ * @nested: whether the forge has nested groups (GitLab)
+ *
+ * Takes the owner from the path: all of it on a forge with nested
+ * groups, else its first component, so that a repository's URL lists
+ * the repositories next to it.  Empty components (a trailing or doubled
+ * slash) are skipped; "." and ".." are gone already, resolved by
+ * g_uri_parse().
+ *
+ * Returns: (transfer full) (nullable): the owner, or %NULL if the path
+ *     names none
+ */
+static gchar *
+repo_list_owner_from_path(
+	const gchar  *path,
+	gboolean      nested
+){
+	g_auto(GStrv) parts = NULL;
+	g_autoptr(GString) owner = NULL;
+	gint i;
+
+	owner = g_string_new(NULL);
+	parts = g_strsplit(path, "/", -1);
+	for (i = 0; parts[i] != NULL; i++)
+	{
+		if (parts[i][0] == '\0')
+			continue;
+		if (owner->len > 0)
+			g_string_append_c(owner, '/');
+		g_string_append(owner, parts[i]);
+		if (!nested)
+			break;
+	}
+
+	if (owner->len == 0)
+		return NULL;
+
+	return g_string_free(g_steal_pointer(&owner), FALSE);
+}
+
+/*
+ * repo_list_select_url:
+ * @app: the #GctlApp instance
+ * @url: the URL argument of "repo list"
+ * @out_owner: (out) (transfer full): the owner or group it names
+ *
+ * Points the resolver at the host and forge of @url.  A URL that does
+ * not say whom to ask, or for whose repositories, is refused: any
+ * fallback would list another forge or the user's own account
+ * (VENTURE #947).
+ *
+ * A host the config does not list is accepted with --forge, as a
+ * checkout's remote is.  The request then goes to that host's own https
+ * origin and carries no token, because the HTTP client sends the
+ * forge-level token only to the forge's default_host, its ssh_host and
+ * the forge-level api_url.
+ *
+ * Returns: %TRUE on success, %FALSE after printing the error
+ */
+static gboolean
+repo_list_select_url(
+	GctlApp      *app,
+	const gchar  *url,
+	gchar       **out_owner
+){
+	g_autoptr(GUri) uri = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *owner = NULL;
+	GctlContextResolver *resolver;
+	GctlForgeType forced;
+	GctlForgeType forge_type;
+	const gchar *host;
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, &error);
+	if (uri == NULL)
+	{
+		g_printerr("error: could not parse URL '%s': %s\n",
+		           url, error->message);
+		return FALSE;
+	}
+
+	host = g_uri_get_host(uri);
+	if (host == NULL || *host == '\0')
+	{
+		g_printerr("error: URL '%s' has no host\n", url);
+		return FALSE;
+	}
+
+	resolver = gctl_app_get_resolver(app);
+	forced = gctl_context_resolver_get_forced_forge(resolver);
+	forge_type = repo_list_forge_for_host(
+		gctl_app_get_config(app), host, forced);
+	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+		forge_type = forced;
+	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+	{
+		g_printerr("error: host '%s' is not a configured forge; add it "
+		           "under forges.<forge>.hosts in the config, or give "
+		           "--forge\n", host);
+		return FALSE;
+	}
+	if (forced != GCTL_FORGE_TYPE_UNKNOWN && forced != forge_type)
+	{
+		g_printerr("error: host '%s' is a %s host, but --forge (or "
+		           "GITCTL_FORGE) is %s\n", host,
+		           gctl_forge_type_to_string(forge_type),
+		           gctl_forge_type_to_string(forced));
+		return FALSE;
+	}
+
+	owner = repo_list_owner_from_path(
+		g_uri_get_path(uri), forge_type == GCTL_FORGE_TYPE_GITLAB);
+	if (owner == NULL)
+	{
+		g_printerr("error: the URL for host '%s' names no owner; give "
+		           "it as https://%s/OWNER\n", host, host);
+		return FALSE;
+	}
+
+	gctl_context_resolver_set_forced_forge(resolver, forge_type);
+	gctl_context_resolver_set_forced_host(resolver, host);
+	*out_owner = g_steal_pointer(&owner);
+	return TRUE;
+}
+
 /**
  * cmd_repo_list:
  * @app: the #GctlApp instance
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl repo list".  Parses --limit and --visibility options.
+ * Handles "gitctl repo list [owner | URL]".  Parses the options and
+ * lists the repositories of the owner, on the host of the URL if one
+ * was given.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -121,88 +299,21 @@ cmd_repo_list(
 	 *   gitctl repo list https://gitlab.com/immutablue
 	 *   gitctl repo list https://git.podbielniak.com/zachpodbielniak
 	 *
-	 * If the arg looks like a URL (contains "://"), parse it to
-	 * extract the host and owner, and auto-detect the forge type.
-	 * This lets you browse any forge without --forge.
+	 * An arg with "://" is a URL.  It names the host to ask as well
+	 * as the owner, so it works from any checkout without --forge.
 	 */
 	if (owner == NULL && argc >= 2 && argv[1] != NULL &&
 	    argv[1][0] != '-')
 	{
-		const gchar *arg = argv[1];
-
-		if (strstr(arg, "://") != NULL)
+		if (strstr(argv[1], "://") == NULL)
+			owner = g_strdup(argv[1]);
+		else if (!repo_list_select_url(app, argv[1], &owner))
 		{
-			g_autoptr(GUri) uri = NULL;
-			g_autoptr(GError) uri_err = NULL;
-
-			uri = g_uri_parse(arg, G_URI_FLAGS_NONE, &uri_err);
-			if (uri != NULL)
-			{
-				const gchar *host;
-				const gchar *path;
-
-				host = g_uri_get_host(uri);
-				path = g_uri_get_path(uri);
-
-				/* Extract owner from path: /owner or /owner/ */
-				if (path != NULL && *path == '/')
-					path++;
-				if (path != NULL && *path != '\0')
-				{
-					g_autofree gchar *path_copy = g_strdup(path);
-					gchar *slash;
-
-					/* Strip trailing slash */
-					slash = strrchr(path_copy, '/');
-					if (slash != NULL && *(slash + 1) == '\0')
-						*slash = '\0';
-
-					/* If path has a slash, take only the first segment
-					 * (the owner/org name) */
-					slash = strchr(path_copy, '/');
-					if (slash != NULL)
-						*slash = '\0';
-
-					owner = g_strdup(path_copy);
-				}
-
-				/*
-				 * Auto-detect forge from the host and force it
-				 * on the resolver so execute_verb targets the
-				 * right instance.
-				 */
-				if (host != NULL)
-				{
-					GctlConfig *cfg;
-					GctlForgeType url_ft;
-
-					cfg = gctl_app_get_config(app);
-					url_ft = gctl_config_get_forge_for_host(cfg, host);
-
-					if (url_ft != GCTL_FORGE_TYPE_UNKNOWN)
-					{
-						GctlContextResolver *res;
-
-						res = gctl_app_get_resolver(app);
-						gctl_context_resolver_set_forced_forge(
-							res, url_ft);
-					}
-					else
-					{
-						g_printerr("warning: unknown forge for "
-						           "host '%s'\n", host);
-					}
-				}
-			}
-			else
-			{
-				g_printerr("warning: could not parse URL '%s'\n",
-				           arg);
-			}
-		}
-		else
-		{
-			owner = g_strdup(arg);
+			g_free(visibility);
+			g_free(language);
+			g_free(topic);
+			g_free(sort);
+			return 1;
 		}
 	}
 

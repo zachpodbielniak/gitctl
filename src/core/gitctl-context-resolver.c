@@ -22,6 +22,7 @@ struct _GctlContextResolver
 	GctlForgeType  forced_forge;
 	gchar         *forced_owner; /* --repo override: owner */
 	gchar         *forced_repo;  /* --repo override: repo name */
+	gchar         *forced_host;  /* host to use instead of the remote's */
 };
 
 G_DEFINE_TYPE(GctlContextResolver, gctl_context_resolver, G_TYPE_OBJECT)
@@ -43,8 +44,10 @@ gctl_context_resolver_finalize(GObject *object)
 
 	g_free(self->forced_owner);
 	g_free(self->forced_repo);
+	g_free(self->forced_host);
 	self->forced_owner = NULL;
 	self->forced_repo  = NULL;
+	self->forced_host  = NULL;
 
 	G_OBJECT_CLASS(gctl_context_resolver_parent_class)->finalize(object);
 }
@@ -65,6 +68,7 @@ gctl_context_resolver_init(GctlContextResolver *self)
 	self->forced_forge = GCTL_FORGE_TYPE_UNKNOWN;
 	self->forced_owner = NULL;
 	self->forced_repo  = NULL;
+	self->forced_host  = NULL;
 }
 
 /* ── Internal helpers ─────────────────────────────────────────────── */
@@ -465,6 +469,83 @@ gctl_context_resolver_get_forced_repo(
 	return forced;
 }
 
+void
+gctl_context_resolver_set_forced_host(
+	GctlContextResolver  *self,
+	const gchar          *host
+){
+	gchar *copy;
+
+	g_return_if_fail(GCTL_IS_CONTEXT_RESOLVER(self));
+
+	/* an empty host is no host; copy first, @host may be our own */
+	copy = (host != NULL && *host != '\0') ? g_strdup(host) : NULL;
+	g_free(self->forced_host);
+	self->forced_host = copy;
+}
+
+const gchar *
+gctl_context_resolver_get_forced_host(GctlContextResolver *self)
+{
+	g_return_val_if_fail(GCTL_IS_CONTEXT_RESOLVER(self), NULL);
+
+	return self->forced_host;
+}
+
+/*
+ * resolve_forced_host:
+ * @self: a #GctlContextResolver with a forced host
+ * @error: return location for a #GError
+ *
+ * Builds the context for the forced host.  The git remote is not read:
+ * it names a repository on some other host, so neither its host nor
+ * its owner and repository belong in this context.  The API origin is
+ * the one the config gives for the host, and the HTTP client picks the
+ * token by the host and that origin.
+ *
+ * Returns: (transfer full) (nullable): the context, or %NULL on error
+ */
+static GctlForgeContext *
+resolve_forced_host(
+	GctlContextResolver  *self,
+	GError              **error
+){
+	GctlForgeContext *ctx;
+	GctlForgeType forge_type;
+	const gchar *host;
+	const gchar *default_host;
+	const gchar *api_url;
+
+	host = self->forced_host;
+	forge_type = self->forced_forge;
+	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+		forge_type = gctl_config_get_forge_for_host(self->config, host);
+	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "Could not detect forge type for host '%s'. "
+		            "Use --forge to specify explicitly.", host);
+		return NULL;
+	}
+
+	/* an ssh alias is not an HTTPS endpoint, as for a remote */
+	default_host = gctl_config_get_default_host(self->config, forge_type);
+	if (default_host != NULL &&
+	    gctl_same_host(host, gctl_config_get_ssh_host(
+		self->config, forge_type)))
+	{
+		host = default_host;
+	}
+
+	ctx = gctl_forge_context_new(
+		forge_type, NULL, self->forced_owner, self->forced_repo, host);
+	api_url = gctl_config_get_api_url_for_host(
+		self->config, forge_type, host);
+	if (api_url != NULL)
+		gctl_forge_context_set_api_base(ctx, api_url);
+
+	return ctx;
+}
+
 GctlForgeContext *
 gctl_context_resolver_resolve(
 	GctlContextResolver  *self,
@@ -480,6 +561,10 @@ gctl_context_resolver_resolve(
 
 	g_return_val_if_fail(GCTL_IS_CONTEXT_RESOLVER(self), NULL);
 	g_return_val_if_fail(remote_name != NULL, NULL);
+
+	/* A forced host replaces the remote altogether */
+	if (self->forced_host != NULL)
+		return resolve_forced_host(self, error);
 
 	/* Step 1: Get the remote URL */
 	url = run_git_remote_get_url(remote_name, error);

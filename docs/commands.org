@@ -158,7 +158,7 @@ Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the 
 ** Verbs
 | Verb                    | Description                         |
 |-------------------------+-------------------------------------|
-| =list=                  | List repositories                   |
+| =list [owner or URL]=   | List repositories                   |
 | =get [owner/repo]=      | View repository details             |
 | =create [owner/]<name>= | Create a new repository             |
 | =edit [owner/repo]=     | Change repository settings          |
@@ -182,7 +182,7 @@ The argument is split like =--repo=: everything before the last slash is the own
 
 =list=, =create= and =migrate= refuse a second argument in the same way.
 
-The forge comes from the current checkout's remote or =--forge=, never from the argument.
+The forge comes from the current checkout's remote or =--forge=, never from the argument. =list= is the exception: it also takes a URL (see List: owner or URL).
 
 ** Edit Options
 | Option                                     | Description                       | Forgejo / Gitea      | GitHub              | GitLab                          |
@@ -241,6 +241,33 @@ The owner follows the rules of =create=. An owner is taken as an organization or
 
 =--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status.
 
+** List: owner or URL
+=repo list= without an argument lists your own repositories, and =repo list OWNER= those of a user, organization or group, both on the forge of the current checkout or =--forge=.
+
+=repo list URL= lists the owner named in the URL on the URL's host, whatever checkout it runs in. The host must belong to a forge in the config (=hosts=, =default_host= or =ssh_host=, or a built-in host), in any letter case, and =ssh_host= stands for =default_host=. A host that two forges list is the one listed last, unless =--forge= names the other. A port in the URL is not used: set =api_url= for a forge that is not on the standard port.
+
+The request goes to the =api_url= of that host and follows the same token rule as any other (see "API credentials" in =architecture.org=):
+
+- the =token= or =token_file= of the host's own =hosts= entry, if it has one;
+- the forge's shared token (=forges.<forge>.token=, =token_file= or the environment) only for the =default_host=, its =ssh_host= and the forge-level =api_url=;
+- otherwise no token and a note, so only public repositories are listed.
+
+A host with its own token but no =api_url=, other than the =default_host=, is an error when the forge has an =api_url=: nothing is sent.
+
+The owner is taken from the path:
+
+- *GitLab:* the whole path, so nested groups work. =https://gitlab.com/group/sub= and =repo list group/sub= both list the projects of =group/sub=. GitLab is asked for a group, so the URL of a project or of a personal account does not work.
+- *GitHub, Forgejo, Gitea:* the first component. The URL of a repository lists the repositories of its owner.
+
+These are refused with exit status 1, before any request is sent:
+
+- a URL that cannot be parsed, or without a host;
+- a URL without an owner (=https://gitlab.com/=);
+- a host that no forge in the config has, unless =--forge= says what it is;
+- a =--forge= (or =GITCTL_FORGE=) that the host does not belong to, when it belongs to another forge.
+
+With =--forge=, a host that is not in the config is asked at its own =https= address and *no token is sent*, so only public repositories are listed. To authenticate, add the host to =hosts= with a =token= or =token_file= of its own.
+
 ** List Options
 | Option             | Description                        |
 |--------------------+------------------------------------|
@@ -250,6 +277,8 @@ The owner follows the rules of =create=. An owner is taken as an organization or
 ** Examples
 #+begin_src bash
 gitctl repo list                            # List your repositories
+gitctl repo list acme                       # List the repositories of acme
+gitctl repo list https://gitlab.com/group/sub   # List a nested GitLab group
 gitctl repo get                             # View current repo details
 gitctl repo create myproject --private      # Create a private repo
 gitctl repo create acme/tools --clone       # Create in an organization, clone it

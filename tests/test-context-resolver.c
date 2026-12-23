@@ -9,6 +9,7 @@
 #include <gitctl.h>
 
 #include <gio/gio.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* ── Existing tests ───────────────────────────────────────────────── */
@@ -694,6 +695,154 @@ test_resolver_get_forced_repo(void)
 		resolver, NULL, NULL));
 }
 
+/*
+ * test_resolver_forced_host: the forced host replaces the remote's.
+ * Its forge comes from the config, and nothing of the remote is kept.
+ */
+static void
+test_resolver_forced_host(void)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GctlForgeContext) cleared = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *tmpdir = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *old_cwd = NULL;
+
+	g_assert_true(setup_temp_repo("https://github.com/owner/repo.git",
+		&tmpdir, &git_dir));
+	old_cwd = g_get_current_dir();
+	g_assert_cmpint(g_chdir(tmpdir), ==, 0);
+
+	config = gctl_config_new();
+	resolver = gctl_context_resolver_new(config);
+	g_assert_null(gctl_context_resolver_get_forced_host(resolver));
+
+	gctl_context_resolver_set_forced_host(resolver, "gitlab.com");
+	g_assert_cmpstr(gctl_context_resolver_get_forced_host(resolver),
+		==, "gitlab.com");
+	ctx = gctl_context_resolver_resolve(resolver, "origin", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(ctx);
+	g_assert_cmpstr(gctl_forge_context_get_host(ctx), ==, "gitlab.com");
+	g_assert_cmpint(gctl_forge_context_get_forge_type(ctx),
+		==, GCTL_FORGE_TYPE_GITLAB);
+	g_assert_null(gctl_forge_context_get_remote_url(ctx));
+	g_assert_null(gctl_forge_context_get_owner(ctx));
+	g_assert_null(gctl_forge_context_get_repo_name(ctx));
+
+	/* cleared, the remote is read again */
+	gctl_context_resolver_set_forced_host(resolver, "");
+	g_assert_null(gctl_context_resolver_get_forced_host(resolver));
+	cleared = gctl_context_resolver_resolve(resolver, "origin", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(cleared);
+	g_assert_cmpstr(gctl_forge_context_get_host(cleared), ==, "github.com");
+	g_assert_cmpstr(gctl_forge_context_get_owner(cleared), ==, "owner");
+
+	g_assert_cmpint(g_chdir(old_cwd), ==, 0);
+	cleanup_temp_repo(tmpdir);
+}
+
+/* an unlisted forced host needs a forced forge, and is kept with one */
+static void
+test_resolver_forced_host_unlisted(void)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GError) error = NULL;
+
+	config = gctl_config_new();
+	resolver = gctl_context_resolver_new(config);
+	gctl_context_resolver_set_forced_host(resolver, "git.unlisted.test");
+
+	ctx = gctl_context_resolver_resolve(resolver, "origin", &error);
+	g_assert_null(ctx);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
+	g_assert_nonnull(strstr(error->message, "git.unlisted.test"));
+	g_clear_error(&error);
+
+	gctl_context_resolver_set_forced_forge(resolver,
+		GCTL_FORGE_TYPE_FORGEJO);
+	gctl_context_resolver_set_forced_repo(resolver, "group", "tools");
+	ctx = gctl_context_resolver_resolve(resolver, "origin", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(ctx);
+	g_assert_cmpstr(gctl_forge_context_get_host(ctx),
+		==, "git.unlisted.test");
+	g_assert_null(gctl_forge_context_get_api_base(ctx));
+	g_assert_cmpstr(gctl_forge_context_get_owner(ctx), ==, "group");
+	g_assert_cmpstr(gctl_forge_context_get_repo_name(ctx), ==, "tools");
+}
+
+/*
+ * test_resolver_forced_host_config: ssh_host stands for default_host,
+ * and each host gets the API origin the config gives it.
+ */
+static void
+test_resolver_forced_host_config(void)
+{
+	static const struct {
+		const gchar *forced;
+		const gchar *host;
+		const gchar *api_base;
+	} cases[] = {
+		{ "ssh.main.test", "git.main.test",
+		  "https://git.main.test/api/v1" },
+		{ "SSH.Main.Test", "git.main.test",
+		  "https://git.main.test/api/v1" },
+		{ "git.main.test", "git.main.test",
+		  "https://git.main.test/api/v1" },
+		{ "git.other.test", "git.other.test",
+		  "https://api.other.test/v1" },
+		{ "Git.Other.Test", "Git.Other.Test",
+		  "https://api.other.test/v1" }
+	};
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	gint fd;
+	guint i;
+
+	fd = g_file_open_tmp("gitctl-resolver-XXXXXX.yaml", &path, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_close(fd, NULL));
+	g_assert_true(g_file_set_contents(path,
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.main.test\n"
+		"      - host: git.other.test\n"
+		"        api_url: https://api.other.test/v1\n"
+		"    default_host: git.main.test\n"
+		"    ssh_host: ssh.main.test\n"
+		"    api_url: https://git.main.test/api/v1\n", -1, &error));
+	g_assert_no_error(error);
+
+	config = gctl_config_new();
+	g_assert_true(gctl_config_load(config, path, &error));
+	g_assert_no_error(error);
+	g_unlink(path);
+	resolver = gctl_context_resolver_new(config);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GctlForgeContext) ctx = NULL;
+
+		gctl_context_resolver_set_forced_host(resolver, cases[i].forced);
+		ctx = gctl_context_resolver_resolve(resolver, "origin", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(ctx);
+		g_assert_cmpstr(gctl_forge_context_get_host(ctx),
+			==, cases[i].host);
+		g_assert_cmpstr(gctl_forge_context_get_api_base(ctx),
+			==, cases[i].api_base);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -723,6 +872,14 @@ main(
 	                test_resolver_https_nested_namespace);
 	g_test_add_func("/context-resolver/ssh-nested-namespace",
 	                test_resolver_ssh_nested_namespace);
+
+	/* the host override of repo list URL (VENTURE #947) */
+	g_test_add_func("/context-resolver/forced-host",
+	                test_resolver_forced_host);
+	g_test_add_func("/context-resolver/forced-host-unlisted",
+	                test_resolver_forced_host_unlisted);
+	g_test_add_func("/context-resolver/forced-host-config",
+	                test_resolver_forced_host_config);
 
 	return g_test_run();
 }

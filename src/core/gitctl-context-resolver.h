@@ -130,6 +130,42 @@ gctl_context_resolver_get_forced_repo(
 	const gchar         **out_repo
 );
 
+/**
+ * gctl_context_resolver_set_forced_host:
+ * @self: a #GctlContextResolver
+ * @host: (nullable): the hostname to use, without scheme or port, or
+ *     %NULL (or an empty string) to clear the override
+ *
+ * Makes gctl_context_resolver_resolve() build the context for @host
+ * and not for the host of a git remote.  While it is set the git remote
+ * is not read at all, so the context has no remote URL, and its owner
+ * and repository are those of gctl_context_resolver_set_forced_repo()
+ * or %NULL.
+ *
+ * The forge type is the one of gctl_context_resolver_set_forced_forge(),
+ * else the one the configuration gives for @host; without either,
+ * resolving fails with %GCTL_ERROR_FORGE_DETECT.  A forge's `ssh_host`
+ * stands for its `default_host`, as it does in a remote URL.
+ */
+void
+gctl_context_resolver_set_forced_host(
+	GctlContextResolver  *self,
+	const gchar          *host
+);
+
+/**
+ * gctl_context_resolver_get_forced_host:
+ * @self: a #GctlContextResolver
+ *
+ * Reads the override set with gctl_context_resolver_set_forced_host().
+ * The string belongs to @self and is valid until the override is next
+ * changed.
+ *
+ * Returns: (transfer none) (nullable): the forced host, or %NULL
+ */
+const gchar *
+gctl_context_resolver_get_forced_host(GctlContextResolver *self);
+
 G_END_DECLS
 
 #endif /* GCTL_CONTEXT_RESOLVER_H */

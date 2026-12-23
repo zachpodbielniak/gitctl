@@ -25,6 +25,10 @@ typedef struct {
 	gchar *seen_auth;
 	gchar *seen_method;
 	gchar *seen_body;
+	gchar *seen_host;		/* Host header, 127.0.0.1:PORT */
+	gchar *seen_raw_path;		/* path as sent, still encoded */
+	gchar *seen_gitlab_token;	/* PRIVATE-TOKEN header */
+	guint list_ports[3];		/* the servers of the repo list tests */
 	GString *requests;		/* every "METHOD path", one a line */
 	const gchar *create_reply;	/* body answering a repo create */
 	const gchar *env_repo;		/* GITCTL_REPO, or NULL */
@@ -48,7 +52,7 @@ static void
 handle(
 	SoupServer        *server,
 	SoupServerMessage *msg,
-	const char        *path,
+	const char        *raw_path,
 	GHashTable        *query,
 	gpointer           user_data
 ){
@@ -56,7 +60,12 @@ handle(
 	SoupMessageBody *request_body;
 	const gchar *method;
 	const gchar *body;
+	g_autofree gchar *path = NULL;
 	guint status;
+
+	/* the server hands over the path as sent; most tests want it decoded */
+	path = g_uri_unescape_string(raw_path, NULL);
+	g_assert_nonnull(path);
 
 	g_free(fx->seen_path);
 	fx->seen_path = g_strdup(path);
@@ -64,6 +73,17 @@ handle(
 	fx->seen_auth = g_strdup(soup_message_headers_get_one(
 		soup_server_message_get_request_headers(msg),
 		"Authorization"));
+
+	/* which server was asked, and with which GitLab token */
+	g_free(fx->seen_host);
+	fx->seen_host = g_strdup(soup_message_headers_get_one(
+		soup_server_message_get_request_headers(msg), "Host"));
+	g_free(fx->seen_gitlab_token);
+	fx->seen_gitlab_token = g_strdup(soup_message_headers_get_one(
+		soup_server_message_get_request_headers(msg),
+		"PRIVATE-TOKEN"));
+	g_free(fx->seen_raw_path);
+	fx->seen_raw_path = g_strdup(raw_path);
 
 	/* keep the method and the request body for the tests to read */
 	method = soup_server_message_get_method(msg);
@@ -114,6 +134,12 @@ handle(
 	} else if (fx->create_reply != NULL && strstr(path, "tools") != NULL) {
 		/* whatever is done next to the created repository */
 		body = "{}";
+	} else if (g_strcmp0(method, "GET") == 0 &&
+	           (strstr(path, "/api/v1/users/") != NULL ||
+	            g_strcmp0(path, "/api/v1/user/repos") == 0 ||
+	            g_str_has_prefix(path, "/api/v4/groups/"))) {
+		/* repo list */
+		body = "[]";
 	} else if (g_str_has_suffix(path, "/api/v1/version")) {
 		body = "{\"version\":\"16.0.6+fake\"}";
 	} else if (g_strcmp0(path,
@@ -171,7 +197,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	fx->log = g_string_new(NULL);
 	fx->raw = g_string_new(NULL);
 
-	fx->server = soup_server_new(NULL, NULL);
+	fx->server = soup_server_new("raw-paths", TRUE, NULL);
 	soup_server_add_handler(fx->server, NULL, handle, fx, NULL);
 	g_assert_true(soup_server_listen_local(
 		fx->server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &err));
@@ -231,6 +257,9 @@ fixture_teardown(Fixture *fx, gconstpointer data)
 	g_free(fx->seen_auth);
 	g_free(fx->seen_method);
 	g_free(fx->seen_body);
+	g_free(fx->seen_host);
+	g_free(fx->seen_raw_path);
+	g_free(fx->seen_gitlab_token);
 	g_string_free(fx->requests, TRUE);
 	g_string_free(fx->log, TRUE);
 	g_string_free(fx->raw, TRUE);
@@ -2584,6 +2613,398 @@ add_credential_tests(void)
 		G_N_ELEMENTS(verbose_mirror_cases));
 }
 
+/* ── repo list URL (VENTURE #947) ────────────────────────────────── */
+
+/*
+ * add_list_port:
+ * @fx: the fixture
+ *
+ * Makes the fake server listen on one more port, so that it can stand
+ * for several hosts with an origin each.
+ *
+ * Returns: the new port
+ */
+static guint
+add_list_port(Fixture *fx)
+{
+	g_autoptr(GSocket) socket = NULL;
+	g_autoptr(GInetAddress) loopback = NULL;
+	g_autoptr(GSocketAddress) any_port = NULL;
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GError) err = NULL;
+
+	loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	any_port = g_inet_socket_address_new(loopback, 0);
+	socket = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_DEFAULT, &err);
+	g_assert_no_error(err);
+	g_assert_true(g_socket_bind(socket, any_port, TRUE, &err));
+	g_assert_no_error(err);
+	g_assert_true(g_socket_listen(socket, &err));
+	g_assert_no_error(err);
+	bound = g_socket_get_local_address(socket, &err);
+	g_assert_no_error(err);
+	g_assert_true(soup_server_listen_socket(fx->server, socket, 0, &err));
+	g_assert_no_error(err);
+
+	return g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+}
+
+/*
+ * The hosts of the repo list tests, each with its own origin:
+ *   0: git.fake.test, the Forgejo default host (and its ssh alias),
+ *      with the forge-level token; the checkout's origin is here
+ *   1: other.fake.test, a second Forgejo host with its own token, and
+ *      lab.fake.test, the GitLab host, which is not GitLab's default
+ *   2: bare.fake.test, a third Forgejo host without a token
+ */
+enum {
+	LIST_MAIN,
+	LIST_OTHER,
+	LIST_BARE
+};
+
+static void
+repo_list_setup(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) err = NULL;
+	gsize i;
+
+	fixture_setup(fx, NULL);
+	for (i = 0; i < G_N_ELEMENTS(fx->list_ports); i++)
+		fx->list_ports[i] = add_list_port(fx);
+
+	yaml = g_strdup_printf(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.fake.test\n"
+		"      - host: other.fake.test\n"
+		"        api_url: http://127.0.0.1:%u/api/v1\n"
+		"        token: other-token\n"
+		"      - host: bare.fake.test\n"
+		"        api_url: http://127.0.0.1:%u/api/v1\n"
+		"    default_host: git.fake.test\n"
+		"    ssh_host: fake-ssh-alias\n"
+		"    api_url: http://127.0.0.1:%u/api/v1\n"
+		"    token: main-token\n"
+		"  gitlab:\n"
+		"    hosts:\n"
+		"      - host: lab.fake.test\n"
+		"        api_url: http://127.0.0.1:%u/api/v4\n"
+		"        token: lab-token\n"
+		"    default_host: lab-default.fake.test\n"
+		"    api_url: http://127.0.0.1:%u/api/v4\n"
+		"    token: lab-main-token\n",
+		fx->list_ports[LIST_OTHER], fx->list_ports[LIST_BARE],
+		fx->list_ports[LIST_MAIN], fx->list_ports[LIST_OTHER],
+		fx->list_ports[LIST_MAIN]);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, &err));
+	g_assert_no_error(err);
+}
+
+/*
+ * One request, to the server @port_index with exactly this token.
+ * @token is the Authorization value, or PRIVATE-TOKEN when @gitlab.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *args[8];
+	guint port_index;
+	const gchar *raw_path;
+	const gchar *token;
+	gboolean gitlab;
+} RepoListCase;
+
+static const RepoListCase repo_list_cases[] = {
+	{ "url-default-host",
+	  { "repo", "list", "https://git.fake.test/acme", NULL },
+	  LIST_MAIN, "/api/v1/users/acme/repos", "token main-token", FALSE },
+	{ "url-other-host",
+	  { "repo", "list", "https://other.fake.test/acme/", NULL },
+	  LIST_OTHER, "/api/v1/users/acme/repos", "token other-token", FALSE },
+	{ "url-host-ignores-case",
+	  { "repo", "list", "https://Other.Fake.Test/acme", NULL },
+	  LIST_OTHER, "/api/v1/users/acme/repos", "token other-token", FALSE },
+	/* no token of another host is sent instead */
+	{ "url-host-without-token",
+	  { "repo", "list", "https://bare.fake.test/acme", NULL },
+	  LIST_BARE, "/api/v1/users/acme/repos", NULL, FALSE },
+	{ "url-ssh-host",
+	  { "repo", "list", "https://fake-ssh-alias/acme", NULL },
+	  LIST_MAIN, "/api/v1/users/acme/repos", "token main-token", FALSE },
+	{ "url-of-repository",
+	  { "repo", "list", "https://other.fake.test/acme/tools", NULL },
+	  LIST_OTHER, "/api/v1/users/acme/repos", "token other-token", FALSE },
+	{ "url-doubled-slash",
+	  { "repo", "list", "https://other.fake.test//acme", NULL },
+	  LIST_OTHER, "/api/v1/users/acme/repos", "token other-token", FALSE },
+	{ "url-forge-agrees",
+	  { "-f", "forgejo", "repo", "list", "https://other.fake.test/acme",
+	    NULL },
+	  LIST_OTHER, "/api/v1/users/acme/repos", "token other-token", FALSE },
+	{ "url-gitlab-group",
+	  { "repo", "list", "https://lab.fake.test/group", NULL },
+	  LIST_OTHER, "/api/v4/groups/group/projects", "lab-token", TRUE },
+	{ "url-gitlab-nested",
+	  { "repo", "list", "https://lab.fake.test/group/sub/deep/", NULL },
+	  LIST_OTHER, "/api/v4/groups/group%2Fsub%2Fdeep/projects",
+	  "lab-token", TRUE },
+	/* a default_host that is not repeated under hosts */
+	{ "url-gitlab-default-host",
+	  { "repo", "list", "https://lab-default.fake.test/group", NULL },
+	  LIST_MAIN, "/api/v4/groups/group/projects", "lab-main-token", TRUE },
+	{ "owner-gitlab-nested",
+	  { "-f", "gitlab", "repo", "list", "group/sub", NULL },
+	  LIST_MAIN, "/api/v4/groups/group%2Fsub/projects", "lab-main-token",
+	  TRUE },
+	/* unchanged forms */
+	{ "owner",
+	  { "repo", "list", "acme", NULL },
+	  LIST_MAIN, "/api/v1/users/acme/repos", "token main-token", FALSE },
+	{ "owner-option",
+	  { "repo", "list", "--owner", "acme", NULL },
+	  LIST_MAIN, "/api/v1/users/acme/repos", "token main-token", FALSE },
+	{ "no-argument",
+	  { "repo", "list", NULL },
+	  LIST_MAIN, "/api/v1/user/repos", "token main-token", FALSE }
+};
+
+static void
+test_repo_list_target(Fixture *fx, gconstpointer data)
+{
+	const RepoListCase *c = data;
+	g_autofree gchar *want_host = NULL;
+	g_autofree gchar *want_requests = NULL;
+
+	run_gitctl_without_token(fx, c->args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	want_host = g_strdup_printf("127.0.0.1:%u",
+		fx->list_ports[c->port_index]);
+	g_assert_cmpstr(fx->seen_host, ==, want_host);
+	g_assert_cmpstr(fx->seen_raw_path, ==, c->raw_path);
+	g_assert_cmpstr(fx->seen_auth, ==, c->gitlab ? NULL : c->token);
+	g_assert_cmpstr(fx->seen_gitlab_token, ==, c->gitlab ? c->token : NULL);
+
+	/* and nothing else was asked */
+	want_requests = g_strdup_printf("GET %s\n", fx->seen_path);
+	g_assert_cmpstr(fx->requests->str, ==, want_requests);
+}
+
+/*
+ * Which token a URL's host gets, with FORGEJO_TOKEN set as the shared
+ * one.  No checkout's remote is on second.fake.test here.
+ */
+#define LIST_URL(host) { "repo", "list", "https://" host "/acme", NULL }
+#define LIST_SENDS(token, shared) \
+	"GET /api/v1/users/acme/repos\n", \
+	{ "Authorization: token " token "\n", NULL }, shared, { NULL }, 0
+/* second.fake.test under two forges, each with its own token */
+#define LIST_TWO_FORGES \
+	"forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n" \
+	"      - { host: second.fake.test, api_url: \"@API@\", token: " OWN \
+	" }\n" \
+	"  gitea:\n    hosts:\n      - one.fake.test\n" \
+	"      - { host: second.fake.test, api_url: \"@GW@/tea/api/v1\" }\n"
+
+static const CredentialCase repo_list_token_cases[] = {
+	{ "default-host", TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  SECOND_REMOTE, LIST_URL("git.fake.test"),
+	  LIST_SENDS(SHARED, TRUE) },
+	/* the ssh_host is the default_host, in any letter case */
+	{ "ssh-host",
+	  TWO_HOSTS "    ssh_host: git-ssh.fake.test\n"
+	  "    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  SECOND_REMOTE, LIST_URL("Git-SSH.fake.test"),
+	  LIST_SENDS(SHARED, TRUE) },
+	{ "ssh-host-asks-default-host",
+	  TWO_HOSTS "    ssh_host: git-ssh.fake.test\n", FORGEJO_ENV,
+	  SECOND_REMOTE,
+	  { "-n", "repo", "list", "https://Git-SSH.fake.test/acme", NULL },
+	  "", { NULL }, FALSE,
+	  { "[dry-run] GET https://git.fake.test/api/v1/users/acme/repos",
+	    "auth: FORGEJO_TOKEN\n", NULL }, 0 },
+	/* any other host does not get the shared token */
+	{ "second-host",
+	  SECOND_NO_URL("api_url: \"@GW@/two/api/v1\""), FORGEJO_ENV,
+	  GIT_REMOTE, LIST_URL("second.fake.test"),
+	  "GET /two/api/v1/users/acme/repos\n", { NULL }, FALSE,
+	  { "note: sending no token to second.fake.test: ", NULL }, 0 },
+	{ "second-host-config-token",
+	  SECOND_NO_URL("api_url: \"@GW@/two/api/v1\"")
+	  "    token: " SHARED "\n", { NULL },
+	  GIT_REMOTE, LIST_URL("second.fake.test"),
+	  "GET /two/api/v1/users/acme/repos\n", { NULL }, FALSE,
+	  { "note: sending no token to second.fake.test: ", NULL }, 0 },
+	{ "second-host-no-api-url", TWO_HOSTS, FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "repo", "list", "https://second.fake.test/acme", NULL },
+	  "", { NULL }, FALSE,
+	  { "[dry-run] GET https://second.fake.test/api/v1/users/acme/repos",
+	    "auth: none (forge token withheld", NULL }, 0 },
+	/* its own token goes to its own address */
+	{ "second-host-own-token", SECOND_ENTRY("token: " OWN), FORGEJO_ENV,
+	  GIT_REMOTE, LIST_URL("second.fake.test"),
+	  LIST_SENDS(OWN, FALSE) },
+	{ "second-host-ignores-case",
+	  SECOND_ENTRY("token_file: \"@DIR@/good\""), FORGEJO_ENV,
+	  GIT_REMOTE, LIST_URL("SECOND.Fake.Test"),
+	  LIST_SENDS(OWN, FALSE) },
+	{ "second-host-own-token-no-api-url",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, token: " OWN " }\n",
+	  FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "repo", "list", "https://second.fake.test/acme", NULL },
+	  "", { NULL }, FALSE,
+	  { "[dry-run] GET https://second.fake.test/api/v1/users/acme/repos",
+	    "auth: host entry token\n", NULL }, 0 },
+	/* that would go to the default_host's api_url: nothing is sent */
+	{ "second-host-own-token-needs-api-url",
+	  SECOND_NO_URL("token: " OWN), FORGEJO_ENV,
+	  GIT_REMOTE, LIST_URL("second.fake.test"), "", { NULL }, FALSE,
+	  { "'second.fake.test'", "Set api_url on the entry", NULL }, 1 },
+	{ "second-host-bad-token-file",
+	  SECOND_ENTRY("token_file: \"@DIR@/missing\""), FORGEJO_ENV,
+	  GIT_REMOTE, LIST_URL("second.fake.test"), "", { NULL }, FALSE,
+	  { "'second.fake.test'", "@DIR@/missing", NULL }, 1 },
+	/* listed under two forges: the last one, or the one of --forge */
+	{ "two-forges-last-wins", LIST_TWO_FORGES,
+	  { "GITEA_TOKEN=" SHARED, NULL },
+	  GIT_REMOTE, LIST_URL("second.fake.test"),
+	  "GET /tea/api/v1/users/acme/repos\n", { NULL }, FALSE,
+	  { "note: sending no token to second.fake.test: the forges.gitea",
+	    NULL }, 0 },
+	{ "two-forges-forge-picks", LIST_TWO_FORGES, FORGEJO_ENV,
+	  GIT_REMOTE,
+	  { "--forge", "forgejo", "repo", "list",
+	    "https://Second.fake.test/acme", NULL },
+	  LIST_SENDS(OWN, FALSE) },
+	{ "two-forges-forge-last", LIST_TWO_FORGES,
+	  { "GITEA_TOKEN=" SHARED, NULL }, GIT_REMOTE,
+	  { "repo", "list", "https://second.fake.test/acme", "--forge",
+	    "gitea", NULL },
+	  "GET /tea/api/v1/users/acme/repos\n", { NULL }, FALSE,
+	  { "note: sending no token to second.fake.test: the forges.gitea",
+	    NULL }, 0 },
+	{ "two-forges-neither", LIST_TWO_FORGES, FORGEJO_ENV, GIT_REMOTE,
+	  { "--forge", "gitlab", "repo", "list",
+	    "https://second.fake.test/acme", NULL },
+	  "", { NULL }, FALSE,
+	  { "host 'second.fake.test' is a gitea host", NULL }, 1 }
+};
+
+/* Refused with exit status 1 and no request; @err_part names why. */
+static const RepoRefusalCase repo_list_refusal_cases[] = {
+	{ "unknown-host",
+	  { "repo", "list", "https://unknown.fake.test/acme", NULL },
+	  "host 'unknown.fake.test' is not a configured forge" },
+	{ "host-after-userinfo",
+	  { "repo", "list", "https://git.fake.test@unknown.fake.test/acme",
+	    NULL },
+	  "host 'unknown.fake.test' is not a configured forge" },
+	{ "bad-url",
+	  { "repo", "list", "https://git.fake.test:port/acme", NULL },
+	  "could not parse URL 'https://git.fake.test:port/acme'" },
+	{ "no-host", { "repo", "list", "https:///acme", NULL },
+	  "URL 'https:///acme' has no host" },
+	{ "no-owner", { "repo", "list", "https://other.fake.test", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "no-owner-slash",
+	  { "repo", "list", "https://other.fake.test//", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "no-owner-gitlab",
+	  { "repo", "list", "https://lab.fake.test/", NULL },
+	  "host 'lab.fake.test' names no owner" },
+	{ "dot-owner",
+	  { "repo", "list", "https://other.fake.test/acme/%2e%2e", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "forge-differs",
+	  { "-f", "forgejo", "repo", "list", "https://lab.fake.test/group",
+	    NULL },
+	  "host 'lab.fake.test' is a gitlab host" },
+	{ "late-forge-differs",
+	  { "repo", "list", "https://other.fake.test/acme", "-f", "gitlab",
+	    NULL },
+	  "host 'other.fake.test' is a forgejo host" }
+};
+
+/*
+ * --forge says what an unlisted host is: its own origin is asked, and
+ * the forge's token stays home.  Dry-run, since the name has no server.
+ */
+static void
+test_repo_list_unlisted_with_forge(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"-n", "-f", "forgejo", "repo", "list",
+		"https://unlisted.fake.test/acme", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->requests->str, ==, "");
+	g_assert_nonnull(strstr(fx->err,
+		"GET https://unlisted.fake.test/api/v1/users/acme/repos"));
+	g_assert_nonnull(strstr(fx->err, "auth: none (forge token withheld"));
+}
+
+/* The checkout's remote does not matter, even one with no host. */
+static void
+test_repo_list_url_in_local_clone(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *want_host = NULL;
+	const gchar *args[] = {
+		"repo", "list", "https://other.fake.test/acme", NULL
+	};
+
+	run_git(fx->git_dir, "remote", "set-url", "origin", "/srv/git/x.git");
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	want_host = g_strdup_printf("127.0.0.1:%u",
+		fx->list_ports[LIST_OTHER]);
+	g_assert_cmpstr(fx->seen_host, ==, want_host);
+	g_assert_cmpstr(fx->seen_auth, ==, "token other-token");
+}
+
+static void
+add_repo_list_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(repo_list_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-list/", repo_list_cases[i].name,
+			NULL);
+		g_test_add(path, Fixture, &repo_list_cases[i],
+			repo_list_setup, test_repo_list_target,
+			fixture_teardown);
+	}
+	for (i = 0; i < G_N_ELEMENTS(repo_list_refusal_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-list-refusal/",
+			repo_list_refusal_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_list_refusal_cases[i],
+			repo_list_setup, test_repo_verb_refusal,
+			fixture_teardown);
+	}
+	add_credential_cases("/cli/repo-list-token/", repo_list_token_cases,
+		G_N_ELEMENTS(repo_list_token_cases));
+	g_test_add("/cli/repo-list/url-unlisted-with-forge", Fixture, NULL,
+		repo_list_setup, test_repo_list_unlisted_with_forge,
+		fixture_teardown);
+	g_test_add("/cli/repo-list/url-in-local-clone", Fixture, NULL,
+		repo_list_setup, test_repo_list_url_in_local_clone,
+		fixture_teardown);
+}
+
 int
 main(
 	int     argc,
@@ -2654,6 +3075,7 @@ main(
 		G_N_ELEMENTS(gitlab_create_cases));
 	add_namespace_tests("/cli/repo-migrate/", repo_migrate_cases,
 		G_N_ELEMENTS(repo_migrate_cases));
+	add_repo_list_tests();
 
 	return g_test_run();
 }

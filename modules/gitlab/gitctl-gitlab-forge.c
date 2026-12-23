@@ -555,7 +555,13 @@ gitlab_forge_build_request(
 			owner = gctl_api_param(params, "owner");
 			path = g_string_new(NULL);
 			if (owner != NULL)
-				g_string_append_printf(path, "/groups/%s/projects", owner);
+			{
+				g_autofree gchar *group = NULL;
+
+				/* group/sub is one path segment: group%2Fsub */
+				group = gctl_api_percent_encode(owner);
+				g_string_append_printf(path, "/groups/%s/projects", group);
+			}
 			else
 				g_string_append(path, "/projects");
 			gctl_api_append_query(path, "per_page", gctl_api_param(params, "limit"));
