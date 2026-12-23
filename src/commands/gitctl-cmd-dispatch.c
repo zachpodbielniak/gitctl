@@ -261,6 +261,10 @@ gctl_cmd_parse_mirror_url(
 	    host[0] == '\0')
 		return FALSE;
 
+	/* and also behind the last '@', which can be in the path */
+	if (strpbrk(owner, "[]") != NULL || strpbrk(repo, "[]") != NULL)
+		return FALSE;
+
 	*out_host = (gchar *)g_steal_pointer(&host);
 	*out_owner = (gchar *)g_steal_pointer(&owner);
 	*out_repo = (gchar *)g_steal_pointer(&repo);

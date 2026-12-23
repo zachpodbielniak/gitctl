@@ -809,7 +809,7 @@ gctl_cmd_repo_context_new(
  * a file:// or git:// URL and a remote helper (ext::...), but also a
  * path that a server can read as another repository, with ".." or a
  * percent-encoded character in it, a query or fragment, and a '[' or ']'
- * before the last '@'.
+ * before the last '@' or in the owner or repository name.
  *
  * Returns: %FALSE, with nothing set, if @url names no such repository
  */
@@ -829,9 +829,10 @@ gctl_cmd_parse_mirror_url(
  *
  * Whether the config gives a request for @host an address of @host.
  * The forge-level `api_url` is the server of the configured default_host
- * (and its ssh_host), also if GITCTL_HOST_* names another host.  gctl_config_get_api_url_for_host() gives it to every
- * other host of the forge too, but that server's "acme" is not the one
- * the URL names (VENTURE #947, #959).
+ * (and its ssh_host), also if GITCTL_HOST_* names another host.
+ * gctl_config_get_api_url_for_host() gives it to every other host of the
+ * forge too, but that server's "acme" is not the one the URL names
+ * (VENTURE #947, #959).
  *
  * Returns: %FALSE if the request would go to the default_host's server
  */

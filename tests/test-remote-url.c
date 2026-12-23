@@ -148,6 +148,13 @@ test_mirror_url(void)
 		{ "[git@h.test]:dst/copy.git", NULL },
 		{ "ssh://[evil.test]@h.test/dst/copy.git", NULL },
 		{ "ssh://a@[evil.test]@h.test/dst/copy.git", NULL },
+		/* behind the last '@', in the owner or the name */
+		{ "git@git.mine.test:me/x@[evil.test]:c.git", NULL },
+		{ "ssh://git@git.mine.test/me/a@[evil.test]/b/c.git", NULL },
+		{ "git@h.test:me[x/copy.git", NULL },
+		{ "git@h.test:me]x/copy.git", NULL },
+		{ "git@h.test:me/co[py.git", NULL },
+		{ "git@h.test:me/co]py.git", NULL },
 		{ "copy", NULL },
 		{ "", NULL }
 	};
