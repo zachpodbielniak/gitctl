@@ -220,9 +220,18 @@ stay.  The origin for a remote is chosen in this order:
 
 So a remote on a host the config does not list (used with =--forge=)
 talks to its own https origin, never to another server's =api_url=.
-With =--forge=, the remote host is kept unless it is listed for a
+With =--forge=, the remote host is kept unless it is listed only for a
 different forge or is this forge's =ssh_host=; then =default_host= is
 used.
+
+Each =hosts= entry is one record for one forge and host; hostnames
+compare without regard to case.
+- Listed twice under one forge: the last entry replaces the earlier one
+  as a whole, with a warning.  A key that only the earlier entry has is
+  gone, so its token cannot go to the later entry's =api_url=.
+- Listed under two forges: both records stay, each with its own
+  =api_url= and token, with a warning.  =--forge= says which one is
+  used; without it the one listed last is.
 
 A forge's =ssh_host= identifies that forge as well, so it does not have
 to be repeated under =hosts=.  A host listed under =hosts= wins over an
@@ -273,19 +282,21 @@ forges:
 The token of a request is chosen in this order:
 
 1. The =token= (or =token_file=) of the =hosts= entry the request is
-   for.  =token= wins over =token_file=, as at forge level.  It is sent
-   to the entry's =api_url=, or without one to the forge-level =api_url=
-   or the origin derived from its =host=.  The =ssh_host= uses the entry
-   of the configured =default_host=.
+   for, under the forge that is used.  =token= wins over =token_file=,
+   as at forge level.  It is sent to the entry's =api_url=, or without
+   one to the address derived from its =host=; for the configured
+   =default_host= and its =ssh_host= also to the forge-level =api_url=.
+   The =ssh_host= uses the entry of the configured =default_host=.
+   Another entry's token is never used, even one with the same address.
 2. The forge-level credential: =forges.<name>.token=, then
    =token_file=, then the forge's environment variables
    (=GITCTL_FORGEJO_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN= for Forgejo;
-   likewise for the others).  It is only sent to these origins (scheme,
-   host and port):
-   - the origin of the =default_host=: =GITCTL_HOST_<FORGE>= if set,
+   likewise for the others).  It is only sent to these addresses
+   (scheme, host, port and path, and what is below that path):
+   - the address of the =default_host=: =GITCTL_HOST_<FORGE>= if set,
      else the explicit =default_host=, else the first =hosts= entry,
      else the built-in host
-   - the origin of an explicit =ssh_host=, the alias of the configured
+   - the address of an explicit =ssh_host=, the alias of the configured
      =default_host=
    - the forge-level =api_url=.  Requests for every host of the forge
      without an =api_url= of its own go to that address, so they carry
@@ -296,7 +307,13 @@ A built-in host (=github.com=, =gitlab.com=, =codeberg.org=) follows the
 same rule: it gets the forge-level credential only while it is the
 =default_host=.  A =hosts= entry with its own =api_url= is a different
 server, so it does not inherit the forge-level credential at that
-address, not even as =default_host=.  A =token_file= of =~/path= is read
+address, not even as =default_host=.  The path counts: with one gateway
+for several forges, =https://gw.example.com/a/api/v1= and
+=https://gw.example.com/b/api/v1= are two servers.  Only an =api_url=
+that is the same address as the forge-level one (a different case of the
+host, a default port or a slash at the end make no difference) is the
+same server, and such a host gets the forge-level credential like a
+host without an =api_url=.  A =token_file= of =~/path= is read
 from the home directory (a leading =~/= only; =~user= is not expanded).
 
 *** A host's own token that cannot be used
@@ -307,12 +324,42 @@ stops with exit status 1.  The error names the host and the file, never
 the contents, and no request is sent.  =--dry-run= reports the same
 error.
 
+The same happens when the entry has no =api_url= while the forge has
+one, unless it is the configured =default_host= or its =ssh_host=.  The
+forge-level =api_url= is the =default_host='s server, and requests for
+the other hosts without an =api_url= go there too, so the host's own
+token would reach the wrong server.  Set =api_url= on that entry:
+
+#+begin_src yaml
+forges:
+  forgejo:
+    api_url: https://git.example.com/api/v1        # default_host's
+    hosts:
+      - git.example.com
+      - host: git.other.example
+        api_url: https://git.other.example/api/v1  # required here
+        token_file: ~/.config/gitctl/other.token
+#+end_src
+
+As the password of a push mirror or a migration's source the token goes
+to the host itself, so it needs no =api_url= for that.
+
 #+begin_example
 error: cannot use the token_file '~/.config/gitctl/codeberg.token' of host 'codeberg.org' (forges.forgejo.hosts): Failed to open file ...: No such file or directory
 #+end_example
 
-The forge-level =token_file= is different: if it cannot be read, the
-environment variables are tried without a message.
+The forge-level =token_file= is different: if it cannot be read or is
+empty, the environment variables are tried without a message.
+
+*** Text that is not a token
+Whitespace around a token, such as the newline at the end of a file, is
+removed.  A token with whitespace or a control character inside it, such
+as a =token_file= with two lines, is an error for every source: a host's
+entry, the forge-level =token= or =token_file=, and an environment
+variable.  The command stops with exit status 1, names the host and the
+key, file or variable, and sends nothing.  No other credential is tried
+in its place.  For a request that does not take the forge-level
+credential, a bad one does not matter.
 
 *** Credentials handed to a forge
 =mirror add=, =--mirror-to= and =--mirror-back= give a forge the

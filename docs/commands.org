@@ -343,7 +343,9 @@ The source forge signs in to the remote with this password, for =mirror add= as 
 3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=, only if the remote host is that forge's =default_host= (or its =ssh_host=)
 4. none, with a note if the variable is set
 
-So a remote on any other host, such as =codeberg.org= beside your own Forgejo, needs its own =token= or =token_file= in the config, or =--token=. If a host's =token_file= is missing, unreadable or empty, the command stops with exit status 1 before it sends anything.
+So a remote on any other host, such as =codeberg.org= beside your own Forgejo, needs its own =token= or =token_file= in the config, or =--token=. If a host's =token_file= is missing, unreadable or empty, or the token has whitespace or a control character inside it, the command stops with exit status 1 before it sends anything. It also stops if the destination's repository is to be created and its entry has a token but no =api_url= while the forge has one: set =api_url= on that entry.
+
+=--verbose= prints the request body with the password shown as =***=.
 
 ** Branch Filter
 =--branches= takes a comma-separated list of branch names, each of which may contain glob patterns. Spaces around names are trimmed, and the flag may be repeated. Without it, every branch is mirrored.
@@ -410,7 +412,7 @@ The hook is created active.  =--events push,pull_request= is sent as the array =
 | =release=                      | =releases_events=            |
 | =wiki=, =wiki_page=            | =wiki_page_events=           |
 
-With =--events= given, GitLab's push flag is off unless =push= is listed.  =--verbose= prints the request body with =secret=, =token= and =password= values shown as =***=.
+With =--events= given, GitLab's push flag is off unless =push= is listed.  =--verbose= prints the request body with the value of every member whose name contains =secret=, =token= or =password= shown as =***=.
 
 ** Examples
 #+begin_src bash

@@ -236,68 +236,127 @@ forge_env_token_name(GctlForgeType forge_type)
 
 gboolean
 gctl_cmd_check_host_token(
-	GctlConfig    *config,
-	const gchar   *host
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host
 ){
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
 
-	if (host == NULL)
+	/* no forge, no requests */
+	if (host == NULL || forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 		return TRUE;
 
-	gctl_config_get_host_token(config,
-		gctl_config_get_forge_for_host(config, host), host, &error);
-	if (error == NULL)
+	/* the address gctl_api_make_request() would use */
+	base = g_strdup(gctl_config_get_api_url_for_host(
+		gctl_app_get_config(app), forge_type, host));
+	if (base == NULL)
+		base = gctl_api_default_base(forge_type, host);
+
+	if (gctl_http_client_check_token(gctl_app_get_http_client(app),
+	                                 forge_type, host, base, &error))
 		return TRUE;
 
 	g_printerr("error: %s\n", error->message);
 	return FALSE;
 }
 
-gboolean
-gctl_cmd_choose_host_token(
-	GctlApp       *app,
-	const gchar   *host,
-	gboolean       say_withheld,
-	const gchar  **out_token
+/*
+ * choose_host_token:
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: the host the credential is for
+ * @out_token: (out) (transfer full) (nullable): the token
+ * @out_env_name: (out) (nullable): the forge's variable, if @out_token
+ *     is from it or it was withheld
+ *
+ * Returns: %FALSE after printing the error if the token that belongs to
+ *     @host cannot be used
+ */
+static gboolean
+choose_host_token(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	gchar         **out_token,
+	const gchar   **out_env_name
 ){
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *env_token = NULL;
 	GctlConfig *config;
-	GctlForgeType forge_type;
-	const gchar *forge_name;
 	const gchar *env_name;
-	const gchar *env_token;
 
 	*out_token = NULL;
-
+	*out_env_name = NULL;
 	config = gctl_app_get_config(app);
-	forge_type = gctl_config_get_forge_for_host(config, host);
-	forge_name = gctl_forge_type_to_string(forge_type);
 
 	/* the host's own token, usable or not, rules out every other */
-	*out_token = gctl_config_get_host_token(
-		config, forge_type, host, &error);
+	*out_token = g_strdup(gctl_config_get_host_token(
+		config, forge_type, host, &error));
 	if (error != NULL) {
 		g_printerr("error: %s\n", error->message);
 		return FALSE;
 	}
-	if (*out_token != NULL) {
-		if (gctl_app_get_verbose(app))
-			g_printerr("note: using the token of the forges.%s."
-			           "hosts entry for %s\n", forge_name, host);
+	if (*out_token != NULL)
 		return TRUE;
-	}
 
 	/* the variable holds the default host's token and no other's */
 	env_name = forge_env_token_name(forge_type);
-	env_token = (env_name != NULL) ? g_getenv(env_name) : NULL;
-	if (env_token == NULL || *env_token == '\0')
+	if (env_name == NULL)
+		return TRUE;
+	env_token = gctl_api_clean_token(g_getenv(env_name), &error);
+	if (env_token == NULL && error == NULL)
 		return TRUE;
 
-	if (gctl_config_host_takes_forge_token(config, forge_type, host)) {
-		*out_token = env_token;
-		if (gctl_app_get_verbose(app))
+	*out_env_name = env_name;
+	if (!gctl_config_host_takes_forge_token(config, forge_type, host))
+		return TRUE;
+	if (error != NULL) {
+		g_printerr("error: cannot use the token in %s for %s: %s\n",
+		           env_name, host, error->message);
+		return FALSE;
+	}
+
+	*out_token = (gchar *)g_steal_pointer(&env_token);
+	return TRUE;
+}
+
+gboolean
+gctl_cmd_check_host_password(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host
+){
+	g_autofree gchar *token = NULL;
+	const gchar *env_name;
+
+	return choose_host_token(app, forge_type, host, &token, &env_name);
+}
+
+gboolean
+gctl_cmd_choose_host_token(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	gboolean        say_withheld,
+	gchar         **out_token
+){
+	const gchar *forge_name;
+	const gchar *env_name;
+
+	if (!choose_host_token(app, forge_type, host, out_token, &env_name))
+		return FALSE;
+
+	forge_name = gctl_forge_type_to_string(forge_type);
+	if (*out_token != NULL) {
+		if (!gctl_app_get_verbose(app))
+			return TRUE;
+		if (env_name != NULL)
 			g_printerr("note: using %s for %s\n", env_name, host);
-	} else if (say_withheld) {
+		else
+			g_printerr("note: using the token of the forges.%s."
+			           "hosts entry for %s\n", forge_name, host);
+	} else if (env_name != NULL && say_withheld) {
 		g_printerr("note: using no token for %s: %s belongs to the "
 		           "default_host of forges.%s. To authenticate, set "
 		           "token or token_file on the forges.%s.hosts entry "

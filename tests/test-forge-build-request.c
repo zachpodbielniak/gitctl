@@ -435,6 +435,47 @@ test_api_json_redact(void)
 	g_assert_cmpstr(not_json, ==, "not json");
 }
 
+/* A credential's name may have more in it than the word itself. */
+static void
+test_api_json_redact_names(void)
+{
+	g_autofree gchar *masked = NULL;
+
+	masked = gctl_api_json_redact(
+		"{\"remote_password\":\"p1\",\"nested\":[{\"authToken\":\"p2\","
+		"\"CLIENT_SECRET\":\"p3\"}],\"interval\":\"8h\"}");
+	g_assert_cmpstr(masked, ==,
+		"{\"remote_password\":\"***\",\"nested\":[{\"authToken\":"
+		"\"***\",\"CLIENT_SECRET\":\"***\"}],\"interval\":\"8h\"}");
+}
+
+/* Whitespace around a token is dropped, inside it is an error. */
+static void
+test_api_clean_token(void)
+{
+	static const gchar *bad[] = {
+		"a b", "a\tb", "a\nX-Evil: 1", "a\rb", "a\001b", "a\177b"
+	};
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	gsize i;
+
+	token = gctl_api_clean_token(" \tabc-1_2.3\r\n", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(token, ==, "abc-1_2.3");
+
+	g_assert_null(gctl_api_clean_token(NULL, &error));
+	g_assert_null(gctl_api_clean_token("", &error));
+	g_assert_null(gctl_api_clean_token(" \n", &error));
+	g_assert_no_error(error);
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++) {
+		g_assert_null(gctl_api_clean_token(bad[i], &error));
+		g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+		g_clear_error(&error);
+	}
+}
+
 static void
 test_github_webhook_create(void)
 {
@@ -1295,6 +1336,9 @@ main(
 	g_test_add_func("/forge-request/gitlab/webhook-unknown-event",
 		test_gitlab_webhook_unknown_event);
 	g_test_add_func("/api-util/json-redact", test_api_json_redact);
+	g_test_add_func("/api-util/json-redact-names",
+		test_api_json_redact_names);
+	g_test_add_func("/api-util/clean-token", test_api_clean_token);
 	g_test_add_func("/forge-request/forgejo/merge-strategy-escaped",
 		test_forgejo_merge_strategy_escaped);
 	g_test_add_func("/api-util/json-escape", test_api_json_escape);

@@ -89,34 +89,55 @@ forge_token_env_vars(GctlForgeType forge_type)
  * @self: a #GctlHttpClient
  * @forge_type: forge whose token to resolve
  * @out_source: (out): where the token came from, for messages
+ * @error: (nullable): return location for a #GError
  *
  * Resolves the forge-level token: config `token` / `token_file`, then
- * well-known environment variables.  Never logs the value.
+ * well-known environment variables.  The first one that is set decides:
+ * if it is not a token, that is an error, and the next one is not tried.
+ * Never logs the value.
  *
- * Returns: (transfer none) (nullable): the token, or %NULL
+ * Returns: (transfer full) (nullable): the token, or %NULL
  */
-static const gchar *
+static gchar *
 lookup_forge_token(
 	GctlHttpClient  *self,
 	GctlForgeType    forge_type,
-	const gchar    **out_source
+	const gchar    **out_source,
+	GError         **error
 ){
-	const gchar *token;
 	const gchar * const *env;
 
 	*out_source = "none";
 
 	if (self->config != NULL) {
-		token = gctl_config_get_token(self->config, forge_type);
-		if (token != NULL && token[0] != '\0') {
+		g_autoptr(GError) config_error = NULL;
+		const gchar *token;
+
+		token = gctl_config_get_token(
+			self->config, forge_type, &config_error);
+		if (config_error != NULL) {
+			g_propagate_error(error,
+				(GError *)g_steal_pointer(&config_error));
+			return NULL;
+		}
+		if (token != NULL) {
 			*out_source = "forge config token";
-			return token;
+			return g_strdup(token);
 		}
 	}
 
 	for (env = forge_token_env_vars(forge_type); *env != NULL; env++) {
-		token = g_getenv(*env);
-		if (token != NULL && token[0] != '\0') {
+		g_autoptr(GError) env_error = NULL;
+		gchar *token;
+
+		token = gctl_api_clean_token(g_getenv(*env), &env_error);
+		if (env_error != NULL) {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
+				"cannot use the token in %s: %s",
+				*env, env_error->message);
+			return NULL;
+		}
+		if (token != NULL) {
 			*out_source = *env;
 			return token;
 		}
@@ -127,7 +148,7 @@ lookup_forge_token(
 
 /**
  * TokenChoice:
- * @token: (nullable): the token to send, or %NULL
+ * @token: (nullable) (owned): the token to send, or %NULL
  * @source: where @token came from, for messages
  * @takes_forge_token: whether the request may carry the forge-level
  *     token
@@ -137,48 +158,54 @@ lookup_forge_token(
  * What lookup_token() decided for one request.
  */
 typedef struct {
-	const gchar *token;
+	gchar       *token;
 	const gchar *source;
 	gboolean     takes_forge_token;
 	gboolean     withheld;
 } TokenChoice;
 
+static void
+token_choice_clear(TokenChoice *choice)
+{
+	g_clear_pointer(&choice->token, g_free);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(TokenChoice, token_choice_clear)
+
 /**
  * lookup_token:
  * @self: a #GctlHttpClient
  * @forge_type: forge that owns the request
- * @request: the request
- * @choice: (out caller-allocates): the decision
+ * @host: (nullable): the forge host the request is for, if known
+ * @url: the request URL
+ * @choice: (inout): the decision, zeroed by the caller
  * @error: (nullable): return location for a #GError
  *
- * Picks the credential for @request.  The token of the matching `hosts`
+ * Picks the credential for a request.  The token of @host's own `hosts`
  * entry wins.  The forge-level token (config, then environment) belongs
  * to the default host's server only (see
- * gctl_config_url_takes_forge_token()).  Any other origin gets no
+ * gctl_config_url_takes_forge_token()).  Any other address gets no
  * token.  Never logs the value.
  *
- * Returns: %FALSE with @error set if the host's own token cannot be
- *     used; the request must then not be sent
+ * Returns: %FALSE with @error set if the token that belongs to the
+ *     request cannot be used; the request must then not be sent
  */
 static gboolean
 lookup_token(
-	GctlHttpClient         *self,
-	GctlForgeType           forge_type,
-	const GctlHttpRequest  *request,
-	TokenChoice            *choice,
-	GError                **error
+	GctlHttpClient  *self,
+	GctlForgeType    forge_type,
+	const gchar     *host,
+	const gchar     *url,
+	TokenChoice     *choice,
+	GError         **error
 ){
 	g_autoptr(GctlConfig) fallback = NULL;
 	g_autoptr(GError) token_error = NULL;
+	g_autofree gchar *unsent = NULL;
 	GctlConfig *config;
 	const gchar *forge_source;
-	const gchar *host;
-	const gchar *url;
 
-	choice->token = NULL;
 	choice->source = "none";
-	choice->takes_forge_token = FALSE;
-	choice->withheld = FALSE;
 
 	config = self->config;
 	if (config == NULL) {
@@ -187,11 +214,8 @@ lookup_token(
 		config = fallback;
 	}
 
-	host = gctl_http_request_get_host(request);
-	url = gctl_http_request_get_url(request);
-
-	choice->token = gctl_config_get_host_token_for_url(
-		config, forge_type, host, url, &token_error);
+	choice->token = g_strdup(gctl_config_get_host_token_for_url(
+		config, forge_type, host, url, &token_error));
 	if (token_error != NULL) {
 		g_propagate_error(error,
 			(GError *)g_steal_pointer(&token_error));
@@ -206,13 +230,53 @@ lookup_token(
 		config, forge_type, host, url);
 	if (choice->takes_forge_token) {
 		choice->token = lookup_forge_token(
-			self, forge_type, &choice->source);
+			self, forge_type, &choice->source, &token_error);
+		if (token_error != NULL) {
+			g_propagate_prefixed_error(error,
+				(GError *)g_steal_pointer(&token_error),
+				"no request sent to %s: ",
+				(host != NULL && host[0] != '\0') ? host : url);
+			return FALSE;
+		}
 		return TRUE;
 	}
 
-	choice->withheld =
-		lookup_forge_token(self, forge_type, &forge_source) != NULL;
+	/* one that is not usable is not sent either: no error here */
+	unsent = lookup_forge_token(
+		self, forge_type, &forge_source, &token_error);
+	choice->withheld = unsent != NULL || token_error != NULL;
 	return TRUE;
+}
+
+/**
+ * gctl_http_client_check_token:
+ * @self: a #GctlHttpClient
+ * @forge_type: forge that owns the request
+ * @host: (nullable): the forge host the request is for, if known
+ * @url: the request URL, or the API address it starts with
+ * @error: (nullable): return location for a #GError
+ *
+ * Says whether gctl_http_client_send() would find a usable credential,
+ * or none at all, for a request to @url.  A command with several
+ * requests can so stop before the first.  Nothing is sent.
+ *
+ * Returns: %FALSE with @error set to the error that
+ *     gctl_http_client_send() would give
+ */
+gboolean
+gctl_http_client_check_token(
+	GctlHttpClient  *self,
+	GctlForgeType    forge_type,
+	const gchar     *host,
+	const gchar     *url,
+	GError         **error
+){
+	g_auto(TokenChoice) choice = { NULL, NULL, FALSE, FALSE };
+
+	g_return_val_if_fail(GCTL_IS_HTTP_CLIENT(self), FALSE);
+	g_return_val_if_fail(url != NULL, FALSE);
+
+	return lookup_token(self, forge_type, host, url, &choice, error);
 }
 
 /**
@@ -266,9 +330,9 @@ note_withheld(
 	g_printerr(
 		"note: sending no token to %s: the forges.%s token (config "
 		"or environment) is only for the address of its "
-		"default_host and for its api_url. To authenticate, set token or token_file on the "
-		"forges.%s.hosts entry of this host "
-		"({ host: %s, token_file: PATH }).\n",
+		"default_host and for its api_url. To authenticate, set "
+		"token or token_file on the forges.%s.hosts entry of this "
+		"host ({ host: %s, token_file: PATH }).\n",
 		host,
 		gctl_forge_type_to_string(forge_type),
 		gctl_forge_type_to_string(forge_type),
@@ -461,9 +525,11 @@ gctl_http_client_new(GctlConfig *config)
  * Sends @request over libsoup.  Dry-run prints `[dry-run] METHOD URL`
  * to stderr and returns a synthetic success.  Tokens are never printed.
  *
- * If the request's host has a `token` or `token_file` of its own that
- * cannot be used, nothing is sent (nor shown by a dry run) and @error is
- * %GCTL_ERROR_AUTH.
+ * If the token that belongs to the request cannot be used, nothing is
+ * sent (nor shown by a dry run) and @error is %GCTL_ERROR_AUTH.  That is
+ * a `token` or `token_file` of the host's own that is empty, cannot be
+ * read or has no API address to go to, and any token, also a forge-level
+ * one, with whitespace or a control character inside it.
  *
  * Returns: (transfer full) (nullable): a #GctlCommandResult
  */
@@ -482,7 +548,7 @@ gctl_http_client_send(
 	const gchar *method;
 	const gchar *url;
 	const gchar *body;
-	TokenChoice choice;
+	g_auto(TokenChoice) choice = { NULL, NULL, FALSE, FALSE };
 	gchar *argv[4];
 	gchar *stdout_text;
 	gchar *stderr_text;
@@ -501,7 +567,8 @@ gctl_http_client_send(
 	argv[1] = (gchar *)url;
 	argv[2] = NULL;
 
-	if (!lookup_token(self, forge_type, request, &choice, error))
+	if (!lookup_token(self, forge_type, gctl_http_request_get_host(request),
+	                  url, &choice, error))
 		return NULL;
 
 	if (self->verbose || self->dry_run) {

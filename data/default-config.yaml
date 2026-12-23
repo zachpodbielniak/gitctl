@@ -37,7 +37,13 @@ forges:
     # entry of hosts unless it is set.  With several hosts, give every
     # other one its own token or token_file; without it they get no
     # token.  An entry whose token_file is missing, unreadable or empty
-    # is an error, and nothing is sent.  token_file may be "~/path".
+    # is an error, and nothing is sent.  So is a token with whitespace
+    # inside it, such as a file with two lines.  token_file may be
+    # "~/path".
+    #
+    # The api_url above is default_host's.  If it is set, an entry with
+    # a token of its own needs an api_url of its own as well.  A host
+    # listed twice here counts once: the last entry, as a whole.
     # The same holds for every forge.
     # default_host: codeberg.org
   gitea:

@@ -356,18 +356,64 @@ gctl_api_json_literal(const gchar *json)
 	return g_strdup(json);
 }
 
+/**
+ * gctl_api_clean_token:
+ * @raw: (nullable): a token as the user gave it
+ * @error: (nullable): return location for a #GError
+ *
+ * Removes whitespace around @raw, such as the newline at the end of a
+ * file.  Whitespace or a control character inside it is an error: no
+ * forge issues such a token, and a line break in one would end the HTTP
+ * header it is sent in.  The error never carries the token.
+ *
+ * Returns: (transfer full) (nullable): the token; %NULL without @error
+ *     if @raw is %NULL or blank; %NULL with @error (%GCTL_ERROR_AUTH) if
+ *     it is not a token
+ */
+gchar *
+gctl_api_clean_token(
+	const gchar  *raw,
+	GError      **error
+){
+	g_autofree gchar *token = NULL;
+	const gchar *p;
+
+	if (raw == NULL)
+		return NULL;
+
+	token = g_strstrip(g_strdup(raw));
+	if (token[0] == '\0')
+		return NULL;
+
+	for (p = token; *p != '\0'; p++) {
+		if (g_ascii_isspace(*p) || g_ascii_iscntrl(*p)) {
+			g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_AUTH,
+				"it contains whitespace or a control character");
+			return NULL;
+		}
+	}
+
+	return (gchar *)g_steal_pointer(&token);
+}
+
 /*
  * redact_is_secret_key:
  * @key: a JSON member name
  *
- * Whether @key names a credential whose value must not be printed.
+ * Whether @key names a credential whose value must not be printed: any
+ * name with "secret", "token" or "password" in it, such as
+ * remote_password.  A name like token_expires_at matches too; a log
+ * that hides too much is the better mistake.
  */
 static gboolean
 redact_is_secret_key(const gchar *key)
 {
-	return g_ascii_strcasecmp(key, "secret") == 0 ||
-	       g_ascii_strcasecmp(key, "token") == 0 ||
-	       g_ascii_strcasecmp(key, "password") == 0;
+	g_autofree gchar *lower = NULL;
+
+	lower = g_ascii_strdown(key, -1);
+	return strstr(lower, "secret") != NULL ||
+	       strstr(lower, "token") != NULL ||
+	       strstr(lower, "password") != NULL;
 }
 
 /*
@@ -427,8 +473,9 @@ redact_node(JsonNode *node)
  * gctl_api_json_redact:
  * @json: (nullable): a request body
  *
- * Returns @json for printing with the value of every `secret`,
- * `token` and `password` member (at any depth) replaced by "***".
+ * Returns @json for printing.  The value of every member whose name
+ * contains `secret`, `token` or `password`, in any case and at any
+ * depth, is replaced by "***".
  * A body with no such member, or that is not JSON, is returned
  * unchanged, byte for byte.
  *

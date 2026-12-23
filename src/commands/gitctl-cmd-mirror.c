@@ -427,13 +427,16 @@ cmd_mirror_add(
 		goto out;
 	}
 
+	source_forge_type = gctl_forge_context_get_forge_type(context);
+
 	/*
-	 * A host's own token that cannot be used stops the command before
-	 * its first request.  With --token a destination is only signed in
-	 * to when its repository is created.
+	 * A token that cannot be used stops the command before its first
+	 * request.  A destination gets requests when its repository is
+	 * created, and its token is the mirror's password unless --token
+	 * gives one.
 	 */
-	if (!gctl_cmd_check_host_token(
-	        config, gctl_forge_context_get_host(context)))
+	if (!gctl_cmd_check_host_token(app, source_forge_type,
+	        gctl_forge_context_get_host(context)))
 	{
 		ret = 1;
 		goto out;
@@ -443,19 +446,23 @@ cmd_mirror_add(
 		g_autofree gchar *host = NULL;
 		g_autofree gchar *owner = NULL;
 		g_autofree gchar *repo = NULL;
+		GctlForgeType host_forge;
 
-		if (opt_token != NULL && skip_create_repo)
-			break;
-		if (parse_mirror_url(mirror_urls[url_idx],
-		                     &host, &owner, &repo) &&
-		    !gctl_cmd_check_host_token(config, host))
+		if (!parse_mirror_url(mirror_urls[url_idx],
+		                      &host, &owner, &repo))
+			continue;
+
+		host_forge = gctl_config_get_forge_for_host(config, host);
+		if ((!skip_create_repo &&
+		     !gctl_cmd_check_host_token(app, host_forge, host)) ||
+		    (opt_token == NULL &&
+		     !gctl_cmd_check_host_password(app, host_forge, host)))
 		{
 			ret = 1;
 			goto out;
 		}
 	}
 
-	source_forge_type = gctl_forge_context_get_forge_type(context);
 	is_dry_run = gctl_executor_get_dry_run(executor);
 
 	/*
@@ -558,7 +565,7 @@ cmd_mirror_add(
 		g_autofree gchar *dest_owner = NULL;
 		g_autofree gchar *dest_repo = NULL;
 		g_autofree gchar *auto_username = NULL;
-		const gchar *auto_token = NULL;
+		g_autofree gchar *auto_token = NULL;
 		const gchar *use_username;
 		const gchar *use_token;
 		g_autofree gchar *body = NULL;
@@ -576,8 +583,9 @@ cmd_mirror_add(
 			auto_username = g_strdup(dest_owner);
 
 			if (opt_token == NULL &&
-			    !gctl_cmd_choose_host_token(app, dest_host, TRUE,
-			                                &auto_token))
+			    !gctl_cmd_choose_host_token(app,
+			        gctl_config_get_forge_for_host(config, dest_host),
+			        dest_host, TRUE, &auto_token))
 			{
 				ret = 1;
 				goto out;

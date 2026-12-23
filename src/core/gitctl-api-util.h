@@ -75,6 +75,12 @@ gchar *
 gctl_api_json_redact(const gchar *json);
 
 gchar *
+gctl_api_clean_token(
+	const gchar  *raw,
+	GError      **error
+);
+
+gchar *
 gctl_api_webhook_json(
 	GHashTable   *params,
 	const gchar  *id_member,

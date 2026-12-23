@@ -142,6 +142,25 @@ gctl_config_get_forge_for_host(
 );
 
 /**
+ * gctl_config_has_host:
+ * @self: a #GctlConfig
+ * @forge_type: a forge
+ * @host: (nullable): a hostname
+ *
+ * Says whether @host is in the `hosts` list of @forge_type (or built in
+ * for it).  A host can be listed under two forges;
+ * gctl_config_get_forge_for_host() then names only the last.
+ *
+ * Returns: %TRUE if @host is listed for @forge_type
+ */
+gboolean
+gctl_config_has_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
  * gctl_config_get_default_host:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType to look up
@@ -305,16 +324,20 @@ gctl_config_url_takes_forge_token(
  * gctl_config_get_token:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType to look up
+ * @error: (nullable): return location for a #GError
  *
  * Returns an API token from the config file or from `token_file`.
- * Environment variables are not consulted here.
+ * Environment variables are not consulted here.  @error is set, to
+ * %GCTL_ERROR_AUTH, only for a token with whitespace or a control
+ * character inside it; without a usable key it is %NULL alone.
  *
  * Returns: (transfer none) (nullable): the token, or %NULL
  */
 const gchar *
 gctl_config_get_token(
-	GctlConfig    *self,
-	GctlForgeType  forge_type
+	GctlConfig     *self,
+	GctlForgeType   forge_type,
+	GError        **error
 );
 
 /**

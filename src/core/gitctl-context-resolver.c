@@ -510,7 +510,8 @@ gctl_context_resolver_resolve(
 		 * When the forge is forced, the remote host is kept if
 		 * the config does not tie it to something else: an
 		 * unlisted host (e.g. a Forgejo instance the config does
-		 * not know) or a host listed for this forge.  The
+		 * not know) or a host listed for this forge, also when
+		 * another forge lists it too.  The
 		 * config's default host is used when there is no remote,
 		 * when the remote host is listed for another forge
 		 * (origin on GitLab but --forge forgejo), or when it is
@@ -531,7 +532,9 @@ gctl_context_resolver_resolve(
 					self->config, host);
 				keep_host =
 					host_forge == GCTL_FORGE_TYPE_UNKNOWN ||
-					(host_forge == forge_type &&
+					((host_forge == forge_type ||
+					  gctl_config_has_host(self->config,
+						forge_type, host)) &&
 					 g_strcmp0(host, gctl_config_get_ssh_host(
 						self->config, forge_type)) != 0);
 			}

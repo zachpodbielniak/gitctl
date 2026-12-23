@@ -734,29 +734,50 @@ gctl_cmd_ensure_repo_visibility(
 
 /**
  * gctl_cmd_check_host_token:
- * @config: the configuration
- * @host: (nullable): a host the command will use
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: (nullable): a host the command will send requests for
  *
- * Whether @host's own `token` or `token_file`, if it has one, can be
- * used.  A command with several requests asks this for every host
- * before the first of them, so that a bad token_file stops it before it
- * has changed anything.  Prints the error, which names host and file.
+ * Whether requests for @host have a usable token, or none at all.  A
+ * command with several requests asks this for every host before the
+ * first of them, so that a bad token_file stops it before it has changed
+ * anything.  Prints the error, which names host and file.
  *
- * Returns: %FALSE if @host has a token of its own that cannot be used
+ * Returns: %FALSE if a request for @host would be refused for its token
  */
 gboolean
 gctl_cmd_check_host_token(
-	GctlConfig    *config,
-	const gchar   *host
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host
+);
+
+/**
+ * gctl_cmd_check_host_password:
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: the host the credential is for
+ *
+ * Whether gctl_cmd_choose_host_token() will succeed for @host, to be
+ * asked before the first request.  Prints the error but no notes.
+ *
+ * Returns: %FALSE if the token that belongs to @host cannot be used
+ */
+gboolean
+gctl_cmd_check_host_password(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host
 );
 
 /**
  * gctl_cmd_choose_host_token:
  * @app: the #GctlApp instance
+ * @forge_type: forge of @host
  * @host: the host the credential is for
  * @say_withheld: print a note when the forge's variable is set but does
  *     not belong to @host
- * @out_token: (out) (transfer none) (nullable): the token, or %NULL for
+ * @out_token: (out) (transfer full) (nullable): the token, or %NULL for
  *     none
  *
  * Picks the credential a command hands to a forge for @host, as the
@@ -765,15 +786,16 @@ gctl_cmd_check_host_token(
  * environment variable if @host is the forge's default_host (or its
  * ssh_host), else none.  Command-line token options are the caller's.
  *
- * Returns: %FALSE after printing the error if @host has a token of its
- *     own that cannot be used
+ * Returns: %FALSE after printing the error if the token that belongs to
+ *     @host cannot be used
  */
 gboolean
 gctl_cmd_choose_host_token(
-	GctlApp       *app,
-	const gchar   *host,
-	gboolean       say_withheld,
-	const gchar  **out_token
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	gboolean        say_withheld,
+	gchar         **out_token
 );
 
 /**

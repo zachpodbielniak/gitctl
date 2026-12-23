@@ -650,8 +650,8 @@ get_token_for_forge(GctlForgeType forge_type)
  * Checks the tokens of the mirror destinations before the repository is
  * created.  A URL that does not parse is setup_mirror_to()'s to report.
  *
- * Returns: %FALSE after printing the error if a destination has a token
- *     of its own that cannot be used
+ * Returns: %FALSE after printing the error if the token that belongs to
+ *     a destination cannot be used
  */
 static gboolean
 repo_check_mirror_hosts(
@@ -665,9 +665,16 @@ repo_check_mirror_hosts(
 		g_autofree gchar *host = NULL;
 		g_autofree gchar *owner = NULL;
 		g_autofree gchar *repo = NULL;
+		GctlForgeType forge_type;
 
-		if (repo_parse_mirror_url(urls[i], &host, &owner, &repo) &&
-		    !gctl_cmd_check_host_token(gctl_app_get_config(app), host))
+		if (!repo_parse_mirror_url(urls[i], &host, &owner, &repo))
+			continue;
+
+		forge_type = gctl_config_get_forge_for_host(
+			gctl_app_get_config(app), host);
+		if (!gctl_cmd_check_host_token(app, forge_type, host) ||
+		    (get_token_for_forge(forge_type) == NULL &&
+		     !gctl_cmd_check_host_password(app, forge_type, host)))
 			return FALSE;
 	}
 
@@ -813,7 +820,7 @@ setup_mirror_to(
 	g_autofree gchar *dest_repo = NULL;
 	GctlForgeType dest_forge_type;
 	GctlForge *dest_forge;
-	const gchar *token;
+	g_autofree gchar *token = NULL;
 	gboolean verbose;
 
 	config = gctl_app_get_config(app);
@@ -922,9 +929,10 @@ setup_mirror_to(
 	 * per-forge flag, else from the destination host's credentials.
 	 * This matches the behavior of gitctl mirror add.
 	 */
-	token = get_token_for_forge(dest_forge_type);
+	token = g_strdup(get_token_for_forge(dest_forge_type));
 	if (token == NULL &&
-	    !gctl_cmd_choose_host_token(app, dest_host, TRUE, &token))
+	    !gctl_cmd_choose_host_token(app, dest_forge_type, dest_host,
+	                                TRUE, &token))
 	{
 		g_printerr("warning: skipping mirror to %s\n", mirror_url);
 		return;
@@ -1446,7 +1454,8 @@ cmd_repo_create(
 
 	context = gctl_cmd_resolve_context(app, &forge);
 	if (context == NULL ||
-	    !gctl_cmd_check_host_token(gctl_app_get_config(app),
+	    !gctl_cmd_check_host_token(app,
+	                               gctl_forge_context_get_forge_type(context),
 	                               gctl_forge_context_get_host(context)))
 		goto out;
 
@@ -2013,7 +2022,7 @@ cmd_repo_mass_migrate(
 	GctlForge *source_forge;
 	GctlForge *dest_forge;
 	const gchar *dest_host;
-	const gchar *host_token = NULL;
+	g_autofree gchar *host_token = NULL;
 	g_autoptr(GPtrArray) repos = NULL;
 	g_autoptr(GError) error = NULL;
 	gboolean is_dry_run;
@@ -2052,8 +2061,8 @@ cmd_repo_mass_migrate(
 
 	/* The source host's token, as in cmd_repo_migrate() */
 	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
-	    !gctl_cmd_choose_host_token(app, source_host, TRUE,
-	                                &host_token))
+	    !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
+	                                TRUE, &host_token))
 		return 1;
 
 	/*
@@ -2383,7 +2392,7 @@ cmd_repo_migrate(
 	GctlForgeType source_forge_type;
 	GctlForge *dest_forge;
 	const gchar *source_url;
-	const gchar *source_token = NULL;
+	g_autofree gchar *source_token = NULL;
 	const gchar *dest_owner;
 	const gchar *dest_host;
 	g_autofree gchar *repo_name = NULL;
@@ -2657,14 +2666,14 @@ cmd_repo_migrate(
 	 * first only.
 	 */
 	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
-	    !gctl_cmd_choose_host_token(app, source_host,
+	    !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
 	                                opt_migrate_mirror_back,
 	                                &source_token))
 	{
 		ret = 1;
 		goto cleanup;
 	}
-	if (!gctl_cmd_check_host_token(config, dest_host) ||
+	if (!gctl_cmd_check_host_token(app, dest_forge_type, dest_host) ||
 	    !repo_check_mirror_hosts(app, opt_migrate_mirror_to))
 	{
 		ret = 1;

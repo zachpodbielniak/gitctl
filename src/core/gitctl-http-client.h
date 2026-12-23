@@ -58,6 +58,15 @@ gctl_http_client_send(
 	GError                 **error
 );
 
+gboolean
+gctl_http_client_check_token(
+	GctlHttpClient  *self,
+	GctlForgeType    forge_type,
+	const gchar     *host,
+	const gchar     *url,
+	GError         **error
+);
+
 void
 gctl_http_client_set_dry_run(
 	GctlHttpClient *self,

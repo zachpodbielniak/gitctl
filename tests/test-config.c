@@ -667,6 +667,117 @@ test_config_host_credentials(void)
 }
 
 /*
+ * test_config_host_records: one record for each forge and host, whose
+ * fields never mix with another's.
+ */
+static void
+test_config_host_records(void)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	const GctlForgeType gt = GCTL_FORGE_TYPE_GITEA;
+
+	g_unsetenv("GITCTL_HOST_FORGEJO");
+	g_unsetenv("GITCTL_HOST_GITEA");
+	g_test_expect_message("Gctl", G_LOG_LEVEL_WARNING,
+		"*forges.forgejo.hosts lists 'TWICE.example' more than once*");
+	g_test_expect_message("Gctl", G_LOG_LEVEL_WARNING,
+		"*'both.example' is listed under forges.forgejo and "
+		"forges.gitea; without --forge it is a gitea host*");
+	config = config_from_yaml(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - first.example\n"
+		"      - { host: twice.example, token: old }\n"
+		"      - { host: TWICE.example, api_url: https://api.example/x }\n"
+		"      - { host: both.example, token: fj, "
+		"api_url: https://fj.example/api/v1 }\n"
+		"  gitea:\n"
+		"    hosts:\n"
+		"      - { host: both.example, token: gt }\n");
+	g_test_assert_expected_messages();
+
+	/* the later entry of one forge replaces the whole earlier one */
+	g_assert_null(gctl_config_get_host_token(config, fj,
+		"twice.example", &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_api_url_for_host(config, fj,
+		"twice.example"), ==, "https://api.example/x");
+
+	/* two forges keep a record each; detection takes the last */
+	g_assert_cmpint(gctl_config_get_forge_for_host(config,
+		"Both.example"), ==, gt);
+	g_assert_true(gctl_config_has_host(config, fj, "both.example"));
+	g_assert_true(gctl_config_has_host(config, gt, "both.example"));
+	g_assert_false(gctl_config_has_host(config, gt, "first.example"));
+	g_assert_false(gctl_config_has_host(config, gt, NULL));
+	g_assert_cmpstr(gctl_config_get_host_token(config, fj,
+		"both.example", &error), ==, "fj");
+	g_assert_cmpstr(gctl_config_get_host_token(config, gt,
+		"both.example", &error), ==, "gt");
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_api_url_for_host(config, fj,
+		"both.example"), ==, "https://fj.example/api/v1");
+	g_assert_null(gctl_config_get_api_url_for_host(config, gt,
+		"both.example"));
+
+	/* a token only goes below its own address, not beside it */
+	g_assert_cmpstr(gctl_config_get_host_token_for_url(config, fj,
+		"both.example", "https://FJ.example:443/api/v1/version",
+		&error), ==, "fj");
+	g_assert_null(gctl_config_get_host_token_for_url(config, fj,
+		"both.example", "https://fj.example/api/v10/version", &error));
+	g_assert_null(gctl_config_get_host_token_for_url(config, fj,
+		"first.example", "https://fj.example/api/v1/version", &error));
+	g_assert_no_error(error);
+	/* a request that names no host is matched by its address */
+	g_assert_cmpstr(gctl_config_get_host_token_for_url(config, fj,
+		NULL, "https://fj.example/api/v1/version", &error), ==, "fj");
+	g_assert_no_error(error);
+}
+
+/*
+ * test_config_nul_in_token_file: a NUL does not hide the rest of the
+ * file, for a host's own token and the forge-level one.
+ */
+static void
+test_config_nul_in_token_file(void)
+{
+	static const gchar bytes[] = "tok\0rest";
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	gint fd;
+
+	fd = g_file_open_tmp("gitctl-nul-XXXXXX", &path, &error);
+	g_assert_no_error(error);
+	close(fd);
+	g_file_set_contents(path, bytes, sizeof (bytes) - 1, &error);
+	g_assert_no_error(error);
+
+	yaml = g_strdup_printf(
+		"forges:\n  forgejo:\n    token_file: \"%s\"\n    hosts:\n"
+		"      - first.example\n"
+		"      - { host: own.example, token_file: \"%s\" }\n",
+		path, path);
+	config = config_from_yaml(yaml);
+
+	g_assert_null(gctl_config_get_token(config, GCTL_FORGE_TYPE_FORGEJO,
+		&error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+	g_clear_error(&error);
+	g_assert_null(gctl_config_get_host_token(config,
+		GCTL_FORGE_TYPE_FORGEJO, "own.example", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+	g_assert_null(strstr(error->message, "rest"));
+
+	g_unlink(path);
+}
+
+/*
  * test_config_default_host_choice: once hosts replaces the built-in
  * list, the default host is an explicit one or the first usable entry,
  * never the built-in host.
@@ -739,7 +850,9 @@ test_config_tilde_token_file(void)
 	g_assert_true(gctl_config_load(config, config_path, &error));
 	g_assert_no_error(error);
 
-	token = gctl_config_get_token(config, GCTL_FORGE_TYPE_FORGEJO);
+	token = gctl_config_get_token(config, GCTL_FORGE_TYPE_FORGEJO,
+		&error);
+	g_assert_no_error(error);
 	g_assert_cmpstr(token, ==, "tilde-token");
 
 	g_unlink(token_path);
@@ -776,6 +889,9 @@ main(
 		test_config_load_yaml_cli_ignored);
 	g_test_add_func("/config/forge-token-origins", test_config_forge_token_origins);
 	g_test_add_func("/config/host-credentials", test_config_host_credentials);
+	g_test_add_func("/config/host-records", test_config_host_records);
+	g_test_add_func("/config/nul-in-token-file",
+		test_config_nul_in_token_file);
 	g_test_add_func("/config/default-host-choice", test_config_default_host_choice);
 	g_test_add_func("/config/tilde-token-file", test_config_tilde_token_file);
 

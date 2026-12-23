@@ -114,7 +114,7 @@ handle(
 	} else if (fx->create_reply != NULL && strstr(path, "tools") != NULL) {
 		/* whatever is done next to the created repository */
 		body = "{}";
-	} else if (g_strcmp0(path, "/api/v1/version") == 0) {
+	} else if (g_str_has_suffix(path, "/api/v1/version")) {
 		body = "{\"version\":\"16.0.6+fake\"}";
 	} else if (g_strcmp0(path,
 	           "/api/v1/repos/lightsite/journeys/pulls/805") == 0) {
@@ -1870,10 +1870,11 @@ add_repo_target_tests(void)
 
 /*
  * One gitctl run with a config of its own.  In @config, @API@ is the
- * fake forge's API address and @DIR@ the fixture's directory, which
- * holds the token files good, empty, blank and unreadable.  SHARED must
- * not show up anywhere in a request unless @shared says so; no token
- * may ever be printed.
+ * fake forge's API address, @GW@ its origin and @DIR@ the fixture's
+ * directory, which holds the token files good, empty, blank, unreadable
+ * and lines.  SHARED must not show up anywhere in a request unless
+ * @shared says so, nor OWN unless a part of @raw has it; no token may
+ * ever be printed.
  */
 typedef struct {
 	const gchar *name;
@@ -1992,8 +1993,11 @@ static const CredentialCase shared_token_cases[] = {
 	  DRY_SENT(GIT_REMOTE, "FORGEJO_TOKEN") }
 };
 
-/* second.fake.test with ENTRY's keys; requests go to the forge api_url */
+/* second.fake.test with ENTRY's keys, and an api_url of its own */
 #define SECOND_ENTRY(entry) \
+	SECOND_NO_URL("api_url: \"@API@\", " entry)
+/* the same without: the forge-level api_url is the default host's */
+#define SECOND_NO_URL(entry) \
 	"forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n" \
 	"      - { host: second.fake.test, " entry " }\n" \
 	"    api_url: \"@API@\"\n"
@@ -2184,21 +2188,209 @@ static const CredentialCase mirror_token_cases[] = {
 	  { "'git.fake.test'", "@DIR@/missing", NULL }, 1 }
 };
 
-/* @text with the fixture's values for @API@ and @DIR@ */
+/* a token file or variable with a second line that is a header */
+#define LINES OWN "\nX-Evil: 1"
+#define BAD_TEXT "whitespace or a control character"
+#define GET_VERSION { "api", "GET", "/version", NULL }
+#define FORCED_VERSION { "--forge", "forgejo", "api", "GET", "/version", NULL }
+#define NOTHING_SENT(...) "", { NULL }, FALSE, { __VA_ARGS__, NULL }, 1
+#define SENT_BARE(path, ...) \
+	"GET " path "/version\n", { NULL }, FALSE, { __VA_ARGS__, NULL }, 0
+#define SENT_OWN(path, ...) \
+	"GET " path "/version\n", { "Authorization: token " OWN "\n", NULL }, \
+	FALSE, { __VA_ARGS__, NULL }, 0
+#define SENT_SHARED \
+	"GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL }, \
+	TRUE, { NULL }, 0
+#define ALSO_GITEA(host) "  gitea:\n    hosts: [" host "]\n"
+
+/* one record per forge and host, and what may leave it */
+static const CredentialCase host_record_cases[] = {
+	/* an earlier entry's token_file must not reach a later api_url */
+	{ "other-forge-not-merged",
+	  "forges:\n  github:\n    hosts:\n"
+	  "      - { host: git.fake.test, token_file: \"@DIR@/good\" }\n"
+	  "  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, api_url: \"@API@\" }\n", { NULL },
+	  GIT_REMOTE, GET_VERSION,
+	  SENT_BARE("/api/v1", "'git.fake.test' is listed under forges.github "
+	            "and forges.forgejo") },
+	{ "same-forge-not-merged",
+	  "forges:\n  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, token_file: \"@DIR@/good\" }\n"
+	  "      - { host: git.fake.test, api_url: \"@API@\" }\n", { NULL },
+	  GIT_REMOTE, GET_VERSION,
+	  SENT_BARE("/api/v1", "forges.forgejo.hosts lists 'git.fake.test' "
+	            "more than once") },
+
+	/* detection says gitea; --forge forgejo still finds its record */
+	{ "forced-forge-default-host",
+	  DEFAULT_ENTRY("token: " OWN) ALSO_GITEA("git.fake.test"),
+	  FORGEJO_ENV, GIT_REMOTE, FORCED_VERSION,
+	  SENT_OWN("/api/v1", "without --forge it is a gitea host") },
+	{ "forced-forge-second-host",
+	  SECOND_ENTRY("token: " OWN) ALSO_GITEA("second.fake.test"),
+	  FORGEJO_ENV, SECOND_REMOTE, FORCED_VERSION,
+	  SENT_OWN("/api/v1", "without --forge it is a gitea host") },
+	{ "forced-forge-missing-file",
+	  DEFAULT_ENTRY("token_file: \"@DIR@/missing\"")
+	  ALSO_GITEA("git.fake.test"), FORGEJO_ENV, GIT_REMOTE,
+	  FORCED_VERSION,
+	  NOTHING_SENT("'git.fake.test'", "@DIR@/missing") },
+
+	/* the forge-level api_url is not another host's address */
+	{ "own-token-no-api-url", SECOND_NO_URL("token: " OWN), FORGEJO_ENV,
+	  SECOND_REMOTE, GET_VERSION,
+	  NOTHING_SENT("error: ", "Set api_url on the entry of "
+	               "'second.fake.test'") },
+	{ "own-token-file-no-api-url",
+	  SECOND_NO_URL("token_file: \"@DIR@/good\""), FORGEJO_ENV,
+	  SECOND_REMOTE, GET_VERSION,
+	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
+	{ "own-token-no-api-url-dry-run", SECOND_NO_URL("token: " OWN),
+	  FORGEJO_ENV, SECOND_REMOTE, DRY,
+	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
+	{ "own-token-no-api-url-override", SECOND_NO_URL("token: " OWN),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  SECOND_REMOTE, GET_VERSION,
+	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
+	/* found before the source's repository is created */
+	{ "own-token-no-api-url-mirror-to",
+	  SECOND_NO_URL("token: " OWN), FORGEJO_ENV, GIT_REMOTE,
+	  { "repo", "create", "acme/tools",
+	    "--mirror-to=https://second.fake.test/dst/copy.git", NULL },
+	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
+	/* as a password the token goes to its own host only */
+	{ "own-token-no-api-url-password", SECOND_NO_URL("token: " OWN),
+	  { NULL }, MIRROR_ADD("https://second.fake.test/dst/copy.git"),
+	  MIRROR_POST, { PASSWORD(OWN), NULL }, FALSE, { NULL }, 0 },
+	{ "no-token-no-api-url",
+	  TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  SECOND_REMOTE, GET_VERSION, SENT_SHARED },
+
+	/* two hosts behind one gateway, and at the very same address */
+	{ "gateway-other-token",
+	  "forges:\n  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, api_url: \"@GW@/a/api/v1\" }\n"
+	  "      - { host: second.fake.test, api_url: \"@GW@/b/api/v1\",\n"
+	  "          token: " OWN " }\n", { NULL }, GIT_REMOTE, GET_VERSION,
+	  "GET /a/api/v1/version\n", { NULL }, FALSE, { NULL }, 0 },
+	{ "gateway-own-token",
+	  "forges:\n  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, api_url: \"@GW@/a/api/v1\",\n"
+	  "          token: " SHARED " }\n"
+	  "      - { host: second.fake.test, api_url: \"@GW@/b/api/v1\",\n"
+	  "          token: " OWN " }\n", { NULL }, SECOND_REMOTE,
+	  { "--verbose", "api", "GET", "/version", NULL },
+	  SENT_OWN("/b/api/v1", "auth: host entry token") },
+	{ "gateway-shared-token",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"@GW@/b/api/v1\" }\n"
+	  "    api_url: \"@GW@/a/api/v1\"\n", FORGEJO_ENV,
+	  SECOND_REMOTE, GET_VERSION,
+	  SENT_BARE("/b/api/v1", "sending no token to second.fake.test") },
+	{ "same-address-other-token",
+	  "forges:\n  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, api_url: \"@API@\" }\n"
+	  "      - { host: second.fake.test, api_url: \"@API@\",\n"
+	  "          token: " OWN " }\n", { NULL }, GIT_REMOTE, GET_VERSION,
+	  "GET /api/v1/version\n", { NULL }, FALSE, { NULL }, 0 },
+	{ "same-address-shared-token",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"@API@/\" }\n"
+	  "    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  SECOND_REMOTE, GET_VERSION, SENT_SHARED }
+};
+
+/* what is not a token is refused, not sent and not printed */
+static const CredentialCase bad_token_cases[] = {
+	{ "own-file", SECOND_ENTRY("token_file: \"@DIR@/lines\""),
+	  FORGEJO_ENV, SECOND_REMOTE, GET_VERSION,
+	  NOTHING_SENT("'second.fake.test'", "@DIR@/lines", BAD_TEXT) },
+	{ "own-inline", SECOND_ENTRY("token: \"" OWN "\\nX-Evil: 1\""),
+	  FORGEJO_ENV, SECOND_REMOTE, GET_VERSION,
+	  NOTHING_SENT("'second.fake.test'", BAD_TEXT) },
+	{ "own-inline-with-file",
+	  SECOND_ENTRY("token: \"own tok\", token_file: \"@DIR@/good\""),
+	  FORGEJO_ENV, SECOND_REMOTE, GET_VERSION,
+	  NOTHING_SENT("'second.fake.test'", BAD_TEXT) },
+	{ "own-file-dry-run", SECOND_ENTRY("token_file: \"@DIR@/lines\""),
+	  FORGEJO_ENV, SECOND_REMOTE, DRY,
+	  NOTHING_SENT("'second.fake.test'", "@DIR@/lines", BAD_TEXT) },
+	{ "forge-file",
+	  TWO_HOSTS "    api_url: \"@API@\"\n"
+	  "    token_file: \"@DIR@/lines\"\n", FORGEJO_ENV,
+	  GIT_REMOTE, GET_VERSION,
+	  NOTHING_SENT("git.fake.test", "@DIR@/lines", BAD_TEXT) },
+	{ "forge-inline",
+	  TWO_HOSTS "    api_url: \"@API@\"\n    token: \"own tok\"\n",
+	  FORGEJO_ENV, GIT_REMOTE, GET_VERSION,
+	  NOTHING_SENT("git.fake.test", "forges.forgejo", BAD_TEXT) },
+	{ "environment", TWO_HOSTS "    api_url: \"@API@\"\n",
+	  { "GITCTL_FORGEJO_TOKEN=" LINES, "FORGEJO_TOKEN=" SHARED, NULL },
+	  GIT_REMOTE, GET_VERSION,
+	  NOTHING_SENT("git.fake.test", "GITCTL_FORGEJO_TOKEN", BAD_TEXT) },
+	{ "environment-newline-at-end",
+	  TWO_HOSTS "    api_url: \"@API@\"\n",
+	  { "FORGEJO_TOKEN=" SHARED "\n", NULL }, GIT_REMOTE, GET_VERSION,
+	  SENT_SHARED },
+	/* another host never gets it, so it does not matter there */
+	{ "environment-second-host",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"@API@\" }\n",
+	  { "FORGEJO_TOKEN=" LINES, NULL }, SECOND_REMOTE, GET_VERSION,
+	  SENT_BARE("/api/v1", "sending no token to second.fake.test") },
+	{ "mirror-password-file", TWO_WITH("token_file: \"@DIR@/lines\""),
+	  GITLAB_ENV, MIRROR_ADD(TWO_URL),
+	  NOTHING_SENT("'two.fake.test'", "@DIR@/lines", BAD_TEXT) },
+	{ "mirror-password-environment", PLAIN_TWO,
+	  { "GITLAB_TOKEN=" LINES, NULL }, MIRROR_ADD(ONE_URL),
+	  NOTHING_SENT("one.fake.test", "GITLAB_TOKEN", BAD_TEXT) }
+};
+
+/* --verbose, and not a dry run: bodies are shown without the password */
+#define MASKED \
+	"[http] body: ", "\"remote_password\":\"***\"", NULL
+static const CredentialCase verbose_mirror_cases[] = {
+	{ "add", TWO_WITH("token: " OWN), GITLAB_ENV, GIT_REMOTE,
+	  { "--verbose", "mirror", "add", "--no-create-repo", "--url",
+	    TWO_URL, NULL }, MIRROR_POST, { PASSWORD(OWN), NULL }, FALSE,
+	  { MASKED }, 0 },
+	{ "add-option", PLAIN_TWO, { NULL }, GIT_REMOTE,
+	  { "--verbose", "mirror", "add", "--no-create-repo", "--url",
+	    TWO_URL, "--token=" OWN, NULL }, MIRROR_POST,
+	  { PASSWORD(OWN), NULL }, FALSE, { MASKED }, 0 },
+	{ "mirror-to", TWO_WITH("api_url: \"@API@\", token: " OWN),
+	  GITLAB_ENV, GIT_REMOTE, { "--verbose", "repo", "create",
+	  "acme/tools", "--mirror-to=" TWO_URL, NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/namespaces/dst\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
+	  { PASSWORD(OWN), NULL }, FALSE, { MASKED }, 0 },
+	{ "mirror-back", PLAIN_TWO, GITLAB_ENV, GIT_REMOTE,
+	  { "--verbose", "repo", "migrate", "https://one.fake.test/src/tools",
+	    "--to=forgejo", "--owner=acme", "--mirror-back", NULL },
+	  MIGRATE_POSTS, { PASSWORD(SHARED), NULL }, TRUE, { MASKED }, 0 }
+};
+
+/* @text with the fixture's values for @API@, @GW@ and @DIR@ */
 static gchar *
 credential_text(Fixture *fx, const gchar *text)
 {
 	g_autoptr(GString) out = NULL;
+	g_autofree gchar *origin = NULL;
 	g_autofree gchar *api = NULL;
 	GSList *uris;
 
 	uris = soup_server_get_uris(fx->server);
-	api = g_strdup_printf("http://127.0.0.1:%u/api/v1",
+	origin = g_strdup_printf("http://127.0.0.1:%u",
 		g_uri_get_port((GUri *)uris->data));
+	api = g_strconcat(origin, "/api/v1", NULL);
 	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
 
 	out = g_string_new(text);
 	g_string_replace(out, "@API@", api, 0);
+	g_string_replace(out, "@GW@", origin, 0);
 	g_string_replace(out, "@DIR@", fx->tmpdir, 0);
 	return g_string_free((GString *)g_steal_pointer(&out), FALSE);
 }
@@ -2215,7 +2407,8 @@ credential_setup(Fixture *fx, gconstpointer data)
 		{ "good", "  " OWN "\n", 0600 },
 		{ "empty", "", 0600 },
 		{ "blank", " \n\t\n", 0600 },
-		{ "unreadable", OWN "\n", 0000 }
+		{ "unreadable", OWN "\n", 0000 },
+		{ "lines", LINES "\n", 0600 }
 	};
 	g_autofree gchar *config = NULL;
 	g_autofree gchar *config_path = NULL;
@@ -2245,6 +2438,7 @@ static void
 test_credential_case(Fixture *fx, gconstpointer data)
 {
 	const CredentialCase *c = data;
+	gboolean own;
 	guint i;
 
 	if (g_strcmp0(c->name, "unreadable") == 0 && geteuid() == 0) {
@@ -2258,11 +2452,15 @@ test_credential_case(Fixture *fx, gconstpointer data)
 	if ((strstr(fx->raw->str, SHARED) != NULL) != c->shared)
 		g_error("forge-level token %s sent:\n%s",
 			c->shared ? "not" : "was", fx->raw->str);
+	own = FALSE;
 	for (i = 0; c->raw[i] != NULL; i++) {
+		own = own || strstr(c->raw[i], OWN) != NULL;
 		if (strstr(fx->raw->str, c->raw[i]) == NULL)
 			g_error("not sent: %s\n%s\n%s", c->raw[i],
 				fx->raw->str, fx->err);
 	}
+	if (!own && strstr(fx->raw->str, OWN) != NULL)
+		g_error("a host's own token was sent:\n%s", fx->raw->str);
 	for (i = 0; c->err[i] != NULL; i++) {
 		g_autofree gchar *part = NULL;
 
@@ -2277,6 +2475,7 @@ test_credential_case(Fixture *fx, gconstpointer data)
 	g_assert_null(strstr(fx->err, OWN));
 	g_assert_null(strstr(fx->out, SHARED));
 	g_assert_null(strstr(fx->out, OWN));
+	g_assert_null(strstr(fx->err, "X-Evil"));
 }
 
 static void
@@ -2305,6 +2504,12 @@ add_credential_tests(void)
 		G_N_ELEMENTS(own_token_cases));
 	add_credential_cases("/cli/mirror-token/", mirror_token_cases,
 		G_N_ELEMENTS(mirror_token_cases));
+	add_credential_cases("/cli/record-token/", host_record_cases,
+		G_N_ELEMENTS(host_record_cases));
+	add_credential_cases("/cli/bad-token/", bad_token_cases,
+		G_N_ELEMENTS(bad_token_cases));
+	add_credential_cases("/cli/verbose-token/", verbose_mirror_cases,
+		G_N_ELEMENTS(verbose_mirror_cases));
 }
 
 int
