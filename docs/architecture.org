@@ -402,16 +402,23 @@ A GET without a body:
 
 A POST, PUT, PATCH or DELETE:
 
-| Status   | Redirect to                          | What happens                                                        |
-|----------+--------------------------------------+---------------------------------------------------------------------|
-| 307, 308 | an address of the token              | repeated there, the same method and body, with the token            |
-| 307, 308 | the same server outside the API path | error, nothing sent there                                           |
-| 301, 302 | the same server                      | error, nothing sent there                                           |
-| 303      | the same server                      | followed with a GET without the body, and a token by the rule above |
-| any      | another server, or http from https   | error, nothing sent there                                           |
+| Status   | Redirect to                          | What happens                                             |
+|----------+--------------------------------------+----------------------------------------------------------|
+| 307, 308 | an address of the token              | repeated there, the same method and body, with the token |
+| 307, 308 | the same server outside the API path | error, nothing sent there                                |
+| 301, 302 | the same server                      | error, nothing sent there                                |
+| 303      | an address of the token              | followed with a GET without the body, with the token     |
+| 303      | the same server outside the API path | error, nothing sent there                                |
+| any      | another server, or http from https   | error, nothing sent there                                |
 
 A 303 says that the server has handled the request and that the answer
-is at the other address.  A 301 or 302 does not say what to do with a
+is at the other address.  A gateway that wants a login also answers a
+write with a 303, to its login page, and has not passed the write on.  So
+the GET, and every later redirect of it, must stay at an address of the
+token, else it is an error.  The error says that the server may have
+handled the request: look before you repeat the command.
+
+A 301 or 302 does not say what to do with a
 write.  Many clients send a GET then: it writes nothing, and its answer
 looks like a success.  gitctl stops with exit status 1.  It does not know
 if the server changed something before it answered.  The usual reason is a
@@ -424,7 +431,7 @@ A request without a token follows the same table: it is repeated only at
 an address that the forge-level token would go to, if there were one.
 For any other host, such as an entry in =hosts= with an =api_url= of its
 own and no token, gitctl cannot tell which addresses belong together, and
-a 307 or 308 to a write is always an error.  Set a token on that entry.
+a 303, 307 or 308 to a write is always an error.  Set a token on that entry.
 
 "Another server" is another scheme, host or port.  A body may hold a
 secret, such as the password of a mirror or the secret of a webhook.
@@ -456,6 +463,19 @@ removes =Authorization= when the scheme, host or port changes, but not
 =PRIVATE-TOKEN=, and it knows nothing of the API path.  It also turns a
 write into a GET after a 302, and a POST after a 301, and hands back the
 other answers 301, 307 and 308 to a write as if they were the result.
+
+*** Requests that libsoup repeats
+libsoup sends a request again by itself in two cases, and has read the
+body once by then.  gitctl gives it the body again each time.
+
+- After a 401, if the =api_url= has user info.  The server refused the
+  first request, so this is right for a write too.
+- When a connection that has already served a request closes without an
+  answer.  libsoup does this for GET, PUT and DELETE among others.  The
+  server may have handled the request, so gitctl does not let it happen
+  to a write: each POST, PUT, PATCH and DELETE starts on a new connection
+  (=SOUP_MESSAGE_NEW_CONNECTION=), and is cancelled if the connection
+  closes after a 401.  The command ends with an error and exit status 1.
 
 *** Withheld tokens
 When a forge-level token exists but the request does not take it, the

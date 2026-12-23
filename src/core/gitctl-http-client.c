@@ -439,6 +439,32 @@ same_origin(
 }
 
 /*
+ * method_is_get / method_is_safe:
+ * @method: an HTTP method
+ *
+ * `gitctl api get` sends the method as it was typed, so GET and HEAD
+ * count in small letters too.
+ *
+ * Returns: %TRUE if @method is GET or HEAD; for method_is_safe() also if
+ *     it is another one that writes nothing
+ */
+static gboolean
+method_is_get(const gchar *method)
+{
+	return g_ascii_strcasecmp(method, "GET") == 0 ||
+	       g_ascii_strcasecmp(method, "HEAD") == 0;
+}
+
+static gboolean
+method_is_safe(const gchar *method)
+{
+	return method_is_get(method) ||
+	       g_strcmp0(method, "OPTIONS") == 0 ||
+	       g_strcmp0(method, "PROPFIND") == 0 ||
+	       g_strcmp0(method, "TRACE") == 0;
+}
+
+/*
  * parse_target:
  * @current: the address that answered with the redirect
  * @location: its Location header, absolute or relative
@@ -552,8 +578,6 @@ gctl_http_redirect_next(
 	g_autoptr(GUri) target = NULL;
 	g_autofree gchar *from = NULL;
 	g_autofree gchar *to = NULL;
-	gboolean is_get;
-	gboolean is_head;
 	gboolean is_safe;
 	gboolean as_get;
 
@@ -566,10 +590,7 @@ gctl_http_redirect_next(
 	if (status < 300 || status >= 400)
 		return TRUE;
 
-	/* `gitctl api get` sends the method as it was typed */
-	is_get = g_ascii_strcasecmp(method, "GET") == 0;
-	is_head = g_ascii_strcasecmp(method, "HEAD") == 0;
-	if (status == SOUP_STATUS_NOT_MODIFIED && !is_get && !is_head)
+	if (status == SOUP_STATUS_NOT_MODIFIED && !method_is_get(method))
 		return TRUE;
 
 	from = gctl_http_uri_origin(current);
@@ -610,7 +631,7 @@ gctl_http_redirect_next(
 	}
 
 	hop->same_origin = same_origin(current, target);
-	if (!hop->same_origin && (has_body || (!is_get && !is_head))) {
+	if (!hop->same_origin && (has_body || !method_is_get(method))) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
 			"%s redirects (HTTP %u) the %s request to another "
 			"server, %s: not followed, only a GET without a body "
@@ -618,10 +639,7 @@ gctl_http_redirect_next(
 		return FALSE;
 	}
 
-	is_safe = is_get || is_head ||
-		g_strcmp0(method, "OPTIONS") == 0 ||
-		g_strcmp0(method, "PROPFIND") == 0 ||
-		g_strcmp0(method, "TRACE") == 0;
+	is_safe = method_is_safe(method);
 	if (!is_safe && (status == SOUP_STATUS_MOVED_PERMANENTLY ||
 	                 status == SOUP_STATUS_FOUND)) {
 		set_not_repeated(error, from, status, method, to, "");
@@ -629,7 +647,8 @@ gctl_http_redirect_next(
 	}
 
 	as_get = status == SOUP_STATUS_SEE_OTHER;
-	hop->method = (as_get && !is_head) ? "GET" : method;
+	hop->method = (as_get && g_ascii_strcasecmp(method, "HEAD") != 0)
+		? "GET" : method;
 	hop->keep_body = has_body && !as_get;
 	hop->needs_api = !as_get && (has_body || !is_safe);
 	hop->uri = (GUri *)g_steal_pointer(&target);
@@ -722,10 +741,71 @@ without_user_info(GUri *uri)
 }
 
 /*
+ * Resend:
+ * @body: (nullable) (owned): the request body
+ * @stop: (nullable) (owned): cancels the request, if it writes
+ * @answered: whether the server has answered this message once
+ *
+ * What has to happen when libsoup sends a message again by itself.
+ */
+typedef struct {
+	GBytes       *body;
+	GCancellable *stop;
+	gboolean      answered;
+} Resend;
+
+static void
+resend_free(
+	gpointer  data,
+	GClosure *closure
+){
+	Resend *resend = data;
+
+	g_clear_pointer(&resend->body, g_bytes_unref);
+	g_clear_object(&resend->stop);
+	g_free(resend);
+}
+
+/*
+ * on_restarted:
+ * @msg: the message
+ * @user_data: its Resend
+ *
+ * libsoup (3.6) sends a message again after a 401 for which it has a
+ * password, and when a connection that already served a request closes
+ * without an answer.  It has read the body once by then and would send
+ * none, so the body is set again.
+ *
+ * In the second case the server may have handled the request, so a write
+ * must not be sent twice.  A write starts on a connection of its own
+ * (see new_message()), which leaves only the one that a 401 came on.
+ * This handler runs before the session's, which clears the status: a
+ * status says that there was an answer.
+ */
+static void
+on_restarted(
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	Resend *resend = user_data;
+
+	if (soup_message_get_status(msg) != SOUP_STATUS_NONE)
+		resend->answered = TRUE;
+	else if (resend->answered && resend->stop != NULL)
+		g_cancellable_cancel(resend->stop);
+
+	if (resend->body != NULL)
+		soup_message_set_request_body_from_bytes(
+			msg, "application/json", resend->body);
+}
+
+/*
  * new_message:
  * @uri: the address
  * @method: the HTTP method
  * @body: (nullable): the JSON body
+ * @stop: what the message will be sent with; cancelled when libsoup is
+ *     about to repeat a write that may have been handled
  *
  * Returns: (transfer full) (nullable): a message without a token, whose
  *     redirects libsoup leaves to gctl_http_client_send(), or %NULL if
@@ -733,11 +813,13 @@ without_user_info(GUri *uri)
  */
 static SoupMessage *
 new_message(
-	GUri        *uri,
-	const gchar *method,
-	const gchar *body
+	GUri         *uri,
+	const gchar  *method,
+	const gchar  *body,
+	GCancellable *stop
 ){
 	g_autoptr(SoupMessage) msg = NULL;
+	Resend *resend;
 
 	msg = soup_message_new_from_uri(method, uri);
 	if (msg == NULL)
@@ -749,13 +831,19 @@ new_message(
 		"Accept",
 		"application/json");
 
+	resend = g_new0(Resend, 1);
 	if (body != NULL && body[0] != '\0') {
-		g_autoptr(GBytes) bytes = NULL;
-
-		bytes = g_bytes_new(body, strlen(body));
+		resend->body = g_bytes_new(body, strlen(body));
 		soup_message_set_request_body_from_bytes(
-			msg, "application/json", bytes);
+			msg, "application/json", resend->body);
 	}
+	/* libsoup never repeats a request on a connection's first use */
+	if (!method_is_safe(method)) {
+		resend->stop = g_object_ref(stop);
+		soup_message_add_flags(msg, SOUP_MESSAGE_NEW_CONNECTION);
+	}
+	g_signal_connect_data(msg, "restarted", G_CALLBACK(on_restarted),
+		resend, resend_free, G_CONNECT_DEFAULT);
 
 	return (SoupMessage *)g_steal_pointer(&msg);
 }
@@ -770,6 +858,8 @@ new_message(
  * @out_without_token: (out) (transfer full): the origin of the last
  *     address if a redirect led to where @request's credentials do not
  *     belong, else %NULL
+ * @out_after_write: (out): whether the server answered a write with 303,
+ *     so that it may have handled it, also if this fails
  * @error: (nullable): return location for a #GError
  *
  * Sends @request and follows the redirects.  Each hop is a new message,
@@ -777,7 +867,8 @@ new_message(
  * the token, no later one gets it, also not the first server.  User info
  * in the request's own URL is for the first request only, and so is what
  * libsoup remembers of it.  A write or a body is repeated only where the
- * token belongs, also when there is none.
+ * token belongs, also when there is none.  After a 303 to a write only
+ * such an address is followed: the answer is not on a login page.
  *
  * Returns: (transfer full) (nullable): the body of the last answer
  */
@@ -789,6 +880,7 @@ send_following(
 	const gchar            *token,
 	SoupStatus             *out_status,
 	gchar                 **out_without_token,
+	gboolean               *out_after_write,
 	GError                **error
 ){
 	g_autoptr(SoupMessage) usable = NULL;
@@ -803,6 +895,7 @@ send_following(
 	body = gctl_http_request_get_body(request);
 	keeps = TRUE;
 	*out_without_token = NULL;
+	*out_after_write = FALSE;
 
 	/*
 	 * soup_message_new() says whether libsoup takes the address, and
@@ -823,6 +916,7 @@ send_following(
 
 	for (n_redirects = 0; ; n_redirects++) {
 		g_autoptr(SoupMessage) msg = NULL;
+		g_autoptr(GCancellable) stop = NULL;
 		g_autoptr(GBytes) response = NULL;
 		g_autoptr(GError) send_error = NULL;
 		g_autoptr(GUri) target = NULL;
@@ -830,7 +924,8 @@ send_following(
 		GctlHttpHop hop;
 		gboolean belongs;
 
-		msg = new_message(current, method, body);
+		stop = g_cancellable_new();
+		msg = new_message(current, method, body, stop);
 		if (msg == NULL) {
 			g_autofree gchar *refused = NULL;
 
@@ -846,7 +941,17 @@ send_following(
 				msg, SOUP_MESSAGE_DO_NOT_USE_AUTH_CACHE);
 
 		response = soup_session_send_and_read(
-			self->session, msg, NULL, &send_error);
+			self->session, msg, stop, &send_error);
+		if (response == NULL && g_cancellable_is_cancelled(stop)) {
+			g_autofree gchar *closed = NULL;
+
+			closed = gctl_http_uri_origin(current);
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"%s closed the connection without an answer to "
+				"the %s request: gitctl did not repeat it, since "
+				"the server may have handled it", closed, method);
+			return NULL;
+		}
 		if (response == NULL) {
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
 				"HTTP request failed: %s",
@@ -856,6 +961,9 @@ send_following(
 		}
 
 		*out_status = soup_message_get_status(msg);
+		if (*out_status == SOUP_STATUS_SEE_OTHER &&
+		    !method_is_safe(method))
+			*out_after_write = TRUE;
 		if (!gctl_http_redirect_next(current, method,
 		        body != NULL && body[0] != '\0', *out_status,
 		        soup_message_headers_get_one(
@@ -887,6 +995,17 @@ send_following(
 			set_not_repeated(error, from, *out_status, method,
 				origin, ", but not to an address that is known "
 				"to be of the same API");
+			return NULL;
+		}
+
+		if (*out_after_write && !(keeps && belongs)) {
+			g_autofree gchar *from = NULL;
+
+			from = gctl_http_uri_origin(current);
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"%s redirects (HTTP %u) to %s, but not to an "
+				"address that is known to be of the same API: "
+				"not followed", from, *out_status, origin);
 			return NULL;
 		}
 
@@ -1065,8 +1184,13 @@ gctl_http_client_new(GctlConfig *config)
  *   to another scheme, host or port, or with 307 or 308 to an address
  *   that the token does not belong to
  * - 301 and 302 to a request that writes
+ * - after a 303 to such a request, one to an address that the token does
+ *   not belong to
  * - any other answer 3xx that is not followed, but not a 304 to a
  *   request that writes: there was nothing to change
+ *
+ * A request that writes is never sent twice to the same address, unless
+ * the server asked for a password.
  *
  * Returns: (transfer full) (nullable): a #GctlCommandResult
  */
@@ -1081,6 +1205,7 @@ gctl_http_client_send(
 	g_autoptr(GTimer) timer = NULL;
 	g_autofree gchar *without_token = NULL;
 	SoupStatus status;
+	gboolean after_write;
 	const gchar *method;
 	const gchar *url;
 	const gchar *body;
@@ -1137,10 +1262,15 @@ gctl_http_client_send(
 
 	timer = g_timer_new();
 	response = send_following(self, request, forge_type, choice.token,
-		&status, &without_token, error);
+		&status, &without_token, &after_write, error);
 	g_timer_stop(timer);
-	if (response == NULL)
+	if (response == NULL) {
+		if (after_write)
+			g_prefix_error(error, "the server may have handled the "
+				"%s request (HTTP 303), but gitctl did not get "
+				"its answer: ", method);
 		return NULL;
+	}
 
 	data = g_bytes_get_data(response, &len);
 	stdout_text = (data != NULL && len > 0)

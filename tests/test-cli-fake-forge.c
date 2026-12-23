@@ -242,6 +242,12 @@ fixture_setup_forgejo(Fixture *fx, gconstpointer data)
 }
 
 static void
+fixture_setup_gitlab(Fixture *fx, gconstpointer data)
+{
+	fixture_setup(fx, "gitlab");
+}
+
+static void
 fixture_teardown(Fixture *fx, gconstpointer data)
 {
 	g_autoptr(GSubprocess) rm = NULL;
@@ -3197,6 +3203,7 @@ typedef struct {
 	const gchar *api_url;
 	gboolean no_token;		/* gitctl has none */
 	gboolean start_asks;		/* .../start wants a password first */
+	gboolean own_entry;		/* api_url is on the host's own entry */
 } RedirectUrlCase;
 
 typedef struct {
@@ -3233,7 +3240,7 @@ typedef struct {
 #define BAD_API_URL(name, address) \
 	{ { name, GET_START, { { NULL, 0, NULL } }, "", 1, \
 	    { "error: ", "Invalid HTTP request URL", "forges.gitlab", NULL }, \
-	    0 }, address, FALSE, FALSE }
+	    0 }, address, FALSE, FALSE, FALSE }
 
 #define GET_START { "api", "GET", "/start", NULL }
 #define SEND_BODY(method) \
@@ -3285,6 +3292,23 @@ typedef struct {
 	ANSWER_ELSEWHERE(method), \
 	REPEATED(method, 307), REPEATED(method, 308), \
 	OTHER_API(method, 307), OTHER_API(method, 308)
+/* after a 303 the write may have been done */
+#define HANDLED(method) \
+	"error: failed to execute API command: the server may have handled " \
+	"the " method " request"
+#define LOGIN_PAGE(method) \
+	{ WRITE(method, 303, "login"), \
+	  FROM_START(303, "/login?s=" TARGET_SECRET), \
+	  SENT(method, "/api/v1/start", "TOKEN"), 1, \
+	  { HANDLED(method), "@MAIN@ redirects (HTTP 303) to @MAIN@, but not", \
+	    NULL }, 0 }
+#define PASSWORD_ASKED(method) \
+	{ { "user-info-asked-" method, \
+	    { "api", method, "/start", "--body", SECRET_BODY, NULL }, \
+	    { { NULL, 0, NULL } }, \
+	    SENT(method, "/api/v1/start", "-") \
+	    SENT(method, "/api/v1/start", USER_BASIC), 0, { NULL }, 0 }, \
+	  USER_API, TRUE, TRUE, FALSE }
 /* a 3xx that leads nowhere */
 #define NO_ANSWER(method, status, location, text) \
 	{ WRITE(method, status, "no-answer"), FROM_START(status, location), \
@@ -3401,6 +3425,48 @@ static const RedirectCase redirect_cases[] = {
 	  FROM_START(302, "/api/v1/end"),
 	  "main get /api/v1/start TOKEN -\n"
 	  "main get /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+
+	{ "post-small-letters-301", SEND_BODY("post"),
+	  FROM_START(301, "/api/v1/end"), STOPPED("post", 301) },
+	{ "post-small-letters-307", SEND_BODY("post"),
+	  FROM_START(307, "/api/v1/end"),
+	  SENT("post", "/api/v1/start", "TOKEN")
+	  SENT("post", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
+	{ "delete-small-letters-301", SEND_BODY("delete"),
+	  FROM_START(301, "/api/v1/end"), STOPPED("delete", 301) },
+	{ "delete-small-letters-307", SEND_BODY("delete"),
+	  FROM_START(307, "/api/v1/end"),
+	  SENT("delete", "/api/v1/start", "TOKEN")
+	  SENT("delete", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
+
+	/* a 303 to a login page is no answer to a write */
+	LOGIN_PAGE("POST"),
+	LOGIN_PAGE("PUT"),
+	LOGIN_PAGE("PATCH"),
+	LOGIN_PAGE("DELETE"),
+	{ "chain-303-other-server", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 303, "/api/v1/middle" },
+	    { "main /api/v1/middle", 302, "@OTHER@/api/v1/end" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  "main GET /api/v1/middle TOKEN -\n", 1,
+	  { HANDLED("POST"), "redirects (HTTP 302) to @OTHER@, but not",
+	    NULL }, 0 },
+	{ "chain-303-login", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 303, "/api/v1/middle" },
+	    { "main /api/v1/middle", 302, "/login" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  "main GET /api/v1/middle TOKEN -\n", 1,
+	  { HANDLED("POST"), NULL }, 0 },
+	{ "chain-303-302", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 303, "/api/v1/middle" },
+	    { "main /api/v1/middle", 302, "/api/v1/end" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  "main GET /api/v1/middle TOKEN -\n"
+	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+	/* a GET may still go anywhere */
+	{ "get-303-login", GET_START, FROM_START(303, "/login"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /login - -\n", 0, { NULL }, 0 },
 
 	/* each hop is decided again */
 	{ "chain-307-308", SEND_BODY("POST"),
@@ -3533,42 +3599,66 @@ static const RedirectUrlCase redirect_url_cases[] = {
 	    FROM_START(307, "/api/v1/end"),
 	    SENT("POST", "/api/v1/start", "-")
 	    SENT("POST", "/api/v1/end", "-"), 0, { NULL }, 0 },
-	  "@MAIN@/api/v1", TRUE, FALSE },
+	  "@MAIN@/api/v1", TRUE, FALSE, FALSE },
 	{ { "no-token-307-other-api-path", SEND_BODY("POST"),
 	    FROM_START(307, "/b/api/v1/end"),
 	    SENT("POST", "/api/v1/start", "-"), 1,
 	    { "@MAIN@ redirects (HTTP 307) the POST request to @MAIN@",
 	      "gitctl did not repeat it there", NULL }, 0 },
-	  "@MAIN@/api/v1", TRUE, FALSE },
+	  "@MAIN@/api/v1", TRUE, FALSE, FALSE },
 	/* without --verbose, which prints the api_url as it is */
 	{ { "user-info-307",
 	    { "api", "POST", "/start", "--body", SECRET_BODY, NULL },
 	    FROM_START(307, "/api/v1/end"),
 	    SENT("POST", "/api/v1/start", "-")
 	    SENT("POST", "/api/v1/end", "-"), 1, { NULL }, 401 },
-	  USER_API, TRUE, FALSE },
+	  USER_API, TRUE, FALSE, FALSE },
+
+	/* the same address, but of a host that the token is not for */
+	{ { "own-entry-307", SEND_BODY("POST"),
+	    FROM_START(307, "/api/v1/end"),
+	    SENT("POST", "/api/v1/start", "-"), 1,
+	    { "sending no token to fake-ssh-alias",
+	      "gitctl did not repeat it there", NULL }, 0 },
+	  "@MAIN@/api/v1", FALSE, FALSE, TRUE },
+	{ { "own-entry-303", SEND_BODY("POST"),
+	    FROM_START(303, "/api/v1/end"),
+	    SENT("POST", "/api/v1/start", "-"), 1,
+	    { HANDLED("POST"), "address that is known to be of the same API",
+	      NULL }, 0 },
+	  "@MAIN@/api/v1", FALSE, FALSE, TRUE },
+	{ { "no-token-303-login", SEND_BODY("POST"),
+	    FROM_START(303, "/login"),
+	    SENT("POST", "/api/v1/start", "-"), 1,
+	    { HANDLED("POST"), NULL }, 0 },
+	  "@MAIN@/api/v1", TRUE, FALSE, FALSE },
+
+	/* a write gets its body again after the 401 */
+	PASSWORD_ASKED("POST"),
+	PASSWORD_ASKED("PUT"),
+	PASSWORD_ASKED("PATCH"),
 
 	/* user info stays with the first request */
 	{ { "user-info-other-path", GET_START, FROM_START(302, "/b/end"),
 	    "main GET /api/v1/start - -\n"
 	    "main GET /b/end - -\n", 1, { NULL }, 401 },
-	  USER_API, TRUE, FALSE },
+	  USER_API, TRUE, FALSE, FALSE },
 	{ { "user-info-same-path", GET_START, FROM_START(302, "/api/v1/end"),
 	    "main GET /api/v1/start - -\n"
 	    "main GET /api/v1/end - -\n", 1, { NULL }, 401 },
-	  USER_API, TRUE, FALSE },
+	  USER_API, TRUE, FALSE, FALSE },
 	/* also when libsoup has already used it, for the same realm */
 	{ { "user-info-remembered", GET_START, FROM_START(302, "/b/end"),
 	    "main GET /api/v1/start - -\n"
 	    "main GET /api/v1/start " USER_BASIC " -\n"
 	    "main GET /b/end - -\n", 1, { NULL }, 401 },
-	  USER_API, TRUE, TRUE },
+	  USER_API, TRUE, TRUE, FALSE },
 	{ { "user-info-beside-token", GET_START,
 	    FROM_START(302, "/api/v1/end"),
 	    "main GET /api/v1/start TOKEN -\n"
 	    "main GET /api/v1/start TOKEN+" USER_BASIC " -\n"
 	    "main GET /api/v1/end TOKEN -\n", 1, { NULL }, 401 },
-	  USER_API, FALSE, TRUE }
+	  USER_API, FALSE, TRUE, FALSE }
 };
 
 static RedirectRun token_runs[G_N_ELEMENTS(redirect_forges)]
@@ -3698,10 +3788,13 @@ redirect_setup(Fixture *fx, gconstpointer data)
 
 	api_url = redirect_text(fx, run->forge, run->url != NULL
 		? run->url->api_url : "@MAIN@/api/v1");
-	yaml = g_strdup_printf(
-		"forges:\n  %s:\n    hosts: [git.fake.test]\n"
-		"    ssh_host: fake-ssh-alias\n"
-		"    api_url: \"%s\"\n",
+	yaml = g_strdup_printf(run->url != NULL && run->url->own_entry
+		? "forges:\n  %s:\n    default_host: git.fake.test\n"
+		  "    hosts:\n      - git.fake.test\n"
+		  "      - { host: fake-ssh-alias, api_url: \"%s\" }\n"
+		: "forges:\n  %s:\n    hosts: [git.fake.test]\n"
+		  "    ssh_host: fake-ssh-alias\n"
+		  "    api_url: \"%s\"\n",
 		run->forge->forge, api_url);
 	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
 		NULL);
@@ -3809,6 +3902,264 @@ add_redirect_tests(void)
 	}
 }
 
+/* ── connections that close (VENTURE #958) ────────────────────────── */
+
+/*
+ * SoupServer cannot close a connection without an answer, so these tests
+ * have a server of their own.  Whether it closes depends on what it was
+ * asked and on which connection, never on time.  .../start is answered
+ * with @start, anything else with a 200.
+ */
+typedef enum {
+	CLOSE_START,		/* .../start is never answered */
+	CLOSE_END,		/* .../end is never answered */
+	CLOSE_REUSED		/* a connection answers only once */
+} CloseWhen;
+
+typedef struct {
+	const gchar *name;
+	const gchar *args[8];
+	guint start;			/* 307 to .../end, or 401 once */
+	CloseWhen when;
+	const gchar *requests;		/* "METHOD PATH BODY", one a line */
+	gint status;
+	const gchar *err;		/* a part of stderr, or NULL */
+} CloseCase;
+
+typedef struct {
+	const CloseCase *c;
+	GMutex lock;			/* each connection has a thread */
+	GString *requests;
+} CloseServer;
+
+#define CLOSE_ARGS(method) \
+	{ "api", method, "/start", "--body", SECRET_BODY, NULL }
+#define CLOSE_SENT(method, path) \
+	method " /api/v1/" path " " SECRET_BODY "\n"
+#define NOT_TWICE "may have handled it"
+
+static const CloseCase close_cases[] = {
+	/*
+	 * The connection of the 307 closes under the next request.  A write
+	 * is not sent on it, and arrives once and whole.
+	 */
+	{ "put-after-307", CLOSE_ARGS("PUT"), 307, CLOSE_REUSED,
+	  CLOSE_SENT("PUT", "start") CLOSE_SENT("PUT", "end"), 0, NULL },
+	{ "delete-after-307", CLOSE_ARGS("DELETE"), 307, CLOSE_REUSED,
+	  CLOSE_SENT("DELETE", "start") CLOSE_SENT("DELETE", "end"), 0, NULL },
+	{ "post-after-307", CLOSE_ARGS("POST"), 307, CLOSE_REUSED,
+	  CLOSE_SENT("POST", "start") CLOSE_SENT("POST", "end"), 0, NULL },
+	/* a GET is repeated by libsoup, with its body */
+	{ "get-after-307", CLOSE_ARGS("GET"), 307, CLOSE_REUSED,
+	  CLOSE_SENT("GET", "start") CLOSE_SENT("GET", "end")
+	  CLOSE_SENT("GET", "end"), 0, NULL },
+
+	/* the server may have handled what it did not answer */
+	{ "put-307-unanswered", CLOSE_ARGS("PUT"), 307, CLOSE_END,
+	  CLOSE_SENT("PUT", "start") CLOSE_SENT("PUT", "end"), 1,
+	  "HTTP request failed: " },
+	{ "delete-307-unanswered", CLOSE_ARGS("DELETE"), 307, CLOSE_END,
+	  CLOSE_SENT("DELETE", "start") CLOSE_SENT("DELETE", "end"), 1,
+	  "HTTP request failed: " },
+	{ "put-unanswered", CLOSE_ARGS("PUT"), 0, CLOSE_START,
+	  CLOSE_SENT("PUT", "start"), 1, "HTTP request failed: " },
+	{ "delete-unanswered", CLOSE_ARGS("DELETE"), 0, CLOSE_START,
+	  CLOSE_SENT("DELETE", "start"), 1, "HTTP request failed: " },
+	/* the password goes to the connection of the 401 */
+	{ "put-401-unanswered", CLOSE_ARGS("PUT"), 401, CLOSE_REUSED,
+	  CLOSE_SENT("PUT", "start") CLOSE_SENT("PUT", "start"), 1,
+	  NOT_TWICE },
+	{ "delete-401-unanswered", CLOSE_ARGS("DELETE"), 401, CLOSE_REUSED,
+	  CLOSE_SENT("DELETE", "start") CLOSE_SENT("DELETE", "start"), 1,
+	  NOT_TWICE }
+};
+
+/*
+ * read_request:
+ * @in: the connection
+ * @path: (out): the path
+ * @has_auth: (out): whether it has an Authorization header
+ *
+ * Returns: (transfer full) (nullable): the request as in @CloseCase, or
+ *     %NULL at the end of the connection
+ */
+static gchar *
+read_request(GDataInputStream *in, gchar **path, gboolean *has_auth)
+{
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *body = NULL;
+	g_auto(GStrv) words = NULL;
+	guint64 length = 0;
+	gsize got = 0;
+
+	*has_auth = FALSE;
+	line = g_data_input_stream_read_line(in, NULL, NULL, NULL);
+	if (line == NULL)
+		return NULL;
+	words = g_strsplit(line, " ", 3);
+	if (g_strv_length(words) != 3)
+		return NULL;
+
+	for (;;) {
+		g_autofree gchar *header = NULL;
+
+		header = g_data_input_stream_read_line(in, NULL, NULL, NULL);
+		if (header == NULL)
+			return NULL;
+		if (header[0] == '\0')
+			break;
+		if (g_ascii_strncasecmp(header, "Content-Length:", 15) == 0)
+			length = g_ascii_strtoull(header + 15, NULL, 10);
+		if (g_ascii_strncasecmp(header, "Authorization:", 14) == 0)
+			*has_auth = TRUE;
+	}
+
+	/* a body that never comes ends with the client */
+	body = g_malloc0(length + 1);
+	g_input_stream_read_all(G_INPUT_STREAM(in), body, length, &got, NULL,
+		NULL);
+	*path = g_strdup(words[1]);
+	return g_strdup_printf("%s %s %s\n", words[0], words[1],
+		got > 0 ? body : "-");
+}
+
+static gboolean
+close_serve(
+	GThreadedSocketService *service,
+	GSocketConnection      *connection,
+	GObject                *source,
+	gpointer                user_data
+){
+	CloseServer *server = user_data;
+	g_autoptr(GDataInputStream) in = NULL;
+	GOutputStream *out;
+	guint answered;
+
+	in = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+	g_data_input_stream_set_newline_type(in,
+		G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
+	out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+
+	for (answered = 0; ; answered++) {
+		g_autofree gchar *request = NULL;
+		g_autofree gchar *path = NULL;
+		const gchar *reply;
+		gboolean has_auth;
+		gboolean is_start;
+
+		request = read_request(in, &path, &has_auth);
+		if (request == NULL)
+			break;
+		g_mutex_lock(&server->lock);
+		g_string_append(server->requests, request);
+		g_mutex_unlock(&server->lock);
+
+		is_start = g_str_has_suffix(path, "/start");
+		if ((server->c->when == CLOSE_START && is_start) ||
+		    (server->c->when == CLOSE_END && !is_start) ||
+		    (server->c->when == CLOSE_REUSED && answered > 0))
+			break;
+
+		if (is_start && server->c->start == 307)
+			reply = "HTTP/1.1 307 Temporary Redirect\r\n"
+			        "Location: /api/v1/end\r\n"
+			        "Content-Length: 0\r\n\r\n";
+		else if (is_start && server->c->start == 401 && !has_auth)
+			reply = "HTTP/1.1 401 Unauthorized\r\n"
+			        "WWW-Authenticate: Basic realm=\"fake\"\r\n"
+			        "Content-Length: 0\r\n\r\n";
+		else
+			reply = "HTTP/1.1 200 OK\r\n"
+			        "Content-Type: application/json\r\n"
+			        "Content-Length: 2\r\n\r\n[]";
+		if (!g_output_stream_write_all(out, reply, strlen(reply),
+		                               NULL, NULL, NULL))
+			break;
+	}
+	g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+	return TRUE;
+}
+
+static void
+test_close(Fixture *fx, gconstpointer data)
+{
+	const CloseCase *c = data;
+	const gchar *env[] = { "GITLAB_TOKEN=" SHARED, NULL };
+	g_autoptr(GSocketService) service = NULL;
+	g_autoptr(GInetAddress) loopback = NULL;
+	g_autoptr(GSocketAddress) any_port = NULL;
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	CloseServer server;
+
+	server.c = c;
+	server.requests = g_string_new(NULL);
+	g_mutex_init(&server.lock);
+
+	service = g_threaded_socket_service_new(-1);
+	loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	any_port = g_inet_socket_address_new(loopback, 0);
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(service), any_port, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_TCP, NULL, &bound, &err));
+	g_assert_no_error(err);
+	g_signal_connect(service, "run", G_CALLBACK(close_serve), &server);
+
+	yaml = g_strdup_printf(
+		"forges:\n  gitlab:\n    hosts: [git.fake.test]\n"
+		"    ssh_host: fake-ssh-alias\n"
+		"    api_url: \"http://%s127.0.0.1:%u/api/v1\"\n",
+		c->start == 401 ? "alice:" USER_SECRET "@" : "",
+		g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound)));
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, &err));
+	g_assert_no_error(err);
+
+	fx->env = env;
+	run_gitctl_without_token(fx, c->args);
+	fx->env = NULL;
+
+	/* gitctl has ended, so every connection has, or is about to */
+	g_socket_service_stop(service);
+	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	g_mutex_lock(&server.lock);
+	g_assert_cmpstr(server.requests->str, ==, c->requests);
+	g_mutex_unlock(&server.lock);
+	g_assert_cmpint(fx->status, ==, c->status);
+	if (c->status != 0)
+		g_assert_cmpstr(fx->out, ==, "");
+	if (c->err != NULL && strstr(fx->err, c->err) == NULL)
+		g_error("not in stderr: %s\n%s", c->err, fx->err);
+	g_assert_null(strstr(fx->err, BODY_SECRET));
+	g_assert_null(strstr(fx->err, USER_SECRET));
+	g_assert_null(strstr(fx->err, SHARED));
+	g_assert_null(strstr(fx->err, "CRITICAL"));
+	g_assert_null(strstr(fx->err, "WARNING"));
+
+	/* this waits for the threads, which use @server */
+	g_clear_object(&service);
+	g_string_free(server.requests, TRUE);
+	g_mutex_clear(&server.lock);
+}
+
+static void
+add_close_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(close_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/close/", close_cases[i].name, NULL);
+		g_test_add(path, Fixture, &close_cases[i],
+			fixture_setup_gitlab, test_close, fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -3881,6 +4232,7 @@ main(
 		G_N_ELEMENTS(repo_migrate_cases));
 	add_repo_list_tests();
 	add_redirect_tests();
+	add_close_tests();
 
 	return g_test_run();
 }
