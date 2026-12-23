@@ -168,6 +168,7 @@ Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the 
 | =star [owner/repo]=     | Star a repository                   |
 | =unstar [owner/repo]=   | Remove the star from a repository   |
 | =browse [owner/repo]=   | Open repository in web browser      |
+| =migrate <source-url>=  | Create it on another forge          |
 
 ** Choosing the repository
 =get=, =edit=, =fork=, =clone=, =delete=, =star=, =unstar= and =browse= act on the repository named by their argument, whatever checkout they run in. Where the argument is optional and left out, they act on the =--repo= (=-R=) repository, or else on the current checkout's.
@@ -224,6 +225,22 @@ The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) 
 
 *GitLab* takes the group of a new project only as a numeric id, so an owner costs one more request: =GET /namespaces/PATH= first, then =POST /projects= with that =namespace_id=. Nested groups work (=group/sub/tools=). If GitLab does not know the namespace, or its answer has no id, gitctl names the namespace, stops with exit status 1 and creates nothing. For the destination of a =--mirror-to= it is only a warning, because the repository may already exist. With =--dry-run= the id is not known: gitctl shows the lookup, then the create, and says that =NAMESPACE_ID= stands for the id.
 
+** Migrate
+=gitctl repo migrate SOURCE-URL --to FORGE= creates a blank repository on =FORGE= and prints the =git clone= and =git push= commands that copy the source into it.
+
+| Option                   | Description                                                        |
+|--------------------------+--------------------------------------------------------------------|
+| =--owner OWNER= (=-o=)   | Owner on the destination (default: the owner in the source URL)    |
+| =--name NAME= (=-n=)     | Name on the destination (default: the name in the source URL)      |
+| =--private=, =--public=  | Visibility on the destination, and of any =--mirror-to= repository |
+| =--mirror-back=          | Push mirror from the new repository to the source                  |
+| =--mirror-to URL=        | Push mirror from the new repository to this URL (repeatable)       |
+| =--mirror-branches LIST= | Restrict those mirrors to these branches (see =mirror=)            |
+
+The owner follows the rules of =create=. An owner is taken as an organization or group unless it equals =GITCTL_USER=, which also holds for the default from the source URL. On GitLab the namespace is looked up first, as for =create=. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, or none for your own account, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
+
+=--mirror-back= signs in to the source with the owner in the source URL and the source forge's token variable (=GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=). A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status.
+
 ** List Options
 | Option             | Description                        |
 |--------------------+------------------------------------|
@@ -236,6 +253,7 @@ gitctl repo list                            # List your repositories
 gitctl repo get                             # View current repo details
 gitctl repo create myproject --private      # Create a private repo
 gitctl repo create acme/tools --clone       # Create in an organization, clone it
+gitctl repo migrate https://github.com/me/tools --to forgejo --owner acme  # Into an organization
 gitctl repo fork user/project               # Fork a repository
 gitctl repo clone user/project              # Clone a repository
 gitctl repo get user/project                # View another repository

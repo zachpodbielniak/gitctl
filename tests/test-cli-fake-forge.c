@@ -88,6 +88,7 @@ handle(
 	           fx->create_reply != NULL &&
 	           (g_strcmp0(path, "/api/v1/user/repos") == 0 ||
 	            g_strcmp0(path, "/api/v1/orgs/acme/repos") == 0 ||
+	            g_strcmp0(path, "/api/v1/orgs/src/repos") == 0 ||
 	            g_strcmp0(path, "/api/v1/projects") == 0)) {
 		status = SOUP_STATUS_CREATED;
 		body = fx->create_reply;
@@ -1548,6 +1549,132 @@ static const NamespaceCase gitlab_create_cases[] = {
 	    "/api/v1/projects\n", NULL }, 0 }
 };
 
+#define SRC_URL "https://git.fake.test/src/tools"
+
+/* with every step after the create: visibility, back and to */
+#define MIGRATE_ALL(forge) \
+	"--verbose", "repo", "migrate", SRC_URL, "--to=" forge, "--private", \
+	"--mirror-back", "--mirror-to=https://127.0.0.1/dst/copy.git"
+
+static const NamespaceCase repo_migrate_cases[] = {
+	{ "owner", NULL, NULL, "{\"full_name\":\"acme/tools\"}", NULL, NULL,
+	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "PATCH /api/v1/repos/acme/tools\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n"
+	  "POST /api/v1/orgs/dst/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
+	  /* the mirror back is still the source's URL and user */
+	  { "push_mirrors {\"remote_address\":\"" SRC_URL "\","
+	    "\"remote_username\":\"src\",", NULL },
+	  { NULL }, 0 },
+	{ "source-owner", NULL, NULL, "{\"full_name\":\"src/tools\"}",
+	  NULL, NULL,
+	  { MIGRATE_ALL("forgejo"), NULL },
+	  "POST /api/v1/orgs/src/repos\n"
+	  "PATCH /api/v1/repos/src/tools\n"
+	  "POST /api/v1/repos/src/tools/push_mirrors\n"
+	  "POST /api/v1/orgs/dst/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n"
+	  "POST /api/v1/repos/src/tools/push_mirrors\n", { NULL },
+	  { NULL }, 0 },
+	{ "owner-is-user", NULL, "me", "{\"full_name\":\"me/tools\"}",
+	  NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=me",
+	    "--private", "--mirror-back", NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/me/tools\n"
+	  "POST /api/v1/repos/me/tools/push_mirrors\n", { NULL },
+	  { NULL }, 0 },
+	{ "source-owner-is-user", NULL, "src",
+	  "{\"full_name\":\"src/tools\"}", NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--private", NULL },
+	  "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/src/tools\n", { NULL },
+	  { NULL }, 0 },
+	/* the forge may change the name */
+	{ "renamed", NULL, NULL, "{\"full_name\":\"acme/my-tools\"}",
+	  NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=acme",
+	    "--name=my tools", "--private", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "PATCH /api/v1/repos/acme/my-tools\n", { NULL },
+	  { NULL }, 0 },
+	{ "response-other-owner", NULL, "acme",
+	  "{\"full_name\":\"me/tools\"}", NULL, NULL,
+	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
+	  "POST /api/v1/user/repos\n", { NULL },
+	  { "WAS created, but as 'me/tools' and not under 'acme'. Not done: "
+	    "visibility, mirror back, push mirrors, clone and push", NULL },
+	  1 },
+	{ "response-no-owner", NULL, "me", "{\"id\":1}", NULL, NULL,
+	  { MIGRATE_ALL("forgejo"), "--owner=me", NULL },
+	  "POST /api/v1/user/repos\n", { NULL },
+	  { "repository 'tools' WAS created, but the response does not say "
+	    "under which owner. Not done: visibility, ", NULL }, 1 },
+	/* the request itself was addressed to acme */
+	{ "response-no-owner-organization", NULL, NULL, "{\"id\":1}",
+	  NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=acme",
+	    "--private", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "PATCH /api/v1/repos/acme/tools\n", { NULL },
+	  { NULL }, 0 },
+	{ "create-refused", NULL, NULL, NULL, NULL, NULL,
+	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
+	  "POST /api/v1/orgs/acme/repos\n", { NULL },
+	  { "error: ", "note: 'acme' was taken as an organization or group. "
+	    "For your own account set GITCTL_USER to it", NULL }, 1 },
+	{ "mirror-back-refused", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\"}", NULL, "/push_mirrors",
+	  { "--verbose", "repo", "migrate", SRC_URL, "--to=forgejo",
+	    "--owner=acme", "--mirror-back", NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n", { NULL },
+	  { "warning: push mirror setup failed for " SRC_URL
+	    ": {\"message\":\"refused by the test\"}", NULL }, 0 },
+	{ "gitlab-owner", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"group/sub/tools\"}", GROUP_SUB, NULL,
+	  { "--verbose", "repo", "migrate", SRC_URL, "--to=gitlab",
+	    "--owner=group/sub", "--private", "--mirror-back",
+	    MIRROR_TO_GROUP, NULL },
+	  "GET /api/v1/namespaces/group/sub\n"
+	  "POST /api/v1/projects\n"
+	  "PUT /api/v1/projects/group/sub/tools\n"
+	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n"
+	  "GET /api/v1/namespaces/group/sub\n"
+	  "POST /api/v1/projects\n"
+	  "PUT /api/v1/projects/group/sub/copy\n"
+	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n",
+	  { "POST /api/v1/projects {\"name\":\"tools\",\"namespace_id\":42,",
+	    "POST /api/v1/projects {\"name\":\"copy\",\"namespace_id\":42,",
+	    "remote_mirrors {\"url\":\"" SRC_URL "\",", NULL },
+	  { NULL }, 0 },
+	{ "gitlab-source-owner", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"src/tools\"}",
+	  "{\"id\":7,\"full_path\":\"src\"}", NULL,
+	  { "repo", "migrate", SRC_URL, "--to=gitlab", "--private",
+	    "--mirror-back", NULL },
+	  "GET /api/v1/namespaces/src\n"
+	  "POST /api/v1/projects\n"
+	  "PUT /api/v1/projects/src/tools\n"
+	  "POST /api/v1/projects/src/tools/remote_mirrors\n",
+	  { "\"namespace_id\":7,", NULL }, { NULL }, 0 },
+	{ "gitlab-unknown-group", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"nogroup/tools\"}", NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=gitlab", "--owner=nogroup",
+	    "--private", "--mirror-back", NULL },
+	  "GET /api/v1/namespaces/nogroup\n", { NULL },
+	  { "error: could not look up the GitLab namespace 'nogroup'",
+	    NULL }, 1 },
+	{ "dry-run", NULL, NULL, NULL, NULL, NULL,
+	  { "-n", MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
+	  "", { NULL },
+	  { "/orgs/acme/repos\n", "/repos/acme/tools\n",
+	    "/repos/acme/tools/push_mirrors\n", NULL }, 0 }
+};
+
 static void
 namespace_setup(Fixture *fx, gconstpointer data)
 {
@@ -1582,6 +1709,10 @@ test_namespace_case(Fixture *fx, gconstpointer data)
 	}
 	g_assert_cmpint(fx->status, ==, c->status);
 	g_assert_null(strstr(fx->err, "lightsite"));
+
+	/* neither a refused request nor a dry run configures anything */
+	if (c->refuse != NULL || c->requests[0] == '\0')
+		g_assert_null(strstr(fx->err, "configured"));
 }
 
 static void
@@ -1769,6 +1900,8 @@ main(
 	add_repo_target_tests();
 	add_namespace_tests("/cli/gitlab-create/", gitlab_create_cases,
 		G_N_ELEMENTS(gitlab_create_cases));
+	add_namespace_tests("/cli/repo-migrate/", repo_migrate_cases,
+		G_N_ELEMENTS(repo_migrate_cases));
 
 	return g_test_run();
 }
