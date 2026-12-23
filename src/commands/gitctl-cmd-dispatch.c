@@ -10,6 +10,7 @@
 #define GCTL_COMPILATION
 
 #include "commands/gitctl-cmd-common-private.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
@@ -287,10 +288,7 @@ gctl_cmd_host_has_address(
 	    gctl_config_host_has_api_url(config, forge_type, host))
 		return TRUE;
 
-	return gctl_same_host(host, gctl_config_get_default_host(
-	           config, forge_type)) ||
-	       gctl_same_host(host, gctl_config_get_ssh_host(
-	           config, forge_type));
+	return gctl_config_api_url_is_of_host(config, forge_type, host);
 }
 
 /*
@@ -694,7 +692,8 @@ gctl_cmd_prepare_mirror_destination(
 	if (!gctl_cmd_host_has_address(
 	        gctl_app_get_config(app), forge_type, host))
 		no_address = g_strdup_printf("the host has no api_url, and "
-			"forges.%s.api_url is the address of the default_host",
+			"forges.%s.api_url is the address of the configured "
+			"default_host",
 			forge_name);
 	else
 		no_address = check_url_port(app, forge_type, url, host);

@@ -800,8 +800,8 @@ gctl_cmd_parse_mirror_url(
  * @host: the host of a URL
  *
  * Whether the config gives a request for @host an address of @host.
- * The forge-level `api_url` is the default_host's server (and its
- * ssh_host's).  gctl_config_get_api_url_for_host() gives it to every
+ * The forge-level `api_url` is the server of the configured default_host
+ * (and its ssh_host), also if GITCTL_HOST_* names another host.  gctl_config_get_api_url_for_host() gives it to every
  * other host of the forge too, but that server's "acme" is not the one
  * the URL names (VENTURE #947, #959).
  *

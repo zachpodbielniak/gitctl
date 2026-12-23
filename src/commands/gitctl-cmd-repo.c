@@ -319,7 +319,8 @@ repo_list_select_url(
 
 		key = gctl_forge_type_to_string(forge_type);
 		g_printerr("error: host '%s' has no api_url, and forges.%s."
-		           "api_url is the address of the default_host. Set "
+		           "api_url is the address of the configured default_host. "
+		           "Set "
 		           "api_url on the entry of '%s' under forges.%s.hosts\n",
 		           host, key, host, key);
 		return FALSE;

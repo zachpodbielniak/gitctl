@@ -4401,10 +4401,11 @@ vis_setup(Fixture *fx, gconstpointer data)
 
 /* no message may hold a credential, and no test may stop on a warning */
 static void
-vis_run(Fixture *fx, const gchar * const *args)
-{
-	const gchar *env[] = VIS_ENV;
-
+vis_run_env(
+	Fixture             *fx,
+	const gchar * const *args,
+	const gchar * const *env
+){
 	fx->env = env;
 	run_gitctl_without_token(fx, args);
 	fx->env = NULL;
@@ -4413,6 +4414,14 @@ vis_run(Fixture *fx, const gchar * const *args)
 	g_assert_null(strstr(fx->err, TARGET_SECRET));
 	g_assert_null(strstr(fx->err, "CRITICAL"));
 	g_assert_null(strstr(fx->err, "WARNING"));
+}
+
+static void
+vis_run(Fixture *fx, const gchar * const *args)
+{
+	const gchar *env[] = VIS_ENV;
+
+	vis_run_env(fx, args, env);
 }
 
 static void
@@ -4914,7 +4923,7 @@ static const VisCase vis_cases[] = {
 typedef struct {
 	const gchar *name;
 	const gchar *hosts;		/* more entries under hosts: */
-	const gchar *args[12];
+	const gchar *args[12];		/* the first may be NAME=value */
 	gboolean source_public;
 	const gchar *a;			/* what A was asked, exactly */
 	const gchar *b;
@@ -4988,7 +4997,8 @@ two_handle(
 	body = (name != NULL && status < 300)
 		? g_strdup_printf("{\"full_name\":\"%s\",\"private\":%s}", name,
 		      (const gchar *)g_hash_table_lookup(two->repos[i], name))
-		: g_strdup("{}");
+		: g_strdup(g_str_has_suffix(path, "/users/acme/repos")
+		           ? "[]" : "{}");
 	soup_server_message_set_status(msg, status, NULL);
 	soup_server_message_set_response(msg, "application/json",
 		SOUP_MEMORY_COPY, body, strlen(body));
@@ -5014,6 +5024,7 @@ static void
 two_setup(TwoFixture *two, gconstpointer data)
 {
 	const TwoCase *c = data;
+	const gchar *ssh_host;
 	g_autoptr(GError) err = NULL;
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *yaml = NULL;
@@ -5045,6 +5056,9 @@ two_setup(TwoFixture *two, gconstpointer data)
 	g_hash_table_insert(two->repos[0], g_strdup("me/x"),
 		g_strdup(c->source_public ? "false" : "true"));
 
+	/* origin's host is the ssh_host, unless the row lists it as a host */
+	ssh_host = strstr(c->hosts, "fake-ssh-alias") != NULL
+		? "" : "    ssh_host: fake-ssh-alias\n";
 	yaml = g_strdup_printf(
 		"forges:\n"
 		"  forgejo:\n"
@@ -5052,8 +5066,9 @@ two_setup(TwoFixture *two, gconstpointer data)
 		"      - git.fake.test\n"
 		"%s"
 		"    default_host: git.fake.test\n"
-		"    ssh_host: fake-ssh-alias\n"
-		"    api_url: \"http://127.0.0.1:@A@/api\"\n", c->hosts);
+		"%s"
+		"    api_url: \"http://127.0.0.1:@A@/api\"\n", c->hosts,
+		ssh_host);
 	text = two_expand(two, yaml);
 	path = g_build_filename(two->fx.tmpdir, "xdg", "gitctl",
 		"config.yaml", NULL);
@@ -5076,6 +5091,7 @@ two_teardown(TwoFixture *two, gconstpointer data)
 static void
 test_two_servers(TwoFixture *two, gconstpointer data)
 {
+	const gchar *env[] = { "FORGEJO_TOKEN=" SHARED, NULL, NULL };
 	const TwoCase *c = data;
 	g_auto(GStrv) args = NULL;
 	guint i;
@@ -5083,7 +5099,10 @@ test_two_servers(TwoFixture *two, gconstpointer data)
 	args = g_new0(gchar *, G_N_ELEMENTS(c->args) + 1);
 	for (i = 0; c->args[i] != NULL; i++)
 		args[i] = two_expand(two, c->args[i]);
-	vis_run(&two->fx, (const gchar * const *)args);
+	i = strchr(args[0], '=') != NULL ? 1 : 0;
+	if (i == 1)
+		env[1] = args[0];
+	vis_run_env(&two->fx, (const gchar * const *)args + i, env);
 
 	g_assert_cmpstr(two->seen[0]->str, ==, c->a);
 	g_assert_cmpstr(two->seen[1]->str, ==, c->b);
@@ -5105,6 +5124,9 @@ test_two_servers(TwoFixture *two, gconstpointer data)
 	"      - { host: " host ", token: " OWN ", api_url: \"" api "\" }\n"
 #define ON_B HOST_ON("127.0.0.1", "http://127.0.0.1:@B@/api")
 #define TWO_ADD(...) { "-R", "me/x", "mirror", "add", __VA_ARGS__, NULL }
+#define OVERRIDE "GITCTL_HOST_FORGEJO=dest.fake.test"
+#define OVERRIDE_ADD(...) { OVERRIDE, "-R", "me/x", "mirror", "add", \
+	__VA_ARGS__, NULL }
 #define X_URL "https://dest.fake.test/me/x.git"
 #define X_GET "GET /api/repos/me/x\n"
 #define X_MIRROR "POST /api/repos/me/x/push_mirrors\n"
@@ -5166,6 +5188,50 @@ static const TwoCase two_cases[] = {
 	{ "address/ssh-host", PLAIN_HOST, TWO_ADD("--private", "--url",
 	  "git@fake-ssh-alias:me/copy.git"), FALSE,
 	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
+
+	/* GITCTL_HOST_FORGEJO=dest.fake.test does not move the api_url */
+	{ "override/private", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
+	  X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	{ "override/public", PLAIN_HOST, OVERRIDE_ADD("--public", "--url", X_URL),
+	  FALSE, "", "", NO_ADDRESS, 1 },
+	{ "override/match", PLAIN_HOST, OVERRIDE_ADD("--url", X_URL), FALSE,
+	  X_GET, "", NO_ADDRESS, 1 },
+	{ "override/not-in-hosts", "", OVERRIDE_ADD("--public", "--url", X_URL),
+	  TRUE, X_MIRROR, "", { NULL }, 0 },
+	{ "override/create-private", PLAIN_HOST, { OVERRIDE, "repo",
+	  "create", "me/y",
+	  "--private", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
+	  NO_ADDRESS, 1 },
+	{ "override/create-public", PLAIN_HOST, { OVERRIDE, "repo",
+	  "create", "me/y",
+	  "--public", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
+	  NO_ADDRESS, 1 },
+	/* without an ssh_host in the config, its getter has the override */
+	{ "override/no-ssh-host", PLAIN_HOST "      - fake-ssh-alias\n",
+	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	{ "override/default-host", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
+	  "https://git.fake.test/me/copy.git"), FALSE,
+	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
+	{ "override/ssh-host", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
+	  "git@fake-ssh-alias:me/copy.git"), FALSE,
+	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
+	{ "override/list", PLAIN_HOST, { OVERRIDE, "repo",
+	  "list",
+	  "https://dest.fake.test/acme", NULL }, FALSE, "", "",
+	  { "error: host 'dest.fake.test' has no api_url, and forges.forgejo."
+	    "api_url is the address of the configured default_host", NULL },
+	  1 },
+	{ "override/list-default-host", PLAIN_HOST, { OVERRIDE, "repo",
+	  "list",
+	  "https://git.fake.test/acme", NULL }, FALSE,
+	  "GET /api/users/acme/repos\n", "", { NULL }, 0 },
+	{ "override/list-ssh-host", PLAIN_HOST, { OVERRIDE, "repo",
+	  "list",
+	  "https://fake-ssh-alias/acme", NULL }, FALSE,
+	  "GET /api/users/acme/repos\n", "", { NULL }, 0 },
+	{ "address/list-ssh-host", PLAIN_HOST, { "repo", "list",
+	  "https://fake-ssh-alias/acme", NULL }, FALSE,
+	  "GET /api/users/acme/repos\n", "", { NULL }, 0 },
 
 	/* a port that is not the API's may be another server */
 	{ "port/other", HOST_ON("127.0.0.1", "http://127.0.0.1:@A@/api"),

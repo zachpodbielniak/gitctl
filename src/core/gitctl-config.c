@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
@@ -902,6 +903,24 @@ gctl_config_host_has_api_url(
 
 	entry = find_host_entry(self, forge_type, host);
 	return entry != NULL && entry->api_url != NULL;
+}
+
+gboolean
+gctl_config_api_url_is_of_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	const gchar *key;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
+
+	/* the getters of both hosts would put GITCTL_HOST_* first */
+	key = forge_type_key(forge_type);
+	return gctl_same_host(host, (const gchar *)g_hash_table_lookup(
+	           self->default_hosts, key)) ||
+	       gctl_same_host(host, (const gchar *)g_hash_table_lookup(
+	           self->ssh_hosts, key));
 }
 
 const gchar *

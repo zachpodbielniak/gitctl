@@ -1,0 +1,45 @@
+/*
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/*
+ * gitctl-config-private.h - What the commands ask of the config
+ *
+ * This header is NOT part of the public API.
+ */
+
+#ifndef GCTL_CONFIG_PRIVATE_H
+#define GCTL_CONFIG_PRIVATE_H
+
+#include <glib.h>
+
+#include "gitctl-enums.h"
+#include "gitctl-types.h"
+
+G_BEGIN_DECLS
+
+/*
+ * gctl_config_api_url_is_of_host:
+ * @self: a #GctlConfig
+ * @forge_type: a forge
+ * @host: (nullable): a hostname
+ *
+ * Whether the forge-level `api_url` of @forge_type is the address of
+ * @host.  It belongs to the configured default_host, and to an ssh_host
+ * that the config sets, which is another name for it.  GITCTL_HOST_*
+ * does not count: it chooses another host, but it does not move the
+ * `api_url` there (VENTURE #959).
+ *
+ * Returns: %TRUE if so, also if there is no forge-level `api_url`
+ */
+gboolean
+gctl_config_api_url_is_of_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+G_END_DECLS
+
+#endif /* GCTL_CONFIG_PRIVATE_H */
