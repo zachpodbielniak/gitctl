@@ -808,8 +808,9 @@ gctl_cmd_repo_context_new(
  * ([user@]host:owner/repo) say that.  Everything else is refused: a path,
  * a file:// or git:// URL and a remote helper (ext::...), but also a
  * path that a server can read as another repository, with ".." or a
- * percent-encoded character in it, a query or fragment, and a '[' or ']'
- * before the last '@' or in the owner or repository name.
+ * percent-encoded character in it, a query or fragment, a '[' or ']'
+ * before the last '@', and any of "[]@:?#" in the owner or repository
+ * name: http:/USER:PASSWORD@HOST/REPO would have a password there.
  *
  * Returns: %FALSE, with nothing set, if @url names no such repository
  */
@@ -1006,7 +1007,8 @@ gctl_cmd_check_mirror_password(
  *
  * It is none as well, with a note that says why, if @url is not the
  * server the config knows @host as: another port than that of its API,
- * or http where the API is not (VENTURE #953).
+ * or http where the API is not (VENTURE #953).  An http URL without a
+ * port is on port 80.
  *
  * Returns: %FALSE after printing the error if the token is for @url and
  *     cannot be used

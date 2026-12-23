@@ -261,8 +261,16 @@ gctl_cmd_parse_mirror_url(
 	    host[0] == '\0')
 		return FALSE;
 
-	/* and also behind the last '@', which can be in the path */
-	if (strpbrk(owner, "[]") != NULL || strpbrk(repo, "[]") != NULL)
+	/*
+	 * No forge has one of these characters in a name.  Brackets can be
+	 * behind the last '@' as well, which can be in the path.  With a
+	 * slash missing, as in http:/USER:PASSWORD@HOST/REPO, git and gitctl
+	 * read the scp form: "http" is the host and the password a part of
+	 * the owner, or of the name.
+	 */
+	if (strpbrk(host, "@?#") != NULL ||
+	    strpbrk(owner, "[]@:?#") != NULL ||
+	    strpbrk(repo, "[]@:?#") != NULL)
 		return FALSE;
 
 	*out_host = (gchar *)g_steal_pointer(&host);
@@ -296,6 +304,19 @@ default_port(GUri *uri)
 {
 	return g_ascii_strcasecmp(g_uri_get_scheme(uri), "https") == 0
 		? 443 : 80;
+}
+
+/*
+ * uri_port:
+ * @uri: an http or https URL
+ *
+ * Returns: the port that @uri goes to
+ */
+static gint
+uri_port(GUri *uri)
+{
+	return g_uri_get_port(uri) > 0 ? g_uri_get_port(uri)
+	                               : default_port(uri);
 }
 
 /*
@@ -359,8 +380,7 @@ check_url_port(
 
 	api = api_uri_of_host(app, forge_type, host);
 	if (api != NULL && gctl_same_host(g_uri_get_host(api), host) &&
-	    (g_uri_get_port(api) > 0 ? g_uri_get_port(api)
-	                             : default_port(api)) == port)
+	    uri_port(api) == port)
 		return NULL;
 
 	return g_strdup_printf("the URL has port %d, but the API address of "
@@ -381,7 +401,8 @@ check_url_port(
  * server: https without a port of its own, or else on the port of the
  * API.  Over http anybody on the way can read it, so there the API has to
  * be http on the same host as well: then the token goes that way already
- * (VENTURE #953).  The ssh URLs do not use it.
+ * (VENTURE #953).  Without a port that is port 80, and the API has to be
+ * there too.  The ssh URLs do not use it.
  *
  * Returns: (transfer full) (nullable): why the token is not for @url, or
  *     %NULL if it is
@@ -420,6 +441,15 @@ check_password_url(
 			return g_strdup("the URL is http, which sends a "
 				"password in clear text, and the config has "
 				"no http API address on that host");
+		/* check_url_port() has nothing to say about port 80 */
+		if ((g_uri_get_port(uri) < 0 ||
+		     g_uri_get_port(uri) == default_port(uri)) &&
+		    uri_port(api) != default_port(uri))
+			return g_strdup_printf("the URL is http on port %d, "
+				"but the API address of that host is on port "
+				"%d, so it may be another server's, and http "
+				"sends a password in clear text",
+				default_port(uri), uri_port(api));
 	} else if (!has_address && g_uri_get_port(uri) >= 0 &&
 	           g_uri_get_port(uri) != default_port(uri)) {
 		return g_strdup_printf("the URL has port %d, and the config "

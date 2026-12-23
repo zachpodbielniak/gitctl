@@ -423,7 +423,7 @@ Three kinds of =--url=, =--mirror-to= and =repo migrate= source name a repositor
 - =ssh://git@HOST/OWNER/REPO.git=, with or without a port
 - =git@HOST:OWNER/REPO.git=, with or without the user; there is no =/= before the first =:=
 
-Everything else cannot be checked: a local path, =file://=, =git://=, a remote helper such as =ext::=, and a URL that a server could read as another repository, because its path has =..= or a percent-encoded character or because it has a query or a fragment. The same goes for a =[= or =]= before the last =@= or in the owner or repository name, where git may take what is in the brackets for the host. An =ssh://= URL must not have a percent-encoded character at all. =mirror add= adds such a mirror only with =--no-create-repo= or if the destination does not have to be private. =repo create= and =repo migrate= never add it; that is an error with =--private=, else a warning.
+Everything else cannot be checked: a local path, =file://=, =git://=, a remote helper such as =ext::=, and a URL that a server could read as another repository, because its path has =..= or a percent-encoded character or because it has a query or a fragment. The same goes for a =[= or =]= before the last =@= or in the owner or repository name, where git may take what is in the brackets for the host. The owner and the repository name cannot have a =@=, =:=, =?= or =#= either: with a slash missing, =http:/USER:PASSWORD@HOST/REPO= has the form of the third kind, with the password in the owner. An =ssh://= URL must not have a percent-encoded character at all. =mirror add= adds such a mirror only with =--no-create-repo= or if the destination does not have to be private. =repo create= and =repo migrate= never add it; that is an error with =--private=, else a warning.
 
 ** Token
 The source forge signs in to the remote with this password, for =mirror add= as well as for =--mirror-to= and =--mirror-back= of =repo=:
@@ -439,11 +439,11 @@ A token of 2. or 3. is given to the URL only if the URL is the server that the c
 |-----------------------------------+----------------------------------------------------------------|
 | =https://HOST/=, also with =:443= | always                                                         |
 | =https://HOST:PORT/=              | the =api_url= of the host is on =HOST= and that port           |
-| =http://HOST/=, also with =:80=   | the =api_url= of the host is =http= on =HOST=, on any port     |
+| =http://HOST/=, also with =:80=   | the =api_url= of the host is =http= on =HOST= and on port 80   |
 | =http://HOST:PORT/=               | the =api_url= of the host is =http= on =HOST= and on that port |
 | =ssh://=, =git@HOST:=             | always, but git does not use it                                |
 
-The =api_url= of a host is the one of its own entry, the one of the forge if the host is its =default_host=, or else =https= on the host itself. The =api_url= of another host does not count. If the token is not for the URL, or the URL has a backslash in it, the mirror is added without a password, as for a host without a token. A note on stderr says why: another port may be another server, and =http= sends the password in clear text. A token on the command line is sent to any URL; after =--mirror-back=, which takes none, use =mirror add --token=.
+The =api_url= of a host is the one of its own entry, the one of the forge if the host is its =default_host=, or else =https= on the host itself. The =api_url= of another host does not count. If the token is not for the URL, or the URL has a backslash in it, the mirror is added without a password, as for a host without a token. A note on stderr says why: another port may be another server, and =http= sends the password in clear text. A URL without a port is on port 80 for =http=, so an =api_url= such as =http://HOST:3000= gives no token to =http://HOST/=: write the port in the mirror's URL. A token on the command line is sent to any URL; after =--mirror-back=, which takes none, use =mirror add --token=.
 
 The token is looked up by the name of the host only. An entry =HOST:PORT= under =hosts= is not one for a mirror URL with that port; give =HOST= an =api_url= with the port instead.
 
