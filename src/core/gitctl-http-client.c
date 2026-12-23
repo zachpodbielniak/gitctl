@@ -393,7 +393,7 @@ effective_port(GUri *uri)
 	gint port;
 
 	port = g_uri_get_port(uri);
-	if (port > 0)
+	if (port >= 0)
 		return port;
 	return g_strcmp0(g_uri_get_scheme(uri), "http") == 0 ? 80 : 443;
 }
@@ -445,6 +445,7 @@ same_origin(
  *
  * The host ends up in messages, and GUri has already decoded it, so
  * nothing is accepted that cannot stand in a hostname or IP address.
+ * "a%3ab" is "a:b" by now: only an IPv6 address may have a colon.
  *
  * Returns: (transfer full) (nullable): the target, or %NULL if it is
  *     not a usable http or https address
@@ -475,6 +476,8 @@ parse_target(
 		if (!g_ascii_isalnum(*c) && strchr("-._:", *c) == NULL)
 			return NULL;
 	}
+	if (strchr(host, ':') != NULL && !g_hostname_is_ip_address(host))
+		return NULL;
 
 	return (GUri *)g_steal_pointer(&target);
 }
@@ -646,29 +649,18 @@ gctl_http_client_hop_takes_token(
 }
 
 /*
- * without_foreign_user_info:
+ * without_user_info:
  * @uri: the target of a redirect
- * @origin: the address of the original request
- * @keeps: whether the target may have the original request's credentials
  *
- * User info is a credential as well, libsoup answers a 401 with it.  So
- * the target only keeps what the original request had, which is what a
- * relative Location inherits.
+ * User info is a credential as well, libsoup answers a 401 with it.  The
+ * token rule cannot be asked about it, since the original request may
+ * have no token, so no redirect takes it along.
  *
- * Returns: (transfer full): the address to send the request to
+ * Returns: (transfer full): @uri without its user info
  */
 static GUri *
-without_foreign_user_info(
-	GUri     *uri,
-	GUri     *origin,
-	gboolean  keeps
-){
-	if (g_uri_get_userinfo(uri) == NULL ||
-	    (keeps && same_origin(uri, origin) &&
-	     g_strcmp0(g_uri_get_userinfo(uri),
-	               g_uri_get_userinfo(origin)) == 0))
-		return g_uri_ref(uri);
-
+without_user_info(GUri *uri)
+{
 	return g_uri_build(g_uri_get_flags(uri), g_uri_get_scheme(uri),
 		NULL, g_uri_get_host(uri), g_uri_get_port(uri),
 		g_uri_get_path(uri), g_uri_get_query(uri), NULL);
@@ -680,8 +672,9 @@ without_foreign_user_info(
  * @method: the HTTP method
  * @body: (nullable): the JSON body
  *
- * Returns: (transfer full): a message without a token, whose redirects
- *     libsoup leaves to gctl_http_client_send()
+ * Returns: (transfer full) (nullable): a message without a token, whose
+ *     redirects libsoup leaves to gctl_http_client_send(), or %NULL if
+ *     libsoup does not take @uri
  */
 static SoupMessage *
 new_message(
@@ -692,6 +685,9 @@ new_message(
 	g_autoptr(SoupMessage) msg = NULL;
 
 	msg = soup_message_new_from_uri(method, uri);
+	if (msg == NULL)
+		return NULL;
+
 	soup_message_add_flags(msg, SOUP_MESSAGE_NO_REDIRECT);
 	soup_message_headers_replace(
 		soup_message_get_request_headers(msg),
@@ -723,7 +719,9 @@ new_message(
  *
  * Sends @request and follows the redirects.  Each hop is a new message,
  * so it has only the headers put on it here.  Once a hop did not take
- * the token, no later one gets it, also not the first server.
+ * the token, no later one gets it, also not the first server.  User info
+ * in the request's own URL is for the first request only, and so is what
+ * libsoup remembers of it.
  *
  * Returns: (transfer full) (nullable): the body of the last answer
  */
@@ -737,8 +735,9 @@ send_following(
 	gchar                 **out_without_token,
 	GError                **error
 ){
-	g_autoptr(GUri) first = NULL;
+	g_autoptr(SoupMessage) usable = NULL;
 	g_autoptr(GUri) current = NULL;
+	const gchar *url;
 	const gchar *method;
 	const gchar *body;
 	gboolean keeps;
@@ -749,15 +748,22 @@ send_following(
 	keeps = TRUE;
 	*out_without_token = NULL;
 
-	first = g_uri_parse(gctl_http_request_get_url(request),
-		SOUP_HTTP_URI_FLAGS, NULL);
-	if (first == NULL || g_uri_get_host(first) == NULL) {
+	/*
+	 * soup_message_new() says whether libsoup takes the address, and
+	 * soup_message_new_from_uri() only warns if it does not.  The URL
+	 * may have a password, so the message does not show it.
+	 */
+	url = gctl_http_request_get_url(request);
+	usable = soup_message_new(method, url);
+	if (usable != NULL)
+		current = g_uri_parse(url, SOUP_HTTP_URI_FLAGS, NULL);
+	if (current == NULL) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
-			"Invalid HTTP request URL: %s",
-			gctl_http_request_get_url(request));
+			"Invalid HTTP request URL: not a usable http or https "
+			"address. Check api_url under forges.%s in the config",
+			gctl_forge_type_to_string(forge_type));
 		return NULL;
 	}
-	current = g_uri_ref(first);
 
 	for (n_redirects = 0; ; n_redirects++) {
 		g_autoptr(SoupMessage) msg = NULL;
@@ -768,9 +774,17 @@ send_following(
 		GctlHttpHop hop;
 
 		msg = new_message(current, method, body);
+		if (msg == NULL) {
+			g_autofree gchar *refused = NULL;
+
+			refused = gctl_http_uri_origin(current);
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"cannot send a request to %s", refused);
+			return NULL;
+		}
 		if (keeps)
 			apply_auth(msg, forge_type, token);
-		else
+		if (n_redirects > 0)
 			soup_message_add_flags(
 				msg, SOUP_MESSAGE_DO_NOT_USE_AUTH_CACHE);
 
@@ -807,7 +821,7 @@ send_following(
 			return NULL;
 		}
 
-		/* without a token there may still be user info */
+		/* without a token this only decides what is said at the end */
 		keeps = keeps && (token != NULL
 			? gctl_http_client_hop_takes_token(self, forge_type,
 				gctl_http_request_get_host(request),
@@ -817,7 +831,7 @@ send_following(
 		if (!hop.keep_body)
 			body = NULL;
 		g_uri_unref(current);
-		current = without_foreign_user_info(target, first, keeps);
+		current = without_user_info(target);
 
 		if (self->verbose)
 			g_printerr("[http] redirect (HTTP %u): %s %s, auth: %s\n",

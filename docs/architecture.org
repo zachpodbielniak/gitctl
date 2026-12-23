@@ -381,8 +381,13 @@ A redirect does not take a credential to another server.  Every hop is
 asked the question above again, with its own address: it gets the token
 of the original request if that token belongs there, else none, and never
 a different one.  Once a hop got none, no later hop gets it either, also
-not one back on the first server.  User info in a redirect target is not
-used.
+not one back on the first server.
+
+User info (=https://user:password@host/=) is dropped on every redirect,
+also on one that keeps the token: neither the =api_url='s own nor the
+target's is used.  The rule for a token cannot be asked about it.  So
+behind a proxy that asks for a password in the =api_url=, a redirect ends
+with the proxy's 401.
 
 | Redirect to                                          | What happens              |
 |------------------------------------------------------+---------------------------|
