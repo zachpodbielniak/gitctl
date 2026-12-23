@@ -386,6 +386,68 @@ json_bool(
 }
 
 /*
+ * load_object:
+ * @parser: a parser, which owns the result
+ * @response: (nullable): the text of an answer
+ *
+ * Returns: (transfer none) (nullable): the JSON object that @response is
+ */
+static JsonObject *
+load_object(
+	JsonParser  *parser,
+	const gchar *response
+){
+	JsonNode *root;
+
+	if (response == NULL ||
+	    !json_parser_load_from_data(parser, response, -1, NULL))
+		return NULL;
+	root = json_parser_get_root(parser);
+	return (root != NULL && JSON_NODE_HOLDS_OBJECT(root))
+		? json_node_get_object(root) : NULL;
+}
+
+/*
+ * names_other_repo:
+ * @response: (nullable): a repository as the forge answers it
+ * @context: the repository that was asked for
+ *
+ * GitLab has the whole name in "path_with_namespace", the others in
+ * "full_name".  No forge tells names apart by their case.
+ *
+ * Returns: %TRUE if the answer has that member and it is not the name of
+ *     @context; %FALSE if there is none
+ */
+static gboolean
+names_other_repo(
+	const gchar      *response,
+	GctlForgeContext *context
+){
+	g_autoptr(JsonParser) parser = NULL;
+	g_autofree gchar *asked = NULL;
+	JsonObject *obj;
+	JsonNode *node;
+
+	parser = json_parser_new();
+	obj = load_object(parser, response);
+	if (obj == NULL)
+		return FALSE;
+	node = json_object_get_member(obj,
+		gctl_forge_context_get_forge_type(context) ==
+		GCTL_FORGE_TYPE_GITLAB ? "path_with_namespace" : "full_name");
+	if (node == NULL)
+		return FALSE;
+	if (!JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING)
+		return TRUE;
+
+	asked = g_strdup_printf("%s/%s",
+		gctl_forge_context_get_owner(context),
+		gctl_forge_context_get_repo_name(context));
+	return g_ascii_strcasecmp(json_node_get_string(node), asked) != 0;
+}
+
+/*
  * parse_visibility:
  * @response: (nullable): a repository as the forge answers it
  * @forge_type: the forge, for the names of the members
@@ -404,7 +466,6 @@ parse_visibility(
 	GctlForgeType  forge_type
 ){
 	g_autoptr(JsonParser) parser = NULL;
-	JsonNode *root;
 	JsonNode *node;
 	JsonObject *obj;
 	const gchar *text;
@@ -413,13 +474,9 @@ parse_visibility(
 	gboolean has_private;
 
 	parser = json_parser_new();
-	if (response == NULL ||
-	    !json_parser_load_from_data(parser, response, -1, NULL))
+	obj = load_object(parser, response);
+	if (obj == NULL)
 		return GCTL_REPO_VISIBILITY_UNKNOWN;
-	root = json_parser_get_root(parser);
-	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
-		return GCTL_REPO_VISIBILITY_UNKNOWN;
-	obj = json_node_get_object(root);
 	has_private = json_bool(obj, "private", &is_private);
 
 	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
@@ -509,6 +566,12 @@ gctl_cmd_get_repo_visibility(
 	if (*out_reason != NULL)
 		return GCTL_REPO_VISIBILITY_UNKNOWN;
 
+	if (names_other_repo(
+	        gctl_command_result_get_stdout(result), context)) {
+		*out_reason = g_strdup("the answer names another repository");
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	}
+
 	visibility = parse_visibility(
 		gctl_command_result_get_stdout(result),
 		gctl_forge_get_forge_type(forge));
@@ -569,6 +632,8 @@ gctl_cmd_ensure_repo_visibility(
 
 	change_failure = describe_failure(result, &answer, error);
 	if (change_failure == NULL &&
+	    !names_other_repo(gctl_command_result_get_stdout(result),
+	                      context) &&
 	    parse_visibility(gctl_command_result_get_stdout(result),
 	                     forge_type) == wanted)
 		return TRUE;
@@ -669,11 +734,22 @@ gctl_cmd_prepare_mirror_destination(
 		           "%s/%s on %s may already exist, continuing\n",
 		           forge_name, create_failure, owner, repo, host);
 
-	/* only a 201 says that the repository was not there before */
-	if (visibility == GCTL_DEST_VISIBILITY_ANY ||
-	    (visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW &&
-	     answer.status != 201))
+	if (visibility == GCTL_DEST_VISIBILITY_ANY)
 		return TRUE;
+
+	/* only a 201 says that the repository was not there before */
+	if (visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW) {
+		if (answer.status != 201)
+			return TRUE;
+		if (names_other_repo(
+		        gctl_command_result_get_stdout(result), context)) {
+			g_printerr("warning: the forge's answer to the "
+			           "creation of %s/%s on %s names another "
+			           "repository; its visibility was not "
+			           "changed\n", owner, repo, host);
+			return TRUE;
+		}
+	}
 
 	if (gctl_cmd_ensure_repo_visibility(
 	        app, forge, context, want_private, &reason))

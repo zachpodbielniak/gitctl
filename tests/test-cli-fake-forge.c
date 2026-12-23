@@ -4536,6 +4536,13 @@ test_visibility_generated(Fixture *fx, gconstpointer data)
 #define MOVED(status) \
 	"redirects (HTTP " status ") the repository, so it may have been " \
 	"renamed: use its current address"
+/* private, and the name as JSON */
+#define NAMED(name) { 200, V_NONE, "{\"full_name\":" name "," \
+	"\"private\":true,\"visibility\":\"private\"}" }
+#define GITLAB_NAMED(name) { 200, V_NONE, \
+	"{\"path_with_namespace\":\"" name "\",\"visibility\":\"private\"}" }
+#define PUBLIC_NAMED(name) { 200, V_NONE, \
+	"{\"full_name\":\"" name "\",\"private\":false}" }
 #define NOT_CONFIRMED "error: dst/copy on dest.fake.test is not confirmed private"
 
 static const VisCase vis_cases[] = {
@@ -4570,6 +4577,82 @@ static const VisCase vis_cases[] = {
 	  { FOREIGN, V_NONE, NULL }, P, MADE, P, P,
 	  SOURCE_GET DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
 	  { MOVED("302"), NULL }, "error:", 0 },
+
+	/* an answer about another repository, by its name */
+	{ "name/change-other", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, NAMED("\"dst/other\""), PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/change-other-then-get", 0,
+	  ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, NAMED("\"dst/other\""), NAMED("\"dst/copy\""),
+	  DEST_CREATE DEST_CHANGE DEST_GET SOURCE_MIRROR, { NULL },
+	  "error:", 0 },
+	{ "name/get-other", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, NAMED("\"other/copy\""),
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, "(the answer names another repository)", NULL },
+	  NULL, 1 },
+	{ "name/get-number", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, NAMED("7"),
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/get-null", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, NAMED("null"),
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/get-object", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, NAMED("{\"name\":\"dst/copy\"}"),
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/get-empty", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, NAMED("\"\""),
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/case", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, NAMED("\"DST/Copy\""), PUB,
+	  DEST_CREATE DEST_CHANGE SOURCE_MIRROR, { NULL }, "error:", 0 },
+	{ "name/github-other", 2, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, NAMED("\"dst/other\""), NAMED("\"dst/other\""),
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/gitlab-other", 3, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, GITLAB_NAMED("dst/other"), GITLAB_NAMED("dst/other"),
+	  "GET /dest/namespaces/dst\nPOST /dest/projects\n"
+	  "PUT /dest/projects/dst/copy\nGET /dest/projects/dst/copy\n",
+	  { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/gitlab-same", 3, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, GITLAB_NAMED("dst/copy"), PUB,
+	  "GET /dest/namespaces/dst\nPOST /dest/projects\n"
+	  "PUT /dest/projects/dst/copy\n" SOURCE_MIRROR,
+	  { NULL }, "error:", 0 },
+	{ "name/source-other", 0, ADD("--url", VIS_URL),
+	  PUBLIC_NAMED("lightsite/old"), P, EXISTS, PUB, PUB,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  { "warning: could not read the visibility of the source (the answer "
+	    "names another repository)", NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "name/source-same", 0, ADD("--url", VIS_URL),
+	  PUBLIC_NAMED("lightsite/journeys"), P, EXISTS, PUB, PUB,
+	  SOURCE_GET DEST_CREATE SOURCE_MIRROR, { NULL }, "error:", 0 },
+	{ "name/new-other", 0, ADD("--url", VIS_URL),
+	  PUB, P, { 201, V_NONE, "{\"full_name\":\"dst/copy-1\"}" }, PUB, P,
+	  SOURCE_GET DEST_CREATE SOURCE_MIRROR,
+	  { "warning: the forge's answer to the creation of dst/copy on "
+	    "dest.fake.test names another repository", NULL }, "error:", 0 },
+	{ "name/new-number", 0, ADD("--url", VIS_URL),
+	  PUB, P, { 201, V_NONE, "{\"full_name\":7}" }, PUB, P,
+	  SOURCE_GET DEST_CREATE SOURCE_MIRROR,
+	  { "names another repository", NULL }, "error:", 0 },
+	{ "name/new-same", 0, ADD("--url", VIS_URL),
+	  PUB, P, { 201, V_NONE, "{\"full_name\":\"Dst/copy\"}" }, PUB, P,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { NULL }, "warning:", 0 },
+	{ "name/created-other", 0,
+	  { "repo", "create", "tools", "--private", "--mirror-to", VIS_URL,
+	    NULL },
+	  P, NAMED("\"me/other\""), EXISTS, P, P, OWN_CREATE OWN_GET,
+	  { "error: repository 'me/tools' on git.fake.test WAS created, but "
+	    "is not confirmed private", "names another repository", NULL },
+	  NULL, 1 },
+	/* the forge answers me/tools to every create: that name counts */
+	{ "name/created-renamed", 0,
+	  { "repo", "create", "my tools", "--private", NULL },
+	  P, NAMED("\"me/tools\""), EXISTS, P, P, OWN_CREATE,
+	  { NULL }, "error:", 0 },
 
 	/* no redirect is followed, also not within the forge's own API */
 	{ "redirect/change-307", 0, ADD("--private", "--url", VIS_URL),

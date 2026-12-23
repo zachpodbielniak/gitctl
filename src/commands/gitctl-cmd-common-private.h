@@ -836,7 +836,8 @@ typedef enum {
  *     %NULL if it is
  *
  * Asks the forge for the repository.  A redirect is not followed: what
- * it leads to is another repository, or another server.
+ * it leads to is another repository, or another server.  An answer that
+ * names another repository than @context says nothing about it either.
  *
  * Returns: the visibility; unknown in a dry run
  */
