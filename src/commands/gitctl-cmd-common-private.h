@@ -901,9 +901,10 @@ typedef enum {
  *
  * Creates the destination of a push mirror and sees to its visibility.
  * If the config does not say that the API it names for @host is that of
- * @url, there is no request, whatever @visibility is.  A create that fails is a warning, since the repository may exist.  A
- * repository that has to be private and is not confirmed to be is an
- * error; any other visibility that is not reached is a warning.
+ * @url, there is no request, whatever @visibility is.  A create that
+ * fails is a warning, since the repository may exist.  A repository that
+ * has to be private and is not confirmed to be is an error; any other
+ * visibility that is not reached is a warning.
  *
  * Returns: %FALSE, after printing the error, if there must be no mirror
  */

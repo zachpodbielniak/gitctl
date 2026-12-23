@@ -391,6 +391,11 @@ target's is used.  The rule for a token cannot be asked about it.  So
 behind a proxy that asks for a password in the =api_url=, a redirect ends
 with the proxy's 401.
 
+The requests with which =mirror add= and =repo create= / =repo migrate=
+see to the visibility of a repository follow no redirect at all: the
+answer would be about another repository.  See "Visibility" under
+=mirror= in =commands.org=.
+
 A GET without a body:
 
 | Redirect to                                    | What happens              |
