@@ -246,13 +246,21 @@ The owner follows the rules of =create=. An owner is taken as an organization or
 
 =repo list URL= lists the owner named in the URL on the URL's host, whatever checkout it runs in. The host must belong to a forge in the config (=hosts=, =default_host= or =ssh_host=, or a built-in host), in any letter case, and =ssh_host= stands for =default_host=. A host that two forges list is the one listed last, unless =--forge= names the other. A port in the URL is not used: set =api_url= for a forge that is not on the standard port.
 
-The request goes to the =api_url= of that host and follows the same token rule as any other (see "API credentials" in =architecture.org=):
+The request goes to that host only, never to another server of the forge:
+
+- the =api_url= of the host's own =hosts= entry, if it has one;
+- for the =default_host= and its =ssh_host=, the forge-level =forges.<forge>.api_url=;
+- otherwise the host's own =https= address, but only if the forge has no forge-level =api_url=. If it has one, that is the =default_host='s server, and gitctl stops: set =api_url= on the host's entry. (A checkout whose remote is on such a host does use the forge-level =api_url=.)
+
+The host may have letters, digits, =.=, =_= and =-=. An IPv6 address is not supported in the URL.
+
+The token follows the same token rule as any other (see "API credentials" in =architecture.org=):
 
 - the =token= or =token_file= of the host's own =hosts= entry, if it has one;
-- the forge's shared token (=forges.<forge>.token=, =token_file= or the environment) only for the =default_host=, its =ssh_host= and the forge-level =api_url=;
+- the forge's shared token (=forges.<forge>.token=, =token_file= or the environment) only for the =default_host= and its =ssh_host=, or for a host whose own =api_url= is the same address as the forge-level one;
 - otherwise no token and a note, so only public repositories are listed.
 
-A host with its own token but no =api_url=, other than the =default_host=, is an error when the forge has an =api_url=: nothing is sent.
+=ssh_host= is always asked as the =default_host= and with its token, also when the =ssh_host= has an entry with a token of its own.
 
 The owner is taken from the path:
 
@@ -261,8 +269,11 @@ The owner is taken from the path:
 
 These are refused with exit status 1, before any request is sent:
 
-- a URL that cannot be parsed, or without a host;
+- a URL that cannot be parsed, or without a host (the message does not repeat the URL, which may hold a password);
+- a host with any other character than those above, also percent-encoded;
 - a URL without an owner (=https://gitlab.com/=);
+- an owner, or a component of a group path, that is =.= or =..=, also percent-encoded and also for =repo list OWNER=;
+- a host without an =api_url= of its own, other than the =default_host= and its =ssh_host=, when the forge has a forge-level =api_url=;
 - a host that no forge in the config has, unless =--forge= says what it is;
 - a =--forge= (or =GITCTL_FORGE=) that the host does not belong to, when it belongs to another forge.
 

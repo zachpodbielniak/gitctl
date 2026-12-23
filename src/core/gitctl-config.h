@@ -230,6 +230,26 @@ gctl_config_get_api_url_for_host(
 );
 
 /**
+ * gctl_config_host_has_api_url:
+ * @self: a #GctlConfig
+ * @forge_type: a forge
+ * @host: (nullable): a hostname
+ *
+ * Says whether the `hosts` entry of @forge_type for @host has an
+ * `api_url` of its own.  Without one,
+ * gctl_config_get_api_url_for_host() may still give the forge-level
+ * `api_url`, which is the address of the `default_host`.
+ *
+ * Returns: %TRUE if it has
+ */
+gboolean
+gctl_config_host_has_api_url(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
  * gctl_config_get_host_token:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType of @host

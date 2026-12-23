@@ -910,6 +910,24 @@ static const RepoRefusalCase repo_refusal_cases[] = {
 	  "delete repository 'other/thing'" }
 };
 
+/* no password from an argument, and nothing a terminal would obey */
+static void
+assert_output_is_clean(Fixture *fx)
+{
+	const gchar *texts[2];
+	const gchar *p;
+	guint i;
+
+	texts[0] = fx->out;
+	texts[1] = fx->err;
+	for (i = 0; i < G_N_ELEMENTS(texts); i++) {
+		g_assert_null(strstr(texts[i], "SECRET"));
+		for (p = texts[i]; *p != '\0'; p++)
+			g_assert_true(*p == '\n' || *p == '\t' ||
+				!g_ascii_iscntrl(*p));
+	}
+}
+
 static void
 test_repo_verb_refusal(Fixture *fx, gconstpointer data)
 {
@@ -921,6 +939,7 @@ test_repo_verb_refusal(Fixture *fx, gconstpointer data)
 	g_assert_null(fx->seen_method);
 	g_assert_null(fx->seen_path);
 	g_assert_nonnull(strstr(fx->err, c->err_part));
+	assert_output_is_clean(fx);
 }
 
 /* outside a checkout there is no repository to fall back to */
@@ -2894,7 +2913,89 @@ static const CredentialCase repo_list_token_cases[] = {
 	  { "--forge", "gitlab", "repo", "list",
 	    "https://second.fake.test/acme", NULL },
 	  "", { NULL }, FALSE,
-	  { "host 'second.fake.test' is a gitea host", NULL }, 1 }
+	  { "host 'second.fake.test' is a gitea host", NULL }, 1 },
+
+	/* the forge-level api_url is another server than second.fake.test */
+	{ "second-host-needs-api-url",
+	  TWO_HOSTS "    api_url: \"@API@\"\n    token: " SHARED "\n",
+	  { NULL }, GIT_REMOTE, LIST_URL("second.fake.test"),
+	  "", { NULL }, FALSE,
+	  { "'second.fake.test' has no api_url", "Set api_url on the entry",
+	    NULL }, 1 },
+	{ "second-host-needs-api-url-with-forge",
+	  TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV, GIT_REMOTE,
+	  { "-f", "forgejo", "repo", "list", "https://second.fake.test/acme",
+	    NULL },
+	  "", { NULL }, FALSE,
+	  { "'second.fake.test' has no api_url", NULL }, 1 },
+	/* said on the entry, the same address is meant */
+	{ "second-host-same-api-url", SECOND_NO_URL("api_url: \"@API@\""),
+	  FORGEJO_ENV, GIT_REMOTE, LIST_URL("second.fake.test"),
+	  LIST_SENDS(SHARED, TRUE) },
+	{ "unlisted-host-with-forge",
+	  TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "-f", "forgejo", "repo", "list",
+	    "https://third.fake.test/acme", NULL },
+	  "", { NULL }, FALSE,
+	  { "[dry-run] GET https://third.fake.test/api/v1/users/acme/repos",
+	    "auth: none (forge token withheld", NULL }, 0 },
+	/* a checkout's remote on that host still uses the forge's api_url */
+	{ "second-host-remote",
+	  TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV, SECOND_REMOTE,
+	  { "repo", "list", "acme", NULL }, LIST_SENDS(SHARED, TRUE) },
+
+	/* the port of the URL is not used */
+	{ "port-with-api-url",
+	  TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV, SECOND_REMOTE,
+	  LIST_URL("git.fake.test:1"), LIST_SENDS(SHARED, TRUE) },
+	{ "port-without-api-url", TWO_HOSTS, FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "repo", "list", "https://second.fake.test:8443/acme",
+	    NULL },
+	  "", { NULL }, FALSE,
+	  { "[dry-run] GET https://second.fake.test/api/v1/users/acme/repos",
+	    NULL }, 0 },
+	/* the ssh_host is the default_host, whatever its entry says */
+	{ "ssh-host-own-token",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: git-ssh.fake.test, token: " OWN " }\n"
+	  "    ssh_host: git-ssh.fake.test\n    api_url: \"@API@\"\n",
+	  FORGEJO_ENV, SECOND_REMOTE, LIST_URL("git-ssh.fake.test"),
+	  LIST_SENDS(SHARED, TRUE) },
+	/* GITCTL_FORGE is --forge */
+	{ "environment-forge-picks", LIST_TWO_FORGES,
+	  { "GITCTL_FORGE=forgejo", "FORGEJO_TOKEN=" SHARED, NULL },
+	  GIT_REMOTE, LIST_URL("second.fake.test"),
+	  LIST_SENDS(OWN, FALSE) },
+	{ "environment-forge-differs", LIST_TWO_FORGES,
+	  { "GITCTL_FORGE=gitlab", "FORGEJO_TOKEN=" SHARED, NULL },
+	  GIT_REMOTE, LIST_URL("second.fake.test"), "", { NULL }, FALSE,
+	  { "host 'second.fake.test' is a gitea host", "GITCTL_FORGE", NULL },
+	  1 }
+};
+
+/* An owner is one path segment, whatever is in it. */
+#define OWNER_CASE(forge, name, arg, decoded, encoded) \
+	{ forge "-" name, \
+	  "forges:\n  " forge ":\n    hosts: [git.fake.test]\n" \
+	  "    api_url: \"@API@\"\n", { NULL }, GIT_REMOTE, \
+	  { "repo", "list", arg, NULL }, \
+	  "GET /api/v1/users/" decoded "/repos\n", \
+	  { "/api/v1/users/" encoded "/repos?per_page=30", NULL }, FALSE, \
+	  { NULL }, 0 }
+#define OWNER_CASES(forge) \
+	OWNER_CASE(forge, "query", "https://git.fake.test/a%3Fx=1", \
+		"a?x=1", "a%3Fx%3D1"), \
+	OWNER_CASE(forge, "fragment", "https://git.fake.test/a%23b", \
+		"a#b", "a%23b"), \
+	OWNER_CASE(forge, "slash", "https://git.fake.test/a%2Fb/tools", \
+		"a/b", "a%2Fb"), \
+	OWNER_CASE(forge, "plain-query", "a?x=1", "a?x=1", "a%3Fx%3D1"), \
+	OWNER_CASE(forge, "plain-slash", "a/b", "a/b", "a%2Fb")
+
+static const CredentialCase repo_list_owner_cases[] = {
+	OWNER_CASES("github"),
+	OWNER_CASES("forgejo"),
+	OWNER_CASES("gitea")
 };
 
 /* Refused with exit status 1 and no request; @err_part names why. */
@@ -2908,9 +3009,9 @@ static const RepoRefusalCase repo_list_refusal_cases[] = {
 	  "host 'unknown.fake.test' is not a configured forge" },
 	{ "bad-url",
 	  { "repo", "list", "https://git.fake.test:port/acme", NULL },
-	  "could not parse URL 'https://git.fake.test:port/acme'" },
+	  "could not parse the URL" },
 	{ "no-host", { "repo", "list", "https:///acme", NULL },
-	  "URL 'https:///acme' has no host" },
+	  "the URL has no host" },
 	{ "no-owner", { "repo", "list", "https://other.fake.test", NULL },
 	  "host 'other.fake.test' names no owner" },
 	{ "no-owner-slash",
@@ -2922,6 +3023,57 @@ static const RepoRefusalCase repo_list_refusal_cases[] = {
 	{ "dot-owner",
 	  { "repo", "list", "https://other.fake.test/acme/%2e%2e", NULL },
 	  "host 'other.fake.test' names no owner" },
+	{ "dot-owner-first",
+	  { "repo", "list", "https://other.fake.test/%2E%2e/acme", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "dot-owner-single",
+	  { "repo", "list", "https://other.fake.test/%2e", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "dot-owner-literal",
+	  { "repo", "list", "https://other.fake.test/..", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "dot-literal-between",
+	  { "repo", "list", "https://other.fake.test/a/../acme", NULL },
+	  "host 'other.fake.test' names no owner" },
+	{ "dot-gitlab-component",
+	  { "repo", "list", "https://lab.fake.test/group/%2e%2e/sub", NULL },
+	  "host 'lab.fake.test' names no owner" },
+	{ "dot-gitlab-encoded-slash",
+	  { "repo", "list", "https://lab.fake.test/group%2f..%2fsub", NULL },
+	  "host 'lab.fake.test' names no owner" },
+	{ "plain-dot", { "repo", "list", ".", NULL },
+	  "cannot name an owner" },
+	{ "plain-dot-dot", { "repo", "list", "..", NULL },
+	  "cannot name an owner" },
+	{ "plain-dot-dot-encoded", { "repo", "list", "%2e%2E", NULL },
+	  "cannot name an owner" },
+	{ "option-dot-dot", { "repo", "list", "--owner", "..", NULL },
+	  "cannot name an owner" },
+	{ "plain-gitlab-component",
+	  { "-f", "gitlab", "repo", "list", "group/../sub", NULL },
+	  "cannot name an owner" },
+	/* a decoded host is not always a hostname */
+	{ "host-with-path",
+	  { "-f", "gitlab", "repo", "list",
+	    "https://lab.fake.test%2Fapi%2Fv4%2Fuser%3Fx=/g", NULL },
+	  "the host of the URL is not a hostname" },
+	{ "host-with-userinfo",
+	  { "-f", "gitlab", "repo", "list",
+	    "https://evil.test%40lab.fake.test/g", NULL },
+	  "the host of the URL is not a hostname" },
+	{ "host-with-control-characters",
+	  { "repo", "list", "https://evil.test%1b]0;x%07/g", NULL },
+	  "the host of the URL is not a hostname" },
+	{ "host-ipv6",
+	  { "-f", "forgejo", "repo", "list", "https://[::1]/acme", NULL },
+	  "the host of the URL is not a hostname" },
+	{ "password-bad-port",
+	  { "repo", "list", "https://user:SECRETPW@lab.fake.test:bad/g",
+	    NULL },
+	  "could not parse the URL" },
+	{ "password-no-host",
+	  { "repo", "list", "https://user:SECRETPW@/g", NULL },
+	  "the URL has no host" },
 	{ "forge-differs",
 	  { "-f", "forgejo", "repo", "list", "https://lab.fake.test/group",
 	    NULL },
@@ -2997,6 +3149,8 @@ add_repo_list_tests(void)
 	}
 	add_credential_cases("/cli/repo-list-token/", repo_list_token_cases,
 		G_N_ELEMENTS(repo_list_token_cases));
+	add_credential_cases("/cli/repo-list-owner/", repo_list_owner_cases,
+		G_N_ELEMENTS(repo_list_owner_cases));
 	g_test_add("/cli/repo-list/url-unlisted-with-forge", Fixture, NULL,
 		repo_list_setup, test_repo_list_unlisted_with_forge,
 		fixture_teardown);

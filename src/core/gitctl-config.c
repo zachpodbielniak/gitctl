@@ -890,6 +890,20 @@ gctl_config_has_host(
 	return find_host_entry(self, forge_type, host) != NULL;
 }
 
+gboolean
+gctl_config_host_has_api_url(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	const HostEntry *entry;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
+
+	entry = find_host_entry(self, forge_type, host);
+	return entry != NULL && entry->api_url != NULL;
+}
+
 const gchar *
 gctl_config_get_default_host(
 	GctlConfig   *self,

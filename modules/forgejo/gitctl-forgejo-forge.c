@@ -308,7 +308,13 @@ forgejo_forge_build_request(
 			owner = gctl_api_param(params, "owner");
 			path_buf = g_string_new(NULL);
 			if (owner != NULL)
-				g_string_append_printf(path_buf, "/users/%s/repos", owner);
+			{
+				g_autofree gchar *user = NULL;
+
+				/* '?', '#' and '/' must not end the segment */
+				user = gctl_api_percent_encode(owner);
+				g_string_append_printf(path_buf, "/users/%s/repos", user);
+			}
 			else
 				g_string_append(path_buf, "/user/repos");
 			gctl_api_append_query(path_buf, "per_page", gctl_api_param(params, "limit"));

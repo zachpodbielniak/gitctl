@@ -108,18 +108,73 @@ repo_list_forge_for_host(
 }
 
 /*
+ * repo_list_has_dot_component:
+ * @text: an owner, a group path or the path of a URL
+ *
+ * Whether a component of @text is "." or "..", as it is or
+ * percent-encoded.  Escaping leaves dots alone, so in a request path
+ * such a component would name something else than an owner.
+ *
+ * Returns: %TRUE if there is one
+ */
+static gboolean
+repo_list_has_dot_component(const gchar *text)
+{
+	g_autofree gchar *decoded = NULL;
+	g_auto(GStrv) parts = NULL;
+	gint i;
+
+	/* %NULL is a '%' that encodes nothing: take @text as it is */
+	decoded = g_uri_unescape_string(text, NULL);
+	parts = g_strsplit(decoded != NULL ? decoded : text, "/", -1);
+	for (i = 0; parts[i] != NULL; i++)
+	{
+		if (g_strcmp0(parts[i], ".") == 0 ||
+		    g_strcmp0(parts[i], "..") == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * repo_list_url_has_dots:
+ * @url: a URL that g_uri_parse() accepts
+ *
+ * Whether the path of @url has a "." or ".." component.  This reads
+ * @url itself, because g_uri_parse() resolves them, also when they are
+ * percent-encoded, and would leave a path the user did not write.
+ *
+ * Returns: %TRUE if it has one
+ */
+static gboolean
+repo_list_url_has_dots(const gchar *url)
+{
+	g_autofree gchar *path = NULL;
+	const gchar *start;
+
+	/* the host ends at the first of these, and the path at '?' or '#' */
+	start = strstr(url, "://");
+	start = start != NULL ? start + 3 : url;
+	start += strcspn(start, "/?#");
+	path = g_strndup(start, strcspn(start, "?#"));
+
+	return repo_list_has_dot_component(path);
+}
+
+/*
  * repo_list_owner_from_path:
- * @path: the path of a parsed forge URL
+ * @path: the still encoded path of a parsed forge URL
  * @nested: whether the forge has nested groups (GitLab)
  *
  * Takes the owner from the path: all of it on a forge with nested
  * groups, else its first component, so that a repository's URL lists
  * the repositories next to it.  Empty components (a trailing or doubled
- * slash) are skipped; "." and ".." are gone already, resolved by
- * g_uri_parse().
+ * slash) are skipped.  Components are decoded after the split, so an
+ * encoded slash stays part of its component.
  *
  * Returns: (transfer full) (nullable): the owner, or %NULL if the path
- *     names none
+ *     names none: it is empty or does not decode to text
  */
 static gchar *
 repo_list_owner_from_path(
@@ -134,11 +189,16 @@ repo_list_owner_from_path(
 	parts = g_strsplit(path, "/", -1);
 	for (i = 0; parts[i] != NULL; i++)
 	{
+		g_autofree gchar *part = NULL;
+
 		if (parts[i][0] == '\0')
 			continue;
+		part = g_uri_unescape_string(parts[i], NULL);
+		if (part == NULL || !g_utf8_validate(part, -1, NULL))
+			return NULL;
 		if (owner->len > 0)
 			g_string_append_c(owner, '/');
-		g_string_append(owner, parts[i]);
+		g_string_append(owner, part);
 		if (!nested)
 			break;
 	}
@@ -150,6 +210,62 @@ repo_list_owner_from_path(
 }
 
 /*
+ * repo_list_host_is_plain:
+ * @host: the decoded host of a URL
+ *
+ * Whether @host has only the characters of a hostname.  A URL can hide
+ * any other in it percent-encoded, and '/', '?' or '@' would change the
+ * address the request, and its token, go to.  An IPv6 literal does not
+ * pass either.
+ *
+ * Returns: %TRUE if @host can be used and printed
+ */
+static gboolean
+repo_list_host_is_plain(const gchar *host)
+{
+	const gchar *p;
+
+	for (p = host; *p != '\0'; p++)
+	{
+		if (!g_ascii_isalnum(*p) && *p != '.' && *p != '_' && *p != '-')
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * repo_list_host_has_address:
+ * @config: the #GctlConfig
+ * @forge_type: the forge of @host
+ * @host: the host of a URL
+ *
+ * Whether the config gives the request for @host an address of @host.
+ * The forge-level `api_url` is the default_host's server (and its
+ * ssh_host's).  gctl_config_get_api_url_for_host() gives it to every
+ * other host of the forge too, but that server's "acme" is not the one
+ * the URL names (VENTURE #947).
+ *
+ * Returns: %FALSE if the request would go to the default_host's server
+ */
+static gboolean
+repo_list_host_has_address(
+	GctlConfig    *config,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	/* %NULL is the host's own https address */
+	if (gctl_config_get_api_url_for_host(config, forge_type, host) == NULL ||
+	    gctl_config_host_has_api_url(config, forge_type, host))
+		return TRUE;
+
+	return gctl_same_host(host, gctl_config_get_default_host(
+	           config, forge_type)) ||
+	       gctl_same_host(host, gctl_config_get_ssh_host(
+	           config, forge_type));
+}
+
+/*
  * repo_list_select_url:
  * @app: the #GctlApp instance
  * @url: the URL argument of "repo list"
@@ -158,7 +274,8 @@ repo_list_owner_from_path(
  * Points the resolver at the host and forge of @url.  A URL that does
  * not say whom to ask, or for whose repositories, is refused: any
  * fallback would list another forge or the user's own account
- * (VENTURE #947).
+ * (VENTURE #947).  No message prints a part of @url that was not
+ * checked: it can hold a password or control characters.
  *
  * A host the config does not list is accepted with --forge, as a
  * checkout's remote is.  The request then goes to that host's own https
@@ -175,32 +292,40 @@ repo_list_select_url(
 	gchar       **out_owner
 ){
 	g_autoptr(GUri) uri = NULL;
-	g_autoptr(GError) error = NULL;
 	g_autofree gchar *owner = NULL;
 	GctlContextResolver *resolver;
+	GctlConfig *config;
 	GctlForgeType forced;
 	GctlForgeType forge_type;
 	const gchar *host;
 
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, &error);
+	/* GLib's own message can repeat a part of the password */
+	uri = g_uri_parse(url, G_URI_FLAGS_ENCODED_PATH, NULL);
 	if (uri == NULL)
 	{
-		g_printerr("error: could not parse URL '%s': %s\n",
-		           url, error->message);
+		g_printerr("error: could not parse the URL; give it as "
+		           "https://HOST/OWNER\n");
 		return FALSE;
 	}
 
 	host = g_uri_get_host(uri);
 	if (host == NULL || *host == '\0')
 	{
-		g_printerr("error: URL '%s' has no host\n", url);
+		g_printerr("error: the URL has no host; give it as "
+		           "https://HOST/OWNER\n");
+		return FALSE;
+	}
+	if (!repo_list_host_is_plain(host))
+	{
+		g_printerr("error: the host of the URL is not a hostname: only "
+		           "letters, digits, '.', '_' and '-' are allowed\n");
 		return FALSE;
 	}
 
+	config = gctl_app_get_config(app);
 	resolver = gctl_app_get_resolver(app);
 	forced = gctl_context_resolver_get_forced_forge(resolver);
-	forge_type = repo_list_forge_for_host(
-		gctl_app_get_config(app), host, forced);
+	forge_type = repo_list_forge_for_host(config, host, forced);
 	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 		forge_type = forced;
 	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
@@ -219,8 +344,21 @@ repo_list_select_url(
 		return FALSE;
 	}
 
-	owner = repo_list_owner_from_path(
-		g_uri_get_path(uri), forge_type == GCTL_FORGE_TYPE_GITLAB);
+	if (!repo_list_host_has_address(config, forge_type, host))
+	{
+		const gchar *key;
+
+		key = gctl_forge_type_to_string(forge_type);
+		g_printerr("error: host '%s' has no api_url, and forges.%s."
+		           "api_url is the address of the default_host. Set "
+		           "api_url on the entry of '%s' under forges.%s.hosts\n",
+		           host, key, host, key);
+		return FALSE;
+	}
+
+	if (!repo_list_url_has_dots(url))
+		owner = repo_list_owner_from_path(g_uri_get_path(uri),
+			forge_type == GCTL_FORGE_TYPE_GITLAB);
 	if (owner == NULL)
 	{
 		g_printerr("error: the URL for host '%s' names no owner; give "
@@ -315,6 +453,18 @@ cmd_repo_list(
 			g_free(sort);
 			return 1;
 		}
+	}
+
+	if (owner != NULL && repo_list_has_dot_component(owner))
+	{
+		g_printerr("error: '.' and '..' cannot name an owner or a "
+		           "group\n");
+		g_free(owner);
+		g_free(visibility);
+		g_free(language);
+		g_free(topic);
+		g_free(sort);
+		return 1;
 	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
