@@ -1050,6 +1050,198 @@ test_gitlab_repo_edit_refusals(void)
 		GCTL_ERROR_INVALID_ARGS, "no repository setting");
 }
 
+/* ── JSON types follow the key (VENTURE #944) ────────────────────── */
+
+/* the two values that were once typed by their text */
+static const gchar * const literal_texts[] = { "true", "false" };
+
+/*
+ * typed_case:
+ * @kind: the resource
+ * @verb: the verb
+ * @param: the param name, as the CLI sends it
+ * @member: the body member it becomes
+ */
+typedef struct
+{
+	GctlResourceKind  kind;
+	GctlVerb          verb;
+	const gchar      *param;
+	const gchar      *member;
+} typed_case;
+
+/*
+ * check_typed_member:
+ * @type: the forge
+ * @c: the case
+ * @value: "true" or "false"
+ * @value_type: G_TYPE_STRING or G_TYPE_BOOLEAN
+ *
+ * Builds a request with one param set to @value and checks both the
+ * JSON type and the content of the member it becomes.
+ */
+static void
+check_typed_member(
+	GctlForgeType     type,
+	const typed_case *c,
+	const gchar      *value,
+	GType             value_type
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *obj;
+	JsonNode *node;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("number"), g_strdup("7"));
+	g_hash_table_insert(params, g_strdup(c->param), g_strdup(value));
+
+	req = build_kind(type, c->kind, c->verb, params);
+	if (req == NULL)
+		return;
+
+	g_test_message("%s=%s as %s: %s", c->param, value, c->member,
+		gctl_http_request_get_body(req));
+	parser = body_object(req);
+	obj = json_node_get_object(json_parser_get_root(parser));
+	g_assert_true(json_object_has_member(obj, c->member));
+	node = json_object_get_member(obj, c->member);
+	g_assert_true(JSON_NODE_HOLDS_VALUE(node));
+	g_assert_cmpstr(g_type_name(json_node_get_value_type(node)), ==,
+		g_type_name(value_type));
+
+	if (value_type == G_TYPE_STRING)
+		g_assert_cmpstr(json_node_get_string(node), ==, value);
+	else
+		g_assert_cmpint(json_node_get_boolean(node), ==,
+			g_strcmp0(value, "true") == 0);
+}
+
+/* free text that reads "true" or "false" is still a string */
+static void
+test_text_stays_string(gconstpointer data)
+{
+	GctlForgeType type = (GctlForgeType)GPOINTER_TO_INT(data);
+	gboolean gitlab = (type == GCTL_FORGE_TYPE_GITLAB);
+	const typed_case cases[] = {
+		{ GCTL_RESOURCE_KIND_PR, GCTL_VERB_COMMENT, "body", "body" },
+		{ GCTL_RESOURCE_KIND_ISSUE, GCTL_VERB_COMMENT, "body", "body" },
+		{ GCTL_RESOURCE_KIND_ISSUE, GCTL_VERB_CREATE, "title", "title" },
+		{ GCTL_RESOURCE_KIND_ISSUE, GCTL_VERB_CREATE, "body",
+		  gitlab ? "description" : "body" },
+		{ GCTL_RESOURCE_KIND_ISSUE, GCTL_VERB_EDIT, "title", "title" },
+		{ GCTL_RESOURCE_KIND_ISSUE, GCTL_VERB_EDIT, "body",
+		  gitlab ? "description" : "body" },
+		{ GCTL_RESOURCE_KIND_PR, GCTL_VERB_CREATE, "title", "title" },
+		{ GCTL_RESOURCE_KIND_PR, GCTL_VERB_EDIT, "body",
+		  gitlab ? "description" : "body" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE, "name", "name" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE, "description",
+		  "description" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, "description",
+		  "description" },
+		{ GCTL_RESOURCE_KIND_RELEASE, GCTL_VERB_CREATE, "title", "name" },
+		{ GCTL_RESOURCE_KIND_RELEASE, GCTL_VERB_CREATE, "notes",
+		  gitlab ? "description" : "body" },
+		{ GCTL_RESOURCE_KIND_LABEL, GCTL_VERB_CREATE, "name", "name" }
+	};
+	guint i;
+	guint j;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+		for (j = 0; j < G_N_ELEMENTS(literal_texts); j++)
+			check_typed_member(type, &cases[i], literal_texts[j],
+				G_TYPE_STRING);
+}
+
+/*
+ * every boolean key is still a boolean on the GitHub-style forges;
+ * GitLab sends none of them
+ */
+static void
+test_boolean_keys_stay_boolean(gconstpointer data)
+{
+	GctlForgeType type = (GctlForgeType)GPOINTER_TO_INT(data);
+	static const typed_case cases[] = {
+		{ GCTL_RESOURCE_KIND_PR, GCTL_VERB_CREATE, "draft", "draft" },
+		{ GCTL_RESOURCE_KIND_RELEASE, GCTL_VERB_CREATE, "draft",
+		  "draft" },
+		{ GCTL_RESOURCE_KIND_RELEASE, GCTL_VERB_CREATE, "prerelease",
+		  "prerelease" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE, "private",
+		  "private" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, "private",
+		  "private" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, "archive",
+		  "archived" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, "enable_issues",
+		  "has_issues" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, "enable_wiki",
+		  "has_wiki" },
+		{ GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, "enable_projects",
+		  "has_projects" }
+	};
+	guint i;
+	guint j;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+		for (j = 0; j < G_N_ELEMENTS(literal_texts); j++)
+			check_typed_member(type, &cases[i], literal_texts[j],
+				G_TYPE_BOOLEAN);
+}
+
+/* the function itself: the key decides the type, not the value */
+static void
+test_api_json_object_types(void)
+{
+	static const gchar * const keys[] = {
+		"draft", "prerelease", "private", "archived", "has_issues",
+		"has_wiki", "has_projects", "title", "body", "name",
+		"description", NULL
+	};
+	g_autoptr(GHashTable) params = NULL;
+	g_autofree gchar *body = NULL;
+	guint i;
+	guint j;
+
+	for (j = 0; j < G_N_ELEMENTS(literal_texts); j++) {
+		g_autoptr(JsonParser) parser = NULL;
+		JsonObject *obj;
+
+		g_clear_pointer(&params, g_hash_table_unref);
+		params = g_hash_table_new(g_str_hash, g_str_equal);
+		for (i = 0; keys[i] != NULL; i++)
+			g_hash_table_insert(params, (gpointer)keys[i],
+				(gpointer)literal_texts[j]);
+
+		g_clear_pointer(&body, g_free);
+		body = gctl_api_json_object_from_params(params, keys);
+		parser = json_parser_new();
+		g_assert_true(json_parser_load_from_data(parser, body, -1,
+			NULL));
+		obj = json_node_get_object(json_parser_get_root(parser));
+
+		/* the first seven keys are the boolean ones */
+		for (i = 0; keys[i] != NULL; i++) {
+			JsonNode *node;
+
+			node = json_object_get_member(obj, keys[i]);
+			g_assert_cmpstr(
+				g_type_name(json_node_get_value_type(node)), ==,
+				g_type_name(i < 7 ? G_TYPE_BOOLEAN
+					: G_TYPE_STRING));
+		}
+	}
+
+	/* any other value on a boolean key stays a string */
+	g_hash_table_remove_all(params);
+	g_hash_table_insert(params, (gpointer)"draft", (gpointer)"yes\"");
+	g_clear_pointer(&body, g_free);
+	body = gctl_api_json_object_from_params(params, keys);
+	g_assert_cmpstr(body, ==, "{\"draft\":\"yes\\\"\"}");
+}
+
 int
 main(
 	int     argc,
@@ -1132,6 +1324,31 @@ main(
 		test_parse_github_pr_rest_json);
 	g_test_add_func("/forge-request/github/issue-list-skips-prs",
 		test_parse_skips_pull_requests_in_issue_list);
+
+	/* JSON types follow the key (VENTURE #944) */
+	g_test_add_func("/api-util/json-object-types",
+		test_api_json_object_types);
+	g_test_add_data_func("/forge-request/github/text-stays-string",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITHUB),
+		test_text_stays_string);
+	g_test_add_data_func("/forge-request/gitlab/text-stays-string",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITLAB),
+		test_text_stays_string);
+	g_test_add_data_func("/forge-request/forgejo/text-stays-string",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_FORGEJO),
+		test_text_stays_string);
+	g_test_add_data_func("/forge-request/gitea/text-stays-string",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITEA),
+		test_text_stays_string);
+	g_test_add_data_func("/forge-request/github/boolean-keys",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITHUB),
+		test_boolean_keys_stay_boolean);
+	g_test_add_data_func("/forge-request/forgejo/boolean-keys",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_FORGEJO),
+		test_boolean_keys_stay_boolean);
+	g_test_add_data_func("/forge-request/gitea/boolean-keys",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITEA),
+		test_boolean_keys_stay_boolean);
 
 	return g_test_run();
 }

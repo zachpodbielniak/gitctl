@@ -268,15 +268,37 @@ gctl_api_json_escape(const gchar *s)
 	return g_string_free(out, FALSE);
 }
 
+/*
+ * json_boolean_keys:
+ *
+ * The API members that are booleans, among all the key lists handed to
+ * gctl_api_json_object_from_params().  A new boolean member must be
+ * added here, or it is sent as a string.
+ */
+static const gchar * const json_boolean_keys[] = {
+	"draft",
+	"prerelease",
+	"private",
+	"archived",
+	"has_issues",
+	"has_wiki",
+	"has_projects",
+	NULL
+};
+
 /**
  * gctl_api_json_object_from_params:
  * @params: (nullable): source table
  * @keys: (array zero-terminated=1) (nullable): keys to copy
  *
- * Builds a JSON object from selected @keys.  Values "true"/"false"
- * are emitted as JSON booleans.  Internal keys (number, mirror_id,
- * pager, confirm, body when it is a full JSON object) are skipped
- * unless listed.  Returns %NULL when no keys produced a member.
+ * Builds a JSON object from selected @keys.  The JSON type of a member
+ * follows its key, never the text of its value: `draft`, `prerelease`,
+ * `private`, `archived`, `has_issues`, `has_wiki` and `has_projects`
+ * are emitted as JSON booleans when their value is "true" or "false".
+ * Every other key, and a boolean key with any other value, is emitted
+ * as a string.  Internal keys (number, mirror_id, pager, confirm, body
+ * when it is a full JSON object) are skipped unless listed.  Returns
+ * %NULL when no keys produced a member.
  *
  * Returns: (transfer full) (nullable): JSON object text
  */
@@ -308,7 +330,8 @@ gctl_api_json_object_from_params(
 		first = FALSE;
 
 		esc_key = gctl_api_json_escape(keys[i]);
-		if (g_strcmp0(val, "true") == 0 || g_strcmp0(val, "false") == 0) {
+		if (g_strv_contains(json_boolean_keys, keys[i]) &&
+		    (g_strcmp0(val, "true") == 0 || g_strcmp0(val, "false") == 0)) {
 			g_string_append_printf(out, "\"%s\":%s", esc_key, val);
 		} else {
 			g_autofree gchar *esc_val = NULL;
