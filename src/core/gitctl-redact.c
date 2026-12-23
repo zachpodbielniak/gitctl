@@ -59,6 +59,20 @@ gctl_url_for_message(const gchar *url)
 }
 
 /*
+ * has_http_scheme:
+ * @word: a word
+ *
+ * Returns: %TRUE if @word starts like a web address, also like one in
+ *     which slashes were forgotten
+ */
+static gboolean
+has_http_scheme(const gchar *word)
+{
+	return g_ascii_strncasecmp(word, "http:", 5) == 0 ||
+	       g_ascii_strncasecmp(word, "https:", 6) == 0;
+}
+
+/*
  * has_url_scheme:
  * @arg: a word
  *
@@ -68,9 +82,7 @@ gctl_url_for_message(const gchar *url)
 static gboolean
 has_url_scheme(const gchar *arg)
 {
-	return strstr(arg, "://") != NULL ||
-	       g_ascii_strncasecmp(arg, "http:", 5) == 0 ||
-	       g_ascii_strncasecmp(arg, "https:", 6) == 0;
+	return strstr(arg, "://") != NULL || has_http_scheme(arg);
 }
 
 gchar *
@@ -89,6 +101,11 @@ gctl_arg_for_message(const gchar *arg)
 	/* a title or a sentence is no address */
 	if (strpbrk(arg, " \t\r\n") != NULL)
 		return g_strdup(arg);
+
+	/* any scheme with a slash forgotten, also inside of a refspec */
+	p = strstr(arg, ":/");
+	if (p != NULL && strchr(p, '@') != NULL)
+		return gctl_url_for_message(arg);
 
 	/* user info ends at the last '@' before the path */
 	start = g_str_has_prefix(arg, "//") ? arg + 2 : arg;
@@ -115,39 +132,108 @@ gctl_arg_for_message(const gchar *arg)
 }
 
 gchar *
+gctl_repo_for_message(
+	const gchar *owner,
+	const gchar *repo
+){
+	g_autofree gchar *slug = NULL;
+
+	/* TOKEN@HOST is an address only with the path behind it */
+	slug = g_strconcat(owner, "/", repo, NULL);
+	return gctl_arg_for_message(slug);
+}
+
+/*
+ * separator_length:
+ * @text: the start of the whole text
+ * @colon: a ':' in it
+ *
+ * What stands between the scheme and the rest of a URL: "://", or ":/"
+ * after http or https, where a slash was forgotten.  JSON may have the
+ * slashes escaped.
+ *
+ * Do not use g_str_has_prefix() here: with a literal it measures all of
+ * the text behind @colon, once for each ':'.
+ *
+ * Returns: the length of the separator, or 0 if @colon starts none
+ */
+static gsize
+separator_length(
+	const gchar *text,
+	const gchar *colon
+){
+	static const gchar *whole[] = { "://", ":\\/\\/" };
+	static const gchar *half[] = { ":/", ":\\/" };
+	gsize before;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(whole); i++) {
+		if (strncmp(colon, whole[i], strlen(whole[i])) == 0)
+			return strlen(whole[i]);
+	}
+
+	before = (gsize)(colon - text);
+	if ((before < 4 || g_ascii_strncasecmp(colon - 4, "http", 4) != 0) &&
+	    (before < 5 || g_ascii_strncasecmp(colon - 5, "https", 5) != 0))
+		return 0;
+	for (i = 0; i < G_N_ELEMENTS(half); i++) {
+		if (strncmp(colon, half[i], strlen(half[i])) == 0)
+			return strlen(half[i]);
+	}
+	return 0;
+}
+
+/*
+ * The text can be an answer of any size and with any content, so the
+ * time must not grow faster than its length: @p only moves forward, and
+ * the end of a word and its last '@' are looked for once per word, not
+ * once per URL in it.
+ */
+gchar *
 gctl_text_for_message(
 	const gchar *text,
 	gboolean     hide_query
 ){
 	GString *out;
+	const gchar *word_end;
+	const gchar *last_at;
 	const gchar *p;
 
 	if (text == NULL)
 		return NULL;
 
 	out = g_string_sized_new(strlen(text));
+	word_end = NULL;
+	last_at = NULL;
 	for (p = text; *p != '\0'; ) {
-		const gchar *end;
-		const gchar *at;
+		const gchar *colon;
 		gsize sep;
 		gsize len;
 
-		/* JSON may have the slashes escaped */
-		if (g_str_has_prefix(p, "://"))
-			sep = strlen("://");
-		else if (g_str_has_prefix(p, ":\\/\\/"))
-			sep = strlen(":\\/\\/");
-		else {
-			g_string_append_c(out, *p++);
-			continue;
+		/* what is before the next separator stays */
+		colon = strchr(p, ':');
+		if (colon == NULL) {
+			g_string_append(out, p);
+			break;
 		}
-		g_string_append_len(out, p, (gssize)sep);
-		p += sep;
+		sep = separator_length(text, colon);
+		len = (gsize)(colon - p) + MAX(sep, 1);
+		g_string_append_len(out, p, (gssize)len);
+		p += len;
+		if (sep == 0)
+			continue;
 
-		end = p + strcspn(p, " \t\r\n\"");
-		at = g_strrstr_len(p, end - p, "@");
-		if (at != NULL)
-			p = at + 1;
+		/* the word that @p is in, if it is not the one before */
+		if (word_end == NULL || p > word_end) {
+			last_at = NULL;
+			for (word_end = p; *word_end != '\0' &&
+			     strchr(" \t\r\n\"", *word_end) == NULL; word_end++) {
+				if (*word_end == '@')
+					last_at = word_end;
+			}
+		}
+		if (last_at != NULL && last_at >= p)
+			p = last_at + 1;
 		if (!hide_query)
 			continue;
 
@@ -167,8 +253,8 @@ gctl_text_for_message(
  * @text: a text
  * @word: what to look for
  *
- * Returns: (transfer full): @text with gctl_arg_for_message() of @word
- *     for each @word
+ * Returns: (transfer full) (nullable): @text with gctl_arg_for_message()
+ *     of @word for each @word, or %NULL if @text stays as it is
  */
 static gchar *
 replace_word(
@@ -179,8 +265,9 @@ replace_word(
 	g_auto(GStrv) parts = NULL;
 
 	shown = gctl_arg_for_message(word);
-	if (word[0] == '\0' || g_strcmp0(shown, word) == 0)
-		return g_strdup(text);
+	if (word[0] == '\0' || g_strcmp0(shown, word) == 0 ||
+	    strstr(text, word) == NULL)
+		return NULL;
 	parts = g_strsplit(text, word, -1);
 	return g_strjoinv(shown, parts);
 }
@@ -190,7 +277,10 @@ gctl_text_hide_arg(
 	const gchar *text,
 	const gchar *arg
 ){
-	return replace_word(text, arg);
+	gchar *shown;
+
+	shown = replace_word(text, arg);
+	return shown != NULL ? shown : g_strdup(text);
 }
 
 gchar *
@@ -223,6 +313,8 @@ gctl_option_error_for_message(
 			if (words[w] == NULL)
 				continue;
 			next = replace_word(shown, words[w]);
+			if (next == NULL)
+				continue;
 			g_free(shown);
 			shown = next;
 		}
@@ -256,7 +348,7 @@ gctl_words_for_message(const gchar *command)
 	gboolean is_value;
 	guint i;
 
-	words = g_strsplit(command, " ", -1);
+	words = g_strsplit_set(command, " ", -1);
 	is_value = FALSE;
 	for (i = 0; words[i] != NULL; i++) {
 		g_autofree gchar *word = NULL;
@@ -314,8 +406,11 @@ append_query(
 	GString     *out,
 	const gchar *query
 ){
+	const gchar *last_at;
 	const gchar *p;
 
+	/* looked for once, and not for each parameter */
+	last_at = strrchr(query, '@');
 	for (p = query; *p != '\0'; ) {
 		g_autofree gchar *name = NULL;
 		g_autofree gchar *value = NULL;
@@ -332,19 +427,20 @@ append_query(
 		if (name_len < len && gctl_name_is_secret(name)) {
 			g_string_append_len(out, p, (gssize)name_len);
 			g_string_append(out, "=***");
-		} else if (strstr(value, "://") != NULL) {
-			const gchar *at;
-
+		} else if (name_len < len &&
+		           has_url_scheme(value + strlen("="))) {
 			g_string_append_len(out, p, (gssize)name_len);
 			/* its password can have an '&' that was not encoded */
-			at = strrchr(p, '@');
-			if (at != NULL) {
+			if (last_at != NULL && last_at >= p) {
 				g_string_append(out, "=***");
-				len = (gsize)(at - p) + strcspn(at, "&;");
+				len = (gsize)(last_at - p) +
+					strcspn(last_at, "&;");
 			} else {
 				g_autofree gchar *shown = NULL;
 
-				shown = gctl_url_for_message(value);
+				g_string_append_c(out, '=');
+				shown = gctl_url_for_message(
+					value + strlen("="));
 				g_string_append_uri_escaped(
 					out, shown, SHOWN_CHARS, TRUE);
 			}
@@ -352,6 +448,99 @@ append_query(
 			g_string_append_len(out, p, (gssize)len);
 		}
 		p += len;
+	}
+}
+
+/*
+ * find_path_user_info:
+ * @decoded: the decoded path and query of a request
+ *
+ * An argument that is a URL without "//", such as
+ * http:/USER:PASSWORD@HOST/PATH or the same without a scheme, is a part of
+ * the path as well.  A user name with a password has a ':' before the
+ * '@'.
+ *
+ * Returns: (nullable): the '@' that ends the user info, or %NULL
+ */
+static const gchar *
+find_path_user_info(const gchar *decoded)
+{
+	const gchar *colon;
+	const gchar *start;
+	const gchar *at;
+	gsize path_len;
+
+	path_len = strcspn(decoded, "?#");
+	colon = (const gchar *)memchr(decoded, ':', path_len);
+	if (colon == NULL)
+		return NULL;
+
+	/* the part of the path that the ':' is in */
+	for (start = colon; start > decoded && start[-1] != '/'; )
+		start--;
+	/* the password of a URL may have a '?' or '#' */
+	at = has_http_scheme(start) ? strrchr(decoded, '@')
+		: g_strrstr_len(decoded, (gssize)path_len, "@");
+
+	/* "BRANCH@{1}" is a revision */
+	return (at != NULL && at > colon && at[1] != '{') ? at : NULL;
+}
+
+/*
+ * has_http_value:
+ * @decoded: the decoded path and query of a request
+ *
+ * Returns: %TRUE if a parameter in @decoded is a web address
+ */
+static gboolean
+has_http_value(const gchar *decoded)
+{
+	const gchar *p;
+
+	for (p = strchr(decoded, '='); p != NULL; p = strchr(p, '=')) {
+		if (has_http_scheme(++p))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * append_path:
+ * @out: the text so far
+ * @path: a path, still encoded
+ * @len: its length
+ *
+ * Appends @path to @out.  A part of it that is an address by the rules of
+ * gctl_arg_for_message() is printed as that does.
+ */
+static void
+append_path(
+	GString     *out,
+	const gchar *path,
+	gsize        len
+){
+	const gchar *end;
+	const gchar *p;
+
+	end = path + len;
+	for (p = path; p < end; ) {
+		g_autofree gchar *part = NULL;
+		g_autofree gchar *shown = NULL;
+		gsize part_len;
+
+		if (*p == '/') {
+			g_string_append_c(out, *p++);
+			continue;
+		}
+		part_len = MIN(strcspn(p, "/"), (gsize)(end - p));
+		part = decode_part(p, part_len);
+		shown = gctl_arg_for_message(part);
+		if (g_strcmp0(shown, part) == 0)
+			g_string_append_len(out, p, (gssize)part_len);
+		else
+			g_string_append_uri_escaped(
+				out, shown, SHOWN_CHARS, TRUE);
+		p += part_len;
 	}
 }
 
@@ -401,14 +590,31 @@ gctl_request_url_for_message(const gchar *url)
 		return g_string_free(out, FALSE);
 	}
 
+	at = find_path_user_info(decoded);
+	if (at != NULL) {
+		g_autofree gchar *shown = NULL;
+		const gchar *start;
+
+		/* up to the part of the path that has the first ':' */
+		start = strchr(decoded, ':');
+		while (start > decoded && start[-1] != '/')
+			start--;
+		target = g_strndup(decoded, (gsize)(start - decoded));
+		shown = gctl_url_for_message(at + 1);
+		g_string_append_uri_escaped(out, target, SHOWN_CHARS, TRUE);
+		g_string_append_uri_escaped(out, shown, SHOWN_CHARS, TRUE);
+		return g_string_free(out, FALSE);
+	}
+
 	/* the fragment is never sent */
 	target = g_strndup(rest, strcspn(rest, "#"));
-	if (inner != NULL && strrchr(rest, '@') > rest + strlen(target)) {
+	if ((inner != NULL || has_http_value(decoded)) &&
+	    strrchr(rest, '@') > rest + strlen(target)) {
 		/* that '#' is a part of a password */
 		g_free(target);
 		target = g_strdup(rest);
 	}
-	g_string_append_len(out, target, (gssize)strcspn(target, "?"));
+	append_path(out, target, strcspn(target, "?"));
 	append_query(out, target + strcspn(target, "?"));
 	return g_string_free(out, FALSE);
 }

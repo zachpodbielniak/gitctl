@@ -10,6 +10,8 @@
 
 #include "core/gitctl-redact-private.h"
 
+#include <string.h>
+
 /* a text, and what may be printed of it */
 typedef struct {
 	const gchar *text;
@@ -42,12 +44,18 @@ static const Row arg_rows[] = {
 	{ "//bob:pw@a.test/o/r", "a.test/o/r" },
 	{ "pw@a.test:o/r", "a.test:o/r" },
 	{ "o/r?private_token=pw", "o/r" },
+	/* a slash is missing, or it is inside of a refspec */
+	{ "ssh:/bob:pw@a.test/o", "a.test/o" },
+	{ "pull/http:/bob:pw@a.test/o/head:pr-http:/bob:pw@a.test/o",
+	  "a.test/o" },
 	/* no address, or nothing secret in it */
 	{ "git@a.test:o/r.git", "git@a.test:o/r.git" },
 	{ "me@a.test", "me@a.test" },
 	{ "@scope/x", "@scope/x" },
 	{ "v1@{2}", "v1@{2}" },
 	{ "o/r", "o/r" },
+	{ "a.test:/srv/r.git", "a.test:/srv/r.git" },
+	{ "git@a.test:/srv/r.git", "git@a.test:/srv/r.git" },
 	{ "why?", "why?" },
 	{ "ask bob@a.test/x", "ask bob@a.test/x" },
 	{ "", "" }
@@ -62,6 +70,19 @@ static const Row text_rows[] = {
 	{ "{\"u\":\"https:\\/\\/bob:pw@a.test\\/o?t=pw\",\"n\":1}",
 	  "{\"u\":\"https:\\/\\/a.test\\/o\",\"n\":1}" },
 	{ "mail bob@a.test? yes", "mail bob@a.test? yes" },
+	/* one slash only */
+	{ "of 'http:/bob:pw@a.test/o?t=pw' and HTTPS:/pw@b.test/",
+	  "of 'http:/a.test/o' and HTTPS:/b.test/" },
+	{ "{\"u\":\"http:\\/bob:pw@a.test\\/o\"}",
+	  "{\"u\":\"http:\\/a.test\\/o\"}" },
+	{ "http: x@y a:/b@c :/d@e", "http: x@y a:/b@c :/d@e" },
+	/* more than one in a word, and an '@' before the first */
+	{ "a@b://c@d://e@f?g://h i://j@k", "a@b://f i://k" },
+	{ "a@b://c://d?e'://f?g", "a@b://c://d'://f" },
+	{ "x://a@b?c'://d", "x://b'://d" },
+	{ "x://", "x://" },
+	{ "x://@", "x://" },
+	{ "x:// y@z", "x:// y@z" },
 	{ "", "" }
 };
 
@@ -69,7 +90,8 @@ static const Row text_rows[] = {
 static const Row text_query_rows[] = {
 	{ "see https://bob:pw@a.test/o?page=2#x",
 	  "see https://a.test/o?page=2#x" },
-	{ "see https://a.test/o?page=2", "see https://a.test/o?page=2" }
+	{ "see https://a.test/o?page=2", "see https://a.test/o?page=2" },
+	{ "x://a@b://c x://d", "x://b://c x://d" }
 };
 
 static const Row request_rows[] = {
@@ -93,6 +115,30 @@ static const Row request_rows[] = {
 	  "https://a.test/pulls/https://b.test/o" },
 	{ "https://a.test/pulls/https%3A%2F%2Fbob:pw%40b.test%2Fo",
 	  "https://a.test/pulls/https://b.test/o" },
+	/* a slash is missing */
+	{ "https://a.test/pulls/http:%2Fbob:pw%40b.test%2Fo",
+	  "https://a.test/pulls/b.test/o" },
+	{ "https://a.test/pulls/http:/bob:p?w@b.test/o",
+	  "https://a.test/pulls/b.test/o" },
+	{ "https://a.test/x?url=http:/bob:pw%40b.test/y&p=1",
+	  "https://a.test/x?url=b.test/y&p=1" },
+	{ "https://a.test/x?url=http:/bob:pw@b.test/y&p=1",
+	  "https://a.test/x?url=***&p=1" },
+	{ "https://a.test/x?url=http:/bob:p#w@b.test/y",
+	  "https://a.test/x?url=***" },
+	{ "https://a.test/x?a=b:/c#pw@x", "https://a.test/x?a=b:/c" },
+	/* nor a scheme */
+	{ "https://a.test/pulls/bob:pw%40b.test%2Fo",
+	  "https://a.test/pulls/b.test/o" },
+	{ "https://a.test/pulls/pw%40b.test%2Fo?page=2",
+	  "https://a.test/pulls/b.test/o?page=2" },
+	{ "https://a.test/pulls/o%2Fr%3Ftoken%3Dpw/x",
+	  "https://a.test/pulls/o/r/x" },
+	/* nothing secret: byte for byte */
+	{ "https://a.test/projects/g%2Fs%2Fr/x%20y/v1%40%7B2%7D",
+	  "https://a.test/projects/g%2Fs%2Fr/x%20y/v1%40%7B2%7D" },
+	{ "https://a.test/u/me%40b.test/compare/a...bob:b?author=me@b.test",
+	  "https://a.test/u/me%40b.test/compare/a...bob:b?author=me@b.test" },
 	/* one that cannot be sent */
 	{ "https://bob:pw@a.test:x/y?pw", "https://a.test:x/y" },
 	{ "bob:pw@a.test/y", "a.test/y" }
@@ -204,6 +250,10 @@ test_body(void)
 		  "{\"body\":\"see https://a.test/o?page=2 now\"}" },
 		{ "{\"auth_token\":\"pw\",\"Client_Secret\":\"pw\"}",
 		  "{\"auth_token\":\"***\",\"Client_Secret\":\"***\"}" },
+		{ "{\"token\":[\"pw\"],\"secret\":{\"a\":\"pw\"},"
+		  "\"password\":5,\"api_key\":null}",
+		  "{\"token\":\"***\",\"secret\":\"***\","
+		  "\"password\":\"***\",\"api_key\":null}" },
 		{ "{\"passwd\":\"pw\",\"passphrase\":\"pw\",\"api_key\":\"pw\"}",
 		  "{\"passwd\":\"***\",\"passphrase\":\"***\","
 		  "\"api_key\":\"***\"}" },
@@ -226,9 +276,135 @@ test_body(void)
 		check_row(&rows[i], gctl_api_json_redact(rows[i].text));
 }
 
+/* a repository whose owner or name is any word */
+static void
+test_repo(void)
+{
+	static const struct {
+		const gchar *owner;
+		const gchar *repo;
+		const gchar *shown;
+	} rows[] = {
+		{ "o", "r", "o/r" },
+		{ "g/s", "r", "g/s/r" },
+		{ "pw@a.test", "r", "a.test/r" },
+		{ "o", "r?token=pw", "o/r" },
+		{ "https://bob:pw@a.test/o?t=pw", "r", "https://a.test/o" },
+		{ "o", "https://bob:pw@a.test/x#pw", "o/https://a.test/x" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_repo_for_message(rows[i].owner, rows[i].repo);
+		g_assert_cmpstr(shown, ==, rows[i].shown);
+	}
+}
+
+/* ── the time grows with the length only ─────────────────────────────────── */
+
+/*
+ * So generous that a loaded machine does not reach it, and so big that
+ * looking for something up to the end each time takes minutes.
+ */
+#define BIG_LIMIT (60 * G_USEC_PER_SEC)
+#define BIG_SIZE (8 * 1024 * 1024)
+
+static gchar *
+show_text(const gchar *text)
+{
+	return gctl_text_for_message(text, FALSE);
+}
+
+static gchar *
+show_text_no_query(const gchar *text)
+{
+	return gctl_text_for_message(text, TRUE);
+}
+
+static gchar *
+show_hidden_arg(const gchar *text)
+{
+	return gctl_text_hide_arg(text, "bob:pw@a.test/x");
+}
+
+/* a body with as many secret members as @text has characters / 16 */
+static gchar *
+show_many_secrets(const gchar *text)
+{
+	g_autoptr(GString) body = NULL;
+	gsize n;
+	gsize i;
+
+	body = g_string_new("{\"a\":1");
+	n = strlen(text) / 16;
+	for (i = 0; i < n; i++)
+		g_string_append_printf(body, ",\"token%u\":\"x\"", (guint)i);
+	g_string_append_c(body, '}');
+	return gctl_api_json_redact(body->str);
+}
+
+typedef struct {
+	const gchar *name;
+	gchar *(*show)(const gchar *text);
+	const gchar *head;
+	const gchar *unit;	/* repeated until the text is that big */
+} BigText;
+
+#define BIG_TEXT(name, head, unit) \
+	{ name "/with-query", show_text, head, unit }, \
+	{ name "/no-query", show_text_no_query, head, unit }
+
+static const BigText big_texts[] = {
+	BIG_TEXT("plain", "", "a"),
+	BIG_TEXT("separator", "", "://"),
+	BIG_TEXT("separator-query", "", "://?'"),
+	BIG_TEXT("separator-at", "", "://@"),
+	BIG_TEXT("escaped", "", ":\\/\\/"),
+	BIG_TEXT("colon", "", ":"),
+	BIG_TEXT("one-slash", "", "http:/"),
+	BIG_TEXT("query", "?a=://", "&a=://"),
+	{ "request/query", gctl_request_url_for_message,
+	  "https://a.test/x?a=://", "&a=://" },
+	{ "request/query-at", gctl_request_url_for_message,
+	  "https://a.test/x?a=://@", "&a=://" },
+	{ "request/path", gctl_request_url_for_message,
+	  "https://a.test/x", "/a:b" },
+	{ "argument/at", gctl_arg_for_message, "", "@" },
+	{ "argument/separator", gctl_arg_for_message, "", "://@" },
+	{ "words", gctl_words_for_message, "", "a@b/c " },
+	{ "hidden-argument", show_hidden_arg, "", "bob:pw@a.test/" },
+	{ "body-secrets", show_many_secrets, "", "x" },
+	{ "body", gctl_api_json_redact, "{\"a\":\"x ", "://" }
+};
+
+static void
+test_big_text(gconstpointer data)
+{
+	const BigText *c = data;
+
+	if (g_test_subprocess()) {
+		g_autoptr(GString) text = NULL;
+		g_autofree gchar *shown = NULL;
+
+		text = g_string_new(c->head);
+		while (text->len < BIG_SIZE)
+			g_string_append(text, c->unit);
+		shown = c->show(text->str);
+		g_assert_nonnull(shown);
+		return;
+	}
+	/* a time limit needs another process */
+	g_test_trap_subprocess(NULL, BIG_LIMIT, G_TEST_SUBPROCESS_DEFAULT);
+	g_test_trap_assert_passed();
+}
+
 int
 main(int argc, char *argv[])
 {
+	guint i;
+
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/redact/url", test_url);
@@ -238,6 +414,13 @@ main(int argc, char *argv[])
 	g_test_add_func("/redact/option-error", test_option_error);
 	g_test_add_func("/redact/words", test_words);
 	g_test_add_func("/redact/body", test_body);
+	g_test_add_func("/redact/repo", test_repo);
+	for (i = 0; i < G_N_ELEMENTS(big_texts); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/redact/big/", big_texts[i].name, NULL);
+		g_test_add_data_func(path, &big_texts[i], test_big_text);
+	}
 
 	return g_test_run();
 }

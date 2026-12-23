@@ -40,7 +40,8 @@ gctl_url_for_message(const gchar *url);
  * For a word that need not be a URL.  One with "://" in it is printed as
  * gctl_url_for_message() does, also behind "--option=".  So is one
  * without a scheme that still has the form of a URL with user info
- * (TOKEN@HOST/PATH, USER:PASSWORD@HOST) or with a query (HOST/PATH?a=b).
+ * (TOKEN@HOST/PATH, USER:PASSWORD@HOST) or with a query (HOST/PATH?a=b),
+ * and one with a single slash behind the scheme (http:/USER@HOST).
  * Any other is printed as it is: "@scope/name", "v1@{2}" and
  * "me@example.test" are no URLs, and the "git" of git@HOST:PATH is no
  * secret.
@@ -51,13 +52,31 @@ gchar *
 gctl_arg_for_message(const gchar *arg);
 
 /*
+ * gctl_repo_for_message:
+ * @owner: the owner of a repository
+ * @repo: its name
+ *
+ * For a repository whose owner or name is from the command line or a
+ * remote, where it can be any word, also a URL.
+ *
+ * Returns: (transfer full): OWNER/REPO, as gctl_arg_for_message() prints
+ *     it
+ */
+gchar *
+gctl_repo_for_message(
+	const gchar *owner,
+	const gchar *repo
+);
+
+/*
  * gctl_text_for_message:
  * @text: (nullable): a text of another program, such as an error of git
  *     or a forge
  * @hide_query: whether to leave out query and fragment as well
  *
- * Leaves the user info out of every URL in @text.  A URL ends at
- * whitespace or a '"'.
+ * Leaves the user info out of every URL in @text, also of an http or
+ * https URL with one slash only.  A URL ends at whitespace or a '"'.  The
+ * time is linear in the length of @text, whatever is in it.
  *
  * Returns: (transfer full) (nullable): the text to print
  */
@@ -107,7 +126,7 @@ gctl_option_error_for_message(
  * info and the fragment are left out, and the value of a parameter that
  * is a secret by its name (gctl_name_is_secret()) is "***".  If an
  * argument became a part of the request and is itself a URL with user
- * info, that is left out too.
+ * info, that is left out too, with or without "://" in it.
  *
  * Returns: (transfer full): the URL to print
  */

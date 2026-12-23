@@ -405,6 +405,65 @@ parse_output_format(const gchar *name)
 }
 
 /*
+ * convert_for_console:
+ * @text: a text in UTF-8
+ * @charset: the character set of the console
+ *
+ * Does what g_convert_with_fallback() does with "?" as the fallback.
+ * That one needs 14 s and more for 2 MB of characters that @charset does
+ * not have, and @text can be a big answer of a forge.
+ *
+ * Returns: (transfer full) (nullable): @text in @charset, or %NULL if it
+ *     cannot be converted
+ */
+static gchar *
+convert_for_console(
+	const gchar *text,
+	const gchar *charset
+){
+	GString *out;
+	GIConv converter;
+	const gchar *p;
+	gchar buffer[64];
+	gchar *next;
+	gsize left;
+
+	if (!g_utf8_validate(text, -1, NULL))
+		return NULL;
+	converter = g_iconv_open(charset, "UTF-8");
+	if (converter == (GIConv)-1)
+		return NULL;
+
+	/*
+	 * One character at a time: at each one that is refused iconv() drops
+	 * what it has converted ahead, some thousand characters.
+	 */
+	out = g_string_sized_new(strlen(text));
+	for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+		gchar *in;
+		gsize in_left;
+
+		in = (gchar *)p;
+		in_left = (gsize)(g_utf8_next_char(p) - p);
+		next = buffer;
+		left = sizeof buffer;
+		if (g_iconv(converter, &in, &in_left, &next, &left) ==
+		    (gsize)-1)
+			g_string_append_c(out, '?');
+		else
+			g_string_append_len(out, buffer, next - buffer);
+	}
+
+	/* some character sets end with a sequence of their own */
+	next = buffer;
+	left = sizeof buffer;
+	g_iconv(converter, NULL, NULL, &next, &left);
+	g_string_append_len(out, buffer, next - buffer);
+	g_iconv_close(converter);
+	return g_string_free(out, FALSE);
+}
+
+/*
  * print_error_text:
  * @text: what g_printerr() was given
  *
@@ -422,8 +481,7 @@ print_error_text(const gchar *text)
 
 	shown = gctl_text_for_message(text, FALSE);
 	if (!g_get_console_charset(&charset))
-		converted = g_convert_with_fallback(shown, -1, charset,
-			"UTF-8", "?", NULL, NULL, NULL);
+		converted = convert_for_console(shown, charset);
 	fputs(converted != NULL ? converted : shown, stderr);
 	fflush(stderr);
 }

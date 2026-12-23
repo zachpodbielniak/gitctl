@@ -1327,7 +1327,9 @@ gctl_http_client_send_for_answer(
 	stdout_text = (data != NULL && len > 0)
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
-	shown_answer = gctl_text_for_message(stdout_text, TRUE);
+	/* made for an error only: every branch that prints it is one */
+	if (status >= 400)
+		shown_answer = gctl_text_for_message(stdout_text, TRUE);
 
 	if (without_token != NULL &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||

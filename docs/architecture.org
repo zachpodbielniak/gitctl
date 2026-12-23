@@ -88,10 +88,13 @@ Nothing gitctl prints may hold the user info of a URL, nor the query or fragment
 |-----------------------------------+----------------------------------------------------------------------|
 | =gctl_url_for_message()=          | what is a URL                                                        |
 | =gctl_arg_for_message()=          | any argument or config value; one that is no URL is printed as it is |
+| =gctl_repo_for_message()=         | OWNER/REPO, when either is from the command line or a remote         |
 | =gctl_text_for_message()=         | a text with URLs in it, such as an error of a library                |
 | =gctl_words_for_message()=        | a command line, such as an alias                                     |
 | =gctl_option_error_for_message()= | an error of =GOption=, which quotes the argument                     |
 | =gctl_request_url_for_message()=  | the URL of an API request                                            |
+
+An answer of a forge can be of any size and content, so all of them take a time that is linear in the length of the text.  Do not look for something up to the end of the text, or of a word, once per match: =g_str_has_prefix()= with a literal prefix does that too, because GLib makes it a =strlen()= of the whole text.  =/redact/big/= and =/cli/big-answer/= test it with 8 MB.
 
 As a last safety net =main()= installs a handler for =g_printerr()= that leaves user info out of whatever it is given.  It does not know a query from the rest of a message, so it does not replace the functions above.  Data of a forge that was asked for (a table, =--output json=, =gitctl api=) is printed as it came.
 

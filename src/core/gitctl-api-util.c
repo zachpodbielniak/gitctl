@@ -438,25 +438,22 @@ redact_node(JsonNode *node)
 		JsonObjectIter iter;
 		const gchar *member;
 		JsonNode *child;
-		g_autoptr(GPtrArray) secrets = NULL;
-		guint i;
 
 		obj = json_node_get_object(node);
-		secrets = g_ptr_array_new_with_free_func(g_free);
 
-		/* collect first: the object is not changed while iterating */
+		/*
+		 * The node of a secret is changed and not its member: to set
+		 * a member that exists json-glib looks through all of them.
+		 */
 		json_object_iter_init(&iter, obj);
 		while (json_object_iter_next(&iter, &member, &child)) {
 			if (gctl_name_is_secret(member) &&
-			    !JSON_NODE_HOLDS_NULL(child))
-				g_ptr_array_add(secrets, g_strdup(member));
-			else if (redact_node(child))
+			    !JSON_NODE_HOLDS_NULL(child)) {
+				json_node_init_string(child, "***");
 				changed = TRUE;
-		}
-		for (i = 0; i < secrets->len; i++) {
-			json_object_set_string_member(obj,
-				(const gchar *)g_ptr_array_index(secrets, i), "***");
-			changed = TRUE;
+			} else if (redact_node(child)) {
+				changed = TRUE;
+			}
 		}
 	} else if (JSON_NODE_HOLDS_ARRAY(node)) {
 		JsonArray *arr;
