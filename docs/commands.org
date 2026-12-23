@@ -24,6 +24,8 @@ These options apply to all commands:
 
 Global options may come before the noun or after the verb: =gitctl -o json pr list= and =gitctl pr list -o json= are the same.  When a verb has its own option with the same short letter, the verb's option wins after the verb (=release create -n= is =--notes=; =repo migrate -o= is =--owner=); use the long name (=--dry-run=, =--output=) there.  =--version= and =--license= are read only before the noun.
 
+=--repo= and =GITCTL_REPO= take =owner/repo= only. A URL, an scp-style remote (=git@host:a/b=), or a name with an empty, =.= or =..= component is refused with exit status 1 before any request is sent, and the message names the one that was wrong.
+
 Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
 
 * Output Formats
@@ -101,7 +103,13 @@ gitctl -o json pr list                      # List PRs as JSON
 gitctl pr checkout 42                       # Check out PR #42 locally
 gitctl pr comment 123 --body "LGTM"        # Comment on PR #123
 gitctl pr browse 123                        # Open PR #123 in browser
+gitctl -R other/thing pr checkout 42        # PR #42 of another repository
 #+end_src
+
+** Checkout
+=checkout= fetches the pull request into the local branch =pr-N= (=mr-N= on GitLab) and checks it out. It fetches from the configured remote (=--remote=, default =origin=). When =--repo= (or =GITCTL_REPO=) names a repository other than that remote's, it fetches from that repository's URL, built as for =repo clone= (see Clone URL below).
+
+An existing =pr-N= is never overwritten. Git moves it forward when the pull request only adds commits to it, and otherwise refuses with exit status 1: when the branch has other commits, or when it is checked out. The branch name does not say which repository it came from, so delete or rename =pr-N= before checking out the same number of another repository.
 
 * issue -- Issues
 ** Verbs
@@ -159,10 +167,10 @@ Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the 
 | =delete <owner/repo>= | Delete a repository (needs =--yes=) |
 | =star [owner/repo]=   | Star a repository                   |
 | =unstar [owner/repo]= | Remove the star from a repository   |
-| =browse=              | Open repository in web browser      |
+| =browse [owner/repo]= | Open repository in web browser      |
 
 ** Choosing the repository
-=get=, =edit=, =fork=, =clone=, =delete=, =star= and =unstar= act on the repository named by their argument, whatever checkout they run in. Where the argument is optional and left out, they act on the =--repo= (=-R=) repository, or else on the current checkout's.
+=get=, =edit=, =fork=, =clone=, =delete=, =star=, =unstar= and =browse= act on the repository named by their argument, whatever checkout they run in. Where the argument is optional and left out, they act on the =--repo= (=-R=) repository, or else on the current checkout's.
 
 The argument is split like =--repo=: everything before the last slash is the owner, so nested groups work (=group/sub/repo=). These are refused with exit status 1, before any request is sent:
 
@@ -170,6 +178,8 @@ The argument is split like =--repo=: everything before the last slash is the own
 - a URL or an scp-style remote (=https://host/a/b=, =git@host:a/b=);
 - more than one repository;
 - a repository that differs from =--repo= (or =GITCTL_REPO=).
+
+=list=, =create= and =migrate= refuse a second argument in the same way.
 
 The forge comes from the current checkout's remote or =--forge=, never from the argument.
 
@@ -219,6 +229,7 @@ gitctl repo get user/project                # View another repository
 gitctl repo delete --yes user/project       # Delete a repository
 gitctl repo edit user/project --visibility=private   # Make a repository private
 gitctl repo browse                          # Open repo in browser
+gitctl repo browse user/project             # Open another repository
 #+end_src
 
 * release -- Releases

@@ -108,6 +108,13 @@ cmd_repo_list(
 		return 1;
 	}
 
+	if (argc > 2 || (argc == 2 && owner != NULL))
+	{
+		g_printerr("error: only one owner may be given, but found "
+		           "extra argument '%s'\n", argv[argc - 1]);
+		return 1;
+	}
+
 	/*
 	 * Accept owner as a positional arg for convenience:
 	 *   gitctl repo list immutablue
@@ -242,58 +249,6 @@ cmd_repo_list(
 /* ── Target repository ───────────────────────────────────────────────── */
 
 /*
- * repo_parse_slug:
- * @arg: the OWNER/REPO argument
- * @out_owner: (out) (transfer full): owner or nested namespace
- * @out_repo: (out) (transfer full): repository name
- * @error: return location for a #GError
- *
- * Splits @arg as -R does, after refusing what that split would accept
- * but no forge has: a URL or scp-style remote (a ':' is not valid in a
- * repository path), an empty component, and "." or ".." (a local path).
- *
- * Returns: %TRUE on success
- */
-static gboolean
-repo_parse_slug(
-	const gchar  *arg,
-	gchar       **out_owner,
-	gchar       **out_repo,
-	GError      **error
-){
-	g_auto(GStrv) parts = NULL;
-	gint i;
-
-	if (strchr(arg, ':') != NULL)
-	{
-		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
-		            "'%s' is a URL; give the repository as owner/repo",
-		            arg);
-		return FALSE;
-	}
-
-	parts = g_strsplit(arg, "/", -1);
-	for (i = 0; parts[i] != NULL; i++)
-	{
-		if (parts[i][0] == '\0' ||
-		    g_strcmp0(parts[i], ".") == 0 ||
-		    g_strcmp0(parts[i], "..") == 0)
-			break;
-	}
-
-	if (parts[i] != NULL ||
-	    !gctl_split_owner_repo_slug(arg, out_owner, out_repo))
-	{
-		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
-		            "'%s' is not a repository; it must be in "
-		            "owner/repo format", arg);
-		return FALSE;
-	}
-
-	return TRUE;
-}
-
-/*
  * repo_select_target:
  * @app: the #GctlApp instance
  * @argc: argument count after option parsing
@@ -339,7 +294,7 @@ repo_select_target(
 		return FALSE;
 	}
 
-	if (!repo_parse_slug(argv[1], &owner, &repo, &error))
+	if (!gctl_parse_repo_slug(argv[1], &owner, &repo, &error))
 	{
 		g_printerr("error: %s\n", error->message);
 		return FALSE;
@@ -1764,8 +1719,8 @@ cmd_repo_delete(
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl repo browse".  Opens the repository in the browser.
- * No arguments required; uses the current repo context.
+ * Handles "gitctl repo browse [owner/repo]".  Opens the repository in
+ * the browser, the current checkout's without an argument.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -1778,10 +1733,13 @@ cmd_repo_browse(
 	g_autoptr(GHashTable) params = NULL;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
-	        "- open the repository in the browser", NULL))
+	        "[owner/repo] - open a repository in the browser", NULL))
 	{
 		return 1;
 	}
+
+	if (!repo_select_target(app, argc, argv, FALSE))
+		return 1;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
@@ -2487,6 +2445,14 @@ cmd_repo_migrate(
 		g_printerr("error: --to <forge> is required\n");
 		g_printerr("Usage: gitctl repo migrate <source-url> "
 		           "--to <forge> [options]\n");
+		ret = 1;
+		goto cleanup;
+	}
+
+	if (argc > 2)
+	{
+		g_printerr("error: only one source URL may be given, but found "
+		           "extra argument '%s'\n", argv[2]);
 		ret = 1;
 		goto cleanup;
 	}

@@ -10,6 +10,7 @@
 #define GCTL_COMPILATION
 
 #include "commands/gitctl-cmd-common-private.h"
+#include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
 #include <string.h>
@@ -271,6 +272,88 @@ remote_is_ssh(const gchar *remote_url)
 	       !g_str_has_prefix(remote_url, "http://");
 }
 
+/*
+ * remote_is_context_repo:
+ * @config: the configuration, for the forge's host names
+ * @context: the context, with any -R repository already applied
+ *
+ * Whether the checkout's own remote is the repository @context names.
+ * The remote may use the forge's ssh_host where @context has its
+ * default_host.  Forges ignore case in owner and repository names.
+ *
+ * Returns: %TRUE if both are the same repository on the same host
+ */
+static gboolean
+remote_is_context_repo(
+	GctlConfig       *config,
+	GctlForgeContext *context
+){
+	g_autofree gchar *remote_host = NULL;
+	g_autofree gchar *remote_owner = NULL;
+	g_autofree gchar *remote_repo = NULL;
+	const gchar *remote_url;
+	const gchar *host;
+	GctlForgeType ft;
+
+	remote_url = gctl_forge_context_get_remote_url(context);
+	host = gctl_forge_context_get_host(context);
+	ft = gctl_forge_context_get_forge_type(context);
+
+	if (remote_url == NULL || host == NULL ||
+	    !gctl_parse_remote_url(remote_url, &remote_host, &remote_owner,
+	                           &remote_repo, NULL))
+		return FALSE;
+
+	if (g_ascii_strcasecmp(remote_host, host) != 0 &&
+	    (g_strcmp0(remote_host,
+	               gctl_config_get_ssh_host(config, ft)) != 0 ||
+	     g_strcmp0(host, gctl_config_get_default_host(config, ft)) != 0))
+		return FALSE;
+
+	return g_ascii_strcasecmp(remote_owner,
+	           gctl_forge_context_get_owner(context)) == 0 &&
+	       g_ascii_strcasecmp(remote_repo,
+	           gctl_forge_context_get_repo_name(context)) == 0;
+}
+
+/*
+ * checkout_fetch_source:
+ * @app: application
+ * @context: forge context
+ *
+ * What `git fetch` must read a pull request from: the configured
+ * remote (--remote), unless -R names another repository, whose own URL
+ * is used then.  A pull request number means nothing in any other
+ * repository (VENTURE #942).
+ *
+ * Returns: (transfer full) (nullable): a remote name or URL, or %NULL
+ *     when the forge has no known host
+ */
+static gchar *
+checkout_fetch_source(
+	GctlApp          *app,
+	GctlForgeContext *context
+){
+	GctlConfig *config;
+	const gchar *host;
+
+	config = gctl_app_get_config(app);
+	if (!gctl_context_resolver_get_forced_repo(
+	        gctl_app_get_resolver(app), NULL, NULL) ||
+	    remote_is_context_repo(config, context))
+		return g_strdup(gctl_config_get_default_remote(config));
+
+	host = gctl_forge_context_get_host(context);
+	if (host == NULL)
+		return NULL;
+
+	return gctl_cmd_build_clone_url(
+		config, gctl_forge_context_get_forge_type(context), host,
+		gctl_forge_context_get_owner(context),
+		gctl_forge_context_get_repo_name(context),
+		remote_is_ssh(gctl_forge_context_get_remote_url(context)));
+}
+
 /**
  * handle_local_verb:
  * @app: application
@@ -375,11 +458,19 @@ handle_local_verb(
 	if (verb == GCTL_VERB_CHECKOUT) {
 		g_autofree gchar *branch = NULL;
 		g_autofree gchar *refspec = NULL;
+		g_autofree gchar *source = NULL;
 		const gchar *fetch[5];
 		const gchar *checkout[4];
 
 		if (id == NULL) {
 			g_printerr("error: checkout requires a pull request number\n");
+			return 1;
+		}
+
+		source = checkout_fetch_source(app, context);
+		if (source == NULL) {
+			g_printerr("error: cannot build the URL to fetch from "
+			           "without a host\n");
 			return 1;
 		}
 
@@ -393,7 +484,7 @@ handle_local_verb(
 
 		fetch[0] = "git";
 		fetch[1] = "fetch";
-		fetch[2] = "origin";
+		fetch[2] = source;
 		fetch[3] = refspec;
 		fetch[4] = NULL;
 		if (run_git(app, fetch) != 0)

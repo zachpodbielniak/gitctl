@@ -355,7 +355,7 @@ parse_ssh_scheme_url(
 }
 
 /*
- * parse_remote_url:
+ * gctl_parse_remote_url:
  * @url: the raw remote URL string
  * @out_host: (out) (transfer full): the hostname
  * @out_owner: (out) (transfer full): the repository owner
@@ -366,8 +366,8 @@ parse_ssh_scheme_url(
  *
  * Returns: %TRUE on success
  */
-static gboolean
-parse_remote_url(
+gboolean
+gctl_parse_remote_url(
 	const gchar  *url,
 	gchar       **out_host,
 	gchar       **out_owner,
@@ -486,7 +486,7 @@ gctl_context_resolver_resolve(
 
 	if (url != NULL) {
 		/* Step 2: Parse host, owner, repo from the URL */
-		if (!parse_remote_url(url, &host, &owner, &repo, error))
+		if (!gctl_parse_remote_url(url, &host, &owner, &repo, error))
 			return NULL;
 	}
 

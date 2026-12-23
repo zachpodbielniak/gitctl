@@ -94,6 +94,7 @@ typedef struct {
 	gchar    *remote;
 	gchar    *config;
 	gchar    *repo;
+	gboolean  repo_from_env;	/* @repo came from GITCTL_REPO */
 } GctlGlobalOptions;
 
 static gint parse_output_format(const gchar *name);
@@ -256,9 +257,10 @@ apply_global_options(
 		g_autofree gchar *owner = NULL;
 		g_autofree gchar *repo = NULL;
 
-		if (!gctl_split_owner_repo_slug(opts->repo, &owner, &repo)) {
-			g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
-			            "--repo must be in owner/repo format");
+		if (!gctl_parse_repo_slug(opts->repo, &owner, &repo, error)) {
+			g_prefix_error(error, "%s: ",
+			               opts->repo_from_env ? "GITCTL_REPO"
+			                                   : "--repo");
 			return FALSE;
 		}
 		gctl_context_resolver_set_forced_repo(
@@ -446,8 +448,10 @@ main(
 		early_opts.remote = g_strdup(g_getenv("GITCTL_REMOTE"));
 	if (early_opts.output == NULL)
 		early_opts.output = g_strdup(g_getenv("GITCTL_OUTPUT"));
-	if (early_opts.repo == NULL)
+	if (early_opts.repo == NULL) {
 		early_opts.repo = g_strdup(g_getenv("GITCTL_REPO"));
+		early_opts.repo_from_env = TRUE;
+	}
 
 	/* Handle --version */
 	if (opt_version) {

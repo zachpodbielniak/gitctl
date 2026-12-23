@@ -20,6 +20,8 @@
 #include <glib.h>
 #include <string.h>
 
+#include "gitctl-error.h"
+
 /*
  * gctl_strip_git_suffix:
  * @name: (nullable): a repository name that may end in ".git"
@@ -134,5 +136,79 @@ gctl_split_owner_repo_slug(
 	parts = g_strsplit(slug, "/", 0);
 	return gctl_split_owner_repo(parts, out_owner, out_repo);
 }
+
+/*
+ * gctl_parse_repo_slug:
+ * @arg: an OWNER/REPO argument, --repo or GITCTL_REPO
+ * @out_owner: (out) (transfer full): owner or nested namespace
+ * @out_repo: (out) (transfer full): repository name
+ * @error: return location for a #GError
+ *
+ * Splits @arg with gctl_split_owner_repo_slug(), after refusing what
+ * that split would accept but no forge has: a URL or scp-style remote
+ * (a ':' is not valid in a repository path), an empty component, and
+ * "." or ".." (a local path).
+ *
+ * Returns: %TRUE on success
+ */
+static inline gboolean
+gctl_parse_repo_slug(
+	const gchar  *arg,
+	gchar       **out_owner,
+	gchar       **out_repo,
+	GError      **error
+){
+	g_auto(GStrv) parts = NULL;
+	gint i;
+
+	if (strchr(arg, ':') != NULL)
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "'%s' is a URL; give the repository as owner/repo",
+		            arg);
+		return FALSE;
+	}
+
+	parts = g_strsplit(arg, "/", -1);
+	for (i = 0; parts[i] != NULL; i++)
+	{
+		if (parts[i][0] == '\0' ||
+		    g_strcmp0(parts[i], ".") == 0 ||
+		    g_strcmp0(parts[i], "..") == 0)
+			break;
+	}
+
+	if (parts[i] != NULL ||
+	    !gctl_split_owner_repo_slug(arg, out_owner, out_repo))
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "'%s' is not a repository; it must be in "
+		            "owner/repo format", arg);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * gctl_parse_remote_url:
+ * @url: a git remote URL (http(s)://, ssh:// or scp-style)
+ * @out_host: (out) (transfer full): the hostname
+ * @out_owner: (out) (transfer full): the repository owner
+ * @out_repo: (out) (transfer full): the repository name
+ * @error: return location for a #GError
+ *
+ * The parser the context resolver uses, in gitctl-context-resolver.c.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+gctl_parse_remote_url(
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo,
+	GError      **error
+);
 
 #endif /* GCTL_REMOTE_URL_PRIVATE_H */
