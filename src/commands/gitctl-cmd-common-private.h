@@ -781,7 +781,8 @@ gctl_cmd_url_for_message(const gchar *url);
  * ([user@]host:owner/repo) say that.  Everything else is refused: a path,
  * a file:// or git:// URL and a remote helper (ext::...), but also a
  * path that a server can read as another repository, with ".." or a
- * percent-encoded character in it, and a query or fragment.
+ * percent-encoded character in it, a query or fragment, and a '[' or ']'
+ * before the last '@'.
  *
  * Returns: %FALSE, with nothing set, if @url names no such repository
  */

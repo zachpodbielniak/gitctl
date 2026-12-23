@@ -220,6 +220,15 @@ gctl_cmd_parse_mirror_url(
 	g_autofree gchar *owner = NULL;
 	g_autofree gchar *repo = NULL;
 	const gchar *rest;
+	const gchar *at;
+
+	/*
+	 * git takes "[HOST]" for the host also where a user name stands:
+	 * it goes to the one in "[HOST]@OTHER:path", and the same in ssh://
+	 */
+	at = strrchr(url, '@');
+	if (at != NULL && strcspn(url, "[]") < (gsize)(at - url))
+		return FALSE;
 
 	/* GUri would resolve them, and not all of git's transports do */
 	if (has_dot_part(url))

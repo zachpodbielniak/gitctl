@@ -110,6 +110,8 @@ test_mirror_url(void)
 		{ "h.test:dst/copy.git", "h.test dst copy" },
 		{ "git@h.test:/dst/copy.git", "h.test dst copy" },
 		{ "git@[::1]:dst/copy.git", "::1 dst copy" },
+		{ "[::1]:dst/copy.git", "::1 dst copy" },
+		{ "ssh://git@[::1]:22/dst/copy.git", "::1 dst copy" },
 
 		{ "file:///srv/pub@h.test:dst/copy.git", NULL },
 		{ "FILE:///srv/dst/copy.git", NULL },
@@ -138,6 +140,14 @@ test_mirror_url(void)
 		{ "ssh://h.test%2Fdst%2Fpub@x.test/dst/copy.git", NULL },
 		{ "git@h.test:dst/../pub/copy.git", NULL },
 		{ "git@:dst/copy.git", NULL },
+		{ "[evil.test]@h.test:dst/copy.git", NULL },
+		{ "@[evil.test]@h.test:dst/copy.git", NULL },
+		{ "a@[evil.test]b@h.test:dst/copy.git", NULL },
+		{ "evil]@h.test:dst/copy.git", NULL },
+		{ "[git@h.test:22]:dst/copy.git", NULL },
+		{ "[git@h.test]:dst/copy.git", NULL },
+		{ "ssh://[evil.test]@h.test/dst/copy.git", NULL },
+		{ "ssh://a@[evil.test]@h.test/dst/copy.git", NULL },
 		{ "copy", NULL },
 		{ "", NULL }
 	};
