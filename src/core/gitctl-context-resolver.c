@@ -445,6 +445,26 @@ gctl_context_resolver_set_forced_repo(
 	self->forced_repo  = g_strdup(repo);
 }
 
+gboolean
+gctl_context_resolver_get_forced_repo(
+	GctlContextResolver  *self,
+	const gchar         **out_owner,
+	const gchar         **out_repo
+){
+	gboolean forced;
+
+	g_return_val_if_fail(GCTL_IS_CONTEXT_RESOLVER(self), FALSE);
+
+	/* the override counts only when it names a whole repository */
+	forced = self->forced_owner != NULL && self->forced_repo != NULL;
+	if (out_owner != NULL)
+		*out_owner = forced ? self->forced_owner : NULL;
+	if (out_repo != NULL)
+		*out_repo = forced ? self->forced_repo : NULL;
+
+	return forced;
+}
+
 GctlForgeContext *
 gctl_context_resolver_resolve(
 	GctlContextResolver  *self,

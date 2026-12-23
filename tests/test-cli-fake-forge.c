@@ -77,6 +77,12 @@ handle(
 	} else if (g_strcmp0(path,
 	           "/api/v1/repos/lightsite/journeys/actions/runs/14202") == 0) {
 		body = "{\"id\":14202,\"status\":\"success\"}";
+	} else if (g_strcmp0(path, "/api/v1/repos/other/thing") == 0 ||
+	           g_strcmp0(path, "/api/v1/repos/other/thing/forks") == 0 ||
+	           g_strcmp0(path, "/api/v1/user/starred/other/thing") == 0 ||
+	           g_strcmp0(path, "/api/v1/repos/lightsite/journeys") == 0) {
+		/* the named repository and the checkout's both exist */
+		body = "{\"id\":9,\"name\":\"fake\",\"private\":false}";
 	} else {
 		status = SOUP_STATUS_NOT_FOUND;
 		body = "{\"message\":\"The target couldn't be found.\"}";
@@ -136,6 +142,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 		"    hosts:\n"
 		"      - git.fake.test\n"
 		"      - fake-ssh-alias\n"
+		"      - second.fake.test\n"
 		"    default_host: git.fake.test\n"
 		"    ssh_host: fake-ssh-alias\n"
 		"    api_url: http://127.0.0.1:%u/api/v1\n",
@@ -148,6 +155,13 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	g_assert_cmpint(g_mkdir(fx->git_dir, 0700), ==, 0);
 	run_git(fx->git_dir, "init", "-q", NULL, NULL);
 	run_git(fx->git_dir, "remote", "add", "origin", ALIAS_REMOTE);
+}
+
+/* For table-driven tests, whose @data is the row and not a forge. */
+static void
+fixture_setup_forgejo(Fixture *fx, gconstpointer data)
+{
+	fixture_setup(fx, NULL);
 }
 
 static void
@@ -609,6 +623,270 @@ test_webhook_secret_masked_in_verbose(Fixture *fx, gconstpointer data)
 	g_assert_null(strstr(fx->out, "hunter2"));
 }
 
+/*
+ * The repo verbs act on their OWNER/REPO argument, not on the checkout
+ * they run in (lightsite/journeys) -- VENTURE #941.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *args[8];
+	const gchar *method;
+	const gchar *path;
+} RepoVerbCase;
+
+static const RepoVerbCase repo_verb_cases[] = {
+	{ "get", { "repo", "get", "other/thing", NULL },
+	  "GET", "/api/v1/repos/other/thing" },
+	{ "delete", { "repo", "delete", "--yes", "other/thing", NULL },
+	  "DELETE", "/api/v1/repos/other/thing" },
+	{ "fork", { "repo", "fork", "other/thing", NULL },
+	  "POST", "/api/v1/repos/other/thing/forks" },
+	{ "star", { "repo", "star", "other/thing", NULL },
+	  "PUT", "/api/v1/user/starred/other/thing" },
+	{ "unstar", { "repo", "unstar", "other/thing", NULL },
+	  "DELETE", "/api/v1/user/starred/other/thing" },
+	{ "edit", { "repo", "edit", "other/thing", "-d", "text", NULL },
+	  "PATCH", "/api/v1/repos/other/thing" },
+
+	/* an argument that agrees with -R, on either side of the noun */
+	{ "agrees-with-early-R",
+	  { "-R", "other/thing", "repo", "get", "other/thing", NULL },
+	  "GET", "/api/v1/repos/other/thing" },
+	{ "agrees-with-late-R",
+	  { "repo", "get", "other/thing", "-R", "other/thing", NULL },
+	  "GET", "/api/v1/repos/other/thing" },
+	{ "git-suffix", { "repo", "get", "other/thing.git", NULL },
+	  "GET", "/api/v1/repos/other/thing" },
+
+	/* no argument: -R, else the checkout */
+	{ "get-R-only", { "repo", "get", "-R", "other/thing", NULL },
+	  "GET", "/api/v1/repos/other/thing" },
+	{ "get-checkout", { "repo", "get", NULL },
+	  "GET", "/api/v1/repos/lightsite/journeys" },
+	{ "edit-checkout", { "repo", "edit", "-d", "text", NULL },
+	  "PATCH", "/api/v1/repos/lightsite/journeys" }
+};
+
+static void
+test_repo_verb_target(Fixture *fx, gconstpointer data)
+{
+	const RepoVerbCase *c = data;
+
+	run_gitctl_without_token(fx, c->args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_method, ==, c->method);
+	g_assert_cmpstr(fx->seen_path, ==, c->path);
+}
+
+/*
+ * Refused arguments: @err_part is in the message, the exit status is 1
+ * and the server sees no request at all.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *args[8];
+	const gchar *err_part;
+} RepoRefusalCase;
+
+static const RepoRefusalCase repo_refusal_cases[] = {
+	{ "get-no-slash", { "repo", "get", "thing", NULL },
+	  "owner/repo format" },
+	{ "delete-no-slash", { "repo", "delete", "--yes", "thing", NULL },
+	  "owner/repo format" },
+	{ "fork-no-slash", { "repo", "fork", "thing", NULL },
+	  "owner/repo format" },
+	{ "clone-no-slash", { "repo", "clone", "thing", NULL },
+	  "owner/repo format" },
+	{ "star-no-slash", { "repo", "star", "thing", NULL },
+	  "owner/repo format" },
+	{ "unstar-no-slash", { "repo", "unstar", "thing", NULL },
+	  "owner/repo format" },
+	{ "edit-no-slash", { "repo", "edit", "thing", "-d", "x", NULL },
+	  "owner/repo format" },
+	{ "empty", { "repo", "get", "", NULL }, "owner/repo format" },
+	{ "empty-owner", { "repo", "delete", "--yes", "/thing", NULL },
+	  "owner/repo format" },
+	{ "empty-repo", { "repo", "delete", "--yes", "other/", NULL },
+	  "owner/repo format" },
+	{ "empty-middle", { "repo", "delete", "--yes", "a//thing", NULL },
+	  "owner/repo format" },
+	{ "only-git-suffix", { "repo", "delete", "--yes", "other/.git", NULL },
+	  "owner/repo format" },
+	{ "local-path", { "repo", "delete", "--yes", "../thing", NULL },
+	  "owner/repo format" },
+	{ "https-url",
+	  { "repo", "delete", "--yes", "https://git.fake.test/a/b", NULL },
+	  "is a URL" },
+	{ "scp-remote",
+	  { "repo", "delete", "--yes", "git@git.fake.test:a/b.git", NULL },
+	  "is a URL" },
+	{ "two-arguments",
+	  { "repo", "delete", "--yes", "other/thing", "a/b", NULL },
+	  "only one repository" },
+	{ "early-R-differs",
+	  { "-R", "x/y", "repo", "delete", "--yes", "other/thing", NULL },
+	  "different repositories" },
+	{ "late-R-differs",
+	  { "repo", "delete", "--yes", "other/thing", "-R", "x/y", NULL },
+	  "different repositories" },
+	{ "delete-needs-argument", { "repo", "delete", "--yes", NULL },
+	  "identifier required" },
+	{ "fork-needs-argument", { "repo", "fork", NULL },
+	  "identifier required" },
+	{ "clone-needs-argument", { "repo", "clone", NULL },
+	  "identifier required" },
+	/* without --yes the warning names the repository, not the checkout */
+	{ "delete-warning", { "repo", "delete", "other/thing.git", NULL },
+	  "delete repository 'other/thing'" }
+};
+
+static void
+test_repo_verb_refusal(Fixture *fx, gconstpointer data)
+{
+	const RepoRefusalCase *c = data;
+
+	run_gitctl_without_token(fx, c->args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	g_assert_null(fx->seen_method);
+	g_assert_null(fx->seen_path);
+	g_assert_nonnull(strstr(fx->err, c->err_part));
+}
+
+/* outside a checkout there is no repository to fall back to */
+static void
+test_repo_get_outside_checkout(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "-f", "forgejo", "repo", "get", NULL };
+
+	run_git(fx->git_dir, "remote", "remove", "origin", NULL);
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	g_assert_null(fx->seen_method);
+	g_assert_nonnull(strstr(fx->err, "no repository given"));
+}
+
+/* a nested GitLab namespace is one URL-encoded project path */
+static void
+test_repo_get_nested_namespace(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"-n", "repo", "get", "group/sub/repo", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_null(fx->seen_method);
+	g_assert_nonnull(strstr(fx->err,
+		"/projects/group%2Fsub%2Frepo"));
+}
+
+/*
+ * repo clone builds its URL from the named repository.  The checkout's
+ * remote only decides between SSH and HTTPS (VENTURE #941).
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *remote;	/* origin, or NULL for no remote */
+	const gchar *args[8];
+	const gchar *url;
+} RepoCloneCase;
+
+static const RepoCloneCase repo_clone_cases[] = {
+	{ "ssh-alias", ALIAS_REMOTE,
+	  { "-n", "repo", "clone", "other/thing", NULL },
+	  "git@fake-ssh-alias:other/thing.git" },
+	{ "ssh-default-host", "ssh://git@git.fake.test/a/b.git",
+	  { "-n", "repo", "clone", "other/thing", NULL },
+	  "git@fake-ssh-alias:other/thing.git" },
+	/* ssh_host belongs to default_host, not to every host */
+	{ "ssh-second-host", "git@second.fake.test:a/b.git",
+	  { "-n", "repo", "clone", "other/thing", NULL },
+	  "git@second.fake.test:other/thing.git" },
+	{ "https", "https://git.fake.test/a/b.git",
+	  { "-n", "repo", "clone", "other/thing", NULL },
+	  "https://git.fake.test/other/thing.git" },
+	{ "no-remote", NULL,
+	  { "-n", "-f", "forgejo", "repo", "clone", "other/thing", NULL },
+	  "https://git.fake.test/other/thing.git" },
+	{ "nested", ALIAS_REMOTE,
+	  { "-n", "repo", "clone", "group/sub/repo", NULL },
+	  "git@fake-ssh-alias:group/sub/repo.git" },
+	{ "with-R", ALIAS_REMOTE,
+	  { "-n", "-R", "other/thing", "repo", "clone", "other/thing", NULL },
+	  "git@fake-ssh-alias:other/thing.git" }
+};
+
+static void
+test_repo_clone_url(Fixture *fx, gconstpointer data)
+{
+	const RepoCloneCase *c = data;
+	g_autofree gchar *shown = NULL;
+
+	if (c->remote != NULL)
+		run_git(fx->git_dir, "remote", "set-url", "origin", c->remote);
+	else
+		run_git(fx->git_dir, "remote", "remove", "origin", NULL);
+
+	run_gitctl_without_token(fx, c->args);
+
+	g_assert_cmpint(fx->status, ==, 0);
+	shown = g_strconcat(fx->out, fx->err, NULL);
+	g_assert_nonnull(strstr(shown, "clone"));
+	g_assert_nonnull(strstr(shown, c->url));
+	g_assert_null(strstr(shown, "journeys"));
+}
+
+/*
+ * add_repo_target_tests:
+ *
+ * Registers one test per row of the tables above, so that a failure
+ * names the verb or refusal it is about.
+ */
+static void
+add_repo_target_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(repo_verb_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-target/",
+			repo_verb_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_verb_cases[i],
+			fixture_setup_forgejo, test_repo_verb_target,
+			fixture_teardown);
+	}
+	for (i = 0; i < G_N_ELEMENTS(repo_refusal_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-refusal/",
+			repo_refusal_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_refusal_cases[i],
+			fixture_setup_forgejo, test_repo_verb_refusal,
+			fixture_teardown);
+	}
+	for (i = 0; i < G_N_ELEMENTS(repo_clone_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/repo-clone/",
+			repo_clone_cases[i].name, NULL);
+		g_test_add(path, Fixture, &repo_clone_cases[i],
+			fixture_setup_forgejo, test_repo_clone_url,
+			fixture_teardown);
+	}
+	g_test_add("/cli/repo-refusal/get-outside-checkout", Fixture, NULL,
+		fixture_setup, test_repo_get_outside_checkout,
+		fixture_teardown);
+	g_test_add("/cli/repo-target/gitlab-nested", Fixture, "gitlab",
+		fixture_setup, test_repo_get_nested_namespace,
+		fixture_teardown);
+}
+
 int
 main(
 	int     argc,
@@ -669,6 +947,8 @@ main(
 		fixture_setup, test_dry_run_after_verb, fixture_teardown);
 	g_test_add("/cli/options/verb-short-option-wins", Fixture, NULL,
 		fixture_setup, test_verb_short_option_wins, fixture_teardown);
+
+	add_repo_target_tests();
 
 	return g_test_run();
 }

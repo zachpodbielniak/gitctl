@@ -148,15 +148,33 @@ Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the 
 
 * repo -- Repositories
 ** Verbs
-| Verb                 | Description                    |
-|----------------------+--------------------------------|
-| =list=               | List repositories              |
-| =get [name]=         | View repository details        |
-| =create <name>=      | Create a new repository        |
-| =fork [owner/repo]=  | Fork a repository              |
-| =clone <owner/repo>= | Clone a repository             |
-| =delete <name>=      | Delete a repository            |
-| =browse=             | Open repository in web browser |
+| Verb                  | Description                         |
+|-----------------------+-------------------------------------|
+| =list=                | List repositories                   |
+| =get [owner/repo]=    | View repository details             |
+| =create <name>=       | Create a new repository             |
+| =edit [owner/repo]=   | Change repository settings          |
+| =fork <owner/repo>=   | Fork a repository                   |
+| =clone <owner/repo>=  | Clone a repository                  |
+| =delete <owner/repo>= | Delete a repository (needs =--yes=) |
+| =star [owner/repo]=   | Star a repository                   |
+| =unstar [owner/repo]= | Remove the star from a repository   |
+| =browse=              | Open repository in web browser      |
+
+** Choosing the repository
+=get=, =edit=, =fork=, =clone=, =delete=, =star= and =unstar= act on the repository named by their argument, whatever checkout they run in. Where the argument is optional and left out, they act on the =--repo= (=-R=) repository, or else on the current checkout's.
+
+The argument is split like =--repo=: everything before the last slash is the owner, so nested groups work (=group/sub/repo=). These are refused with exit status 1, before any request is sent:
+
+- a name without a slash, or with an empty, =.= or =..= component;
+- a URL or an scp-style remote (=https://host/a/b=, =git@host:a/b=);
+- more than one repository;
+- a repository that differs from =--repo= (or =GITCTL_REPO=).
+
+The forge comes from the current checkout's remote or =--forge=, never from the argument.
+
+** Clone URL
+=clone= builds the URL from the named repository. When the current checkout's remote uses SSH the URL is =git@HOST:OWNER/REPO.git=, where =HOST= is the configured =ssh_host= if the forge's =default_host= is meant; otherwise it is =https://HOST/OWNER/REPO.git=. A port or user name in the current remote is not carried over: put them in =~/.ssh/config= under the =ssh_host= alias.
 
 ** Create Options
 | Option                   | Description                                             |
@@ -179,6 +197,8 @@ gitctl repo get                             # View current repo details
 gitctl repo create myproject --private      # Create a private repo
 gitctl repo fork user/project               # Fork a repository
 gitctl repo clone user/project              # Clone a repository
+gitctl repo get user/project                # View another repository
+gitctl repo delete --yes user/project       # Delete a repository
 gitctl repo browse                          # Open repo in browser
 #+end_src
 

@@ -213,6 +213,64 @@ run_git(
 	return 0;
 }
 
+gchar *
+gctl_cmd_build_clone_url(
+	GctlConfig     *config,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *owner,
+	const gchar    *repo,
+	gboolean        use_ssh
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_val_if_fail(host != NULL, NULL);
+	g_return_val_if_fail(repo != NULL, NULL);
+
+	if (owner != NULL)
+		path = g_strdup_printf("%s/%s.git", owner, repo);
+	else
+		path = g_strdup_printf("%s.git", repo);
+
+	if (!use_ssh)
+		return g_strdup_printf("https://%s/%s", host, path);
+
+	/*
+	 * ssh_host is the SSH name of the forge's default_host (e.g.
+	 * git-ssh.example.com for git.example.com).  Another host of the
+	 * same forge type, such as codeberg.org beside a self-hosted
+	 * Forgejo, is a different server and keeps its own name.
+	 */
+	if (g_strcmp0(host, gctl_config_get_default_host(
+		config, forge_type)) == 0)
+	{
+		const gchar *ssh_host;
+
+		ssh_host = gctl_config_get_ssh_host(config, forge_type);
+		if (ssh_host != NULL)
+			host = ssh_host;
+	}
+
+	return g_strdup_printf("git@%s:%s", host, path);
+}
+
+/*
+ * remote_is_ssh:
+ * @remote_url: (nullable): the checkout's remote URL
+ *
+ * The resolver accepts http(s)://, ssh:// and scp-style remotes only,
+ * so whatever is not HTTP is SSH.
+ *
+ * Returns: %TRUE if @remote_url is reached over SSH
+ */
+static gboolean
+remote_is_ssh(const gchar *remote_url)
+{
+	return remote_url != NULL &&
+	       !g_str_has_prefix(remote_url, "https://") &&
+	       !g_str_has_prefix(remote_url, "http://");
+}
+
 /**
  * handle_local_verb:
  * @app: application
@@ -292,14 +350,20 @@ handle_local_verb(
 		g_autofree gchar *url = NULL;
 		const gchar *argv[4];
 
-		if (gctl_forge_context_get_remote_url(context) != NULL)
-			url = g_strdup(gctl_forge_context_get_remote_url(context));
-		else if (host != NULL && owner != NULL && repo != NULL)
-			url = g_strdup_printf("https://%s/%s/%s.git", host, owner, repo);
-		else {
-			g_printerr("error: cannot clone without a repository URL\n");
+		if (host == NULL || owner == NULL || repo == NULL) {
+			g_printerr("error: cannot build clone URL without host/owner/repo\n");
 			return 1;
 		}
+
+		/*
+		 * The context's remote_url is the checkout's own remote,
+		 * whatever owner/repo was asked for, so it never names the
+		 * repository to clone (VENTURE #941).  It only says how the
+		 * user reaches forges from here: over SSH or HTTPS.
+		 */
+		url = gctl_cmd_build_clone_url(
+			gctl_app_get_config(app), ft, host, owner, repo,
+			remote_is_ssh(gctl_forge_context_get_remote_url(context)));
 
 		argv[0] = "git";
 		argv[1] = "clone";
@@ -414,6 +478,21 @@ gctl_cmd_execute_verb(
 	local_ret = handle_local_verb(app, kind, verb, context, id);
 	if (local_ret >= 0)
 		return local_ret;
+
+	/*
+	 * Outside a checkout the resolver falls back to the default forge
+	 * with no owner or repository.  A repo verb must then stop: its
+	 * path would expand to "/repos//".
+	 */
+	if (kind == GCTL_RESOURCE_KIND_REPO &&
+	    verb != GCTL_VERB_LIST && verb != GCTL_VERB_CREATE &&
+	    (gctl_forge_context_get_owner(context) == NULL ||
+	     gctl_forge_context_get_repo_name(context) == NULL))
+	{
+		g_printerr("error: no repository given and not inside a "
+		           "checkout of one; name it as owner/repo\n");
+		return 1;
+	}
 
 	if (id != NULL && params != NULL) {
 		g_hash_table_insert(params, g_strdup("number"), g_strdup(id));

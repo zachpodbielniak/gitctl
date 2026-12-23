@@ -109,6 +109,27 @@ gctl_context_resolver_set_forced_repo(
 	const gchar          *repo
 );
 
+/**
+ * gctl_context_resolver_get_forced_repo:
+ * @self: a #GctlContextResolver
+ * @out_owner: (out) (optional) (nullable) (transfer none): return
+ *     location for the forced owner or namespace
+ * @out_repo: (out) (optional) (nullable) (transfer none): return
+ *     location for the forced repository name
+ *
+ * Reads the override set with gctl_context_resolver_set_forced_repo().
+ * Both locations are set to %NULL when there is none.  The strings
+ * belong to @self and are valid until the override is next changed.
+ *
+ * Returns: %TRUE if a repository is forced
+ */
+gboolean
+gctl_context_resolver_get_forced_repo(
+	GctlContextResolver  *self,
+	const gchar         **out_owner,
+	const gchar         **out_repo
+);
+
 G_END_DECLS
 
 #endif /* GCTL_CONTEXT_RESOLVER_H */

@@ -697,6 +697,31 @@ gctl_cmd_ensure_repo_visibility(
 	gboolean          verbose
 );
 
+/**
+ * gctl_cmd_build_clone_url:
+ * @config: the configuration, for the forge's ssh_host
+ * @forge_type: the forge
+ * @host: the forge's HTTPS host
+ * @owner: (nullable): owner or nested namespace
+ * @repo: repository name
+ * @use_ssh: %TRUE for an SSH URL, %FALSE for HTTPS
+ *
+ * Builds "https://HOST/OWNER/REPO.git" or "git@HOST:OWNER/REPO.git".
+ * The SSH form uses the configured ssh_host when @host is the forge's
+ * default host.
+ *
+ * Returns: (transfer full) (nullable): the clone URL
+ */
+gchar *
+gctl_cmd_build_clone_url(
+	GctlConfig     *config,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *owner,
+	const gchar    *repo,
+	gboolean        use_ssh
+);
+
 gint
 gctl_cmd_execute_verb(
 	GctlApp          *app,

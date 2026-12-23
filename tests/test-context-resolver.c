@@ -666,6 +666,34 @@ test_resolver_ssh_nested_namespace(void)
 	cleanup_temp_repo(tmpdir);
 }
 
+/* the getter reads back the override, and clears with it */
+static void
+test_resolver_get_forced_repo(void)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlContextResolver) resolver = NULL;
+	const gchar *owner = "stale";
+	const gchar *repo = "stale";
+
+	config = gctl_config_new();
+	resolver = gctl_context_resolver_new(config);
+
+	g_assert_false(gctl_context_resolver_get_forced_repo(
+		resolver, &owner, &repo));
+	g_assert_null(owner);
+	g_assert_null(repo);
+
+	gctl_context_resolver_set_forced_repo(resolver, "group/sub", "tools");
+	g_assert_true(gctl_context_resolver_get_forced_repo(
+		resolver, &owner, &repo));
+	g_assert_cmpstr(owner, ==, "group/sub");
+	g_assert_cmpstr(repo, ==, "tools");
+
+	gctl_context_resolver_set_forced_repo(resolver, NULL, NULL);
+	g_assert_false(gctl_context_resolver_get_forced_repo(
+		resolver, NULL, NULL));
+}
+
 int
 main(
 	int     argc,
@@ -677,6 +705,7 @@ main(
 	g_test_add_func("/context-resolver/new", test_resolver_new);
 	g_test_add_func("/context-resolver/forced-forge", test_resolver_forced_forge);
 	g_test_add_func("/context-resolver/forced-repo", test_resolver_forced_repo);
+	g_test_add_func("/context-resolver/get-forced-repo", test_resolver_get_forced_repo);
 	g_test_add_func("/context-resolver/resolve-no-remote", test_resolver_resolve_no_remote);
 	g_test_add_func("/context-resolver/resolve-no-remote-no-forge", test_resolver_resolve_no_remote_no_forge);
 

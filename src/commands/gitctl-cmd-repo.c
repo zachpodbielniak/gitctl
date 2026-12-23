@@ -239,6 +239,128 @@ cmd_repo_list(
 	return ret;
 }
 
+/* ── Target repository ───────────────────────────────────────────────── */
+
+/*
+ * repo_parse_slug:
+ * @arg: the OWNER/REPO argument
+ * @out_owner: (out) (transfer full): owner or nested namespace
+ * @out_repo: (out) (transfer full): repository name
+ * @error: return location for a #GError
+ *
+ * Splits @arg as -R does, after refusing what that split would accept
+ * but no forge has: a URL or scp-style remote (a ':' is not valid in a
+ * repository path), an empty component, and "." or ".." (a local path).
+ *
+ * Returns: %TRUE on success
+ */
+static gboolean
+repo_parse_slug(
+	const gchar  *arg,
+	gchar       **out_owner,
+	gchar       **out_repo,
+	GError      **error
+){
+	g_auto(GStrv) parts = NULL;
+	gint i;
+
+	if (strchr(arg, ':') != NULL)
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "'%s' is a URL; give the repository as owner/repo",
+		            arg);
+		return FALSE;
+	}
+
+	parts = g_strsplit(arg, "/", -1);
+	for (i = 0; parts[i] != NULL; i++)
+	{
+		if (parts[i][0] == '\0' ||
+		    g_strcmp0(parts[i], ".") == 0 ||
+		    g_strcmp0(parts[i], "..") == 0)
+			break;
+	}
+
+	if (parts[i] != NULL ||
+	    !gctl_split_owner_repo_slug(arg, out_owner, out_repo))
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "'%s' is not a repository; it must be in "
+		            "owner/repo format", arg);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * repo_select_target:
+ * @app: the #GctlApp instance
+ * @argc: argument count after option parsing
+ * @argv: argument vector after option parsing; argv[0] is the verb
+ * @required: whether the verb needs the OWNER/REPO argument
+ *
+ * Makes the verb act on its OWNER/REPO argument by forcing it on the
+ * resolver, exactly as -R does, so that request paths and clone URLs
+ * are built from it and not from the checkout (VENTURE #941).  Without
+ * an argument the target stays the -R repository or the checkout's.
+ * An argument that disagrees with -R is refused: guessing which one
+ * was meant could delete the wrong repository.
+ *
+ * Returns: %TRUE on success, %FALSE after printing the error
+ */
+static gboolean
+repo_select_target(
+	GctlApp   *app,
+	gint       argc,
+	gchar    **argv,
+	gboolean   required
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	GctlContextResolver *resolver;
+	const gchar *forced_owner;
+	const gchar *forced_repo;
+
+	if (argc < 2 && !required)
+		return TRUE;
+
+	if (argc != 2)
+	{
+		if (argc < 2)
+			g_printerr("error: repository identifier required "
+			           "(owner/repo)\n");
+		else
+			g_printerr("error: only one repository may be given, "
+			           "but found extra argument '%s'\n", argv[2]);
+		g_printerr("Usage: gitctl repo %s [options] %s\n", argv[0],
+		           required ? "<owner/repo>" : "[owner/repo]");
+		return FALSE;
+	}
+
+	if (!repo_parse_slug(argv[1], &owner, &repo, &error))
+	{
+		g_printerr("error: %s\n", error->message);
+		return FALSE;
+	}
+
+	resolver = gctl_app_get_resolver(app);
+	if (gctl_context_resolver_get_forced_repo(
+	        resolver, &forced_owner, &forced_repo) &&
+	    (g_strcmp0(owner, forced_owner) != 0 ||
+	     g_strcmp0(repo, forced_repo) != 0))
+	{
+		g_printerr("error: argument '%s/%s' and --repo (or GITCTL_REPO) "
+		           "'%s/%s' name different repositories\n",
+		           owner, repo, forced_owner, forced_repo);
+		return FALSE;
+	}
+
+	gctl_context_resolver_set_forced_repo(resolver, owner, repo);
+	return TRUE;
+}
+
 /* ── repo get ────────────────────────────────────────────────────────── */
 
 /**
@@ -247,7 +369,8 @@ cmd_repo_list(
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl repo get <owner/repo>".
+ * Handles "gitctl repo get [owner/repo]".  Without an argument, shows
+ * the repository of the current checkout.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -259,30 +382,24 @@ cmd_repo_get(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
-	const gchar *owner_repo;
 
 	GOptionEntry entries[] = {
 		{ NULL }
 	};
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
-	        "<owner/repo> - view a repository", entries))
+	        "[owner/repo] - view a repository", entries))
 	{
 		return 1;
 	}
 
-	if (argc < 2)
-	{
-		g_printerr("error: repository identifier required (owner/repo)\n");
-		g_printerr("Usage: gitctl repo get <owner/repo>\n");
+	if (!repo_select_target(app, argc, argv, FALSE))
 		return 1;
-	}
 
-	owner_repo = argv[1];
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                             GCTL_VERB_GET, owner_repo, params);
+	                             GCTL_VERB_GET, NULL, params);
 }
 
 /* ── repo create ─────────────────────────────────────────────────────── */
@@ -1213,7 +1330,6 @@ cmd_repo_create(
 		g_autofree gchar *clone_url = NULL;
 		g_autoptr(GSubprocess) clone_proc = NULL;
 		g_autoptr(GError) clone_err = NULL;
-		gboolean use_ssh;
 
 		cfg = gctl_app_get_config(app);
 		res = gctl_app_get_resolver(app);
@@ -1259,44 +1375,9 @@ cmd_repo_create(
 				clone_owner = g_strdup(eu);
 		}
 
-		use_ssh = clone_ssh;
-
 		if (host != NULL)
-		{
-			if (use_ssh)
-			{
-				/*
-				 * Use ssh_host from config if set (e.g.
-				 * git-ssh.podbielniak.com vs git.podbielniak.com).
-				 * Falls back to the default host.
-				 */
-				const gchar *ssh_host;
-
-				ssh_host = gctl_config_get_ssh_host(cfg, ft);
-				if (ssh_host == NULL)
-					ssh_host = host;
-
-				if (clone_owner != NULL)
-					clone_url = g_strdup_printf(
-						"git@%s:%s/%s.git",
-						ssh_host, clone_owner, repo_name);
-				else
-					clone_url = g_strdup_printf(
-						"git@%s:%s.git",
-						ssh_host, repo_name);
-			}
-			else
-			{
-				if (clone_owner != NULL)
-					clone_url = g_strdup_printf(
-						"https://%s/%s/%s.git",
-						host, clone_owner, repo_name);
-				else
-					clone_url = g_strdup_printf(
-						"https://%s/%s.git",
-						host, repo_name);
-			}
-		}
+			clone_url = gctl_cmd_build_clone_url(
+				cfg, ft, host, clone_owner, repo_name, clone_ssh);
 
 		if (clone_url != NULL)
 		{
@@ -1403,8 +1484,9 @@ cmd_repo_create(
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl repo edit [options]".  Edits repository settings
- * such as visibility, description, default branch, and feature toggles.
+ * Handles "gitctl repo edit [owner/repo] [options]".  Edits repository
+ * settings such as visibility, description, default branch, and feature
+ * toggles, of the current checkout's repository without an argument.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -1459,10 +1541,13 @@ cmd_repo_edit(
 	};
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
-	        "- edit repository settings", entries))
+	        "[owner/repo] - edit repository settings", entries))
 	{
 		return 1;
 	}
+
+	if (!repo_select_target(app, argc, argv, FALSE))
+		return 1;
 
 	/* At least one option must be specified */
 	if (description == NULL && visibility == NULL &&
@@ -1473,7 +1558,7 @@ cmd_repo_edit(
 	    !archive && !unarchive)
 	{
 		g_printerr("error: at least one setting must be specified\n");
-		g_printerr("Usage: gitctl repo edit [options]\n");
+		g_printerr("Usage: gitctl repo edit [owner/repo] [options]\n");
 		g_printerr("  -d, --description DESC    Set description\n");
 		g_printerr("  --visibility VIS          Set public/private/internal\n");
 		g_printerr("  --default-branch BRANCH   Set default branch\n");
@@ -1558,7 +1643,6 @@ cmd_repo_fork(
 	gchar   **argv
 ){
 	g_autoptr(GHashTable) params = NULL;
-	const gchar *owner_repo;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "<owner/repo> - fork a repository", NULL))
@@ -1566,18 +1650,13 @@ cmd_repo_fork(
 		return 1;
 	}
 
-	if (argc < 2)
-	{
-		g_printerr("error: repository identifier required (owner/repo)\n");
-		g_printerr("Usage: gitctl repo fork <owner/repo>\n");
+	if (!repo_select_target(app, argc, argv, TRUE))
 		return 1;
-	}
 
-	owner_repo = argv[1];
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                             GCTL_VERB_FORK, owner_repo, params);
+	                             GCTL_VERB_FORK, NULL, params);
 }
 
 /* ── repo clone ──────────────────────────────────────────────────────── */
@@ -1599,7 +1678,6 @@ cmd_repo_clone(
 	gchar   **argv
 ){
 	g_autoptr(GHashTable) params = NULL;
-	const gchar *owner_repo;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "<owner/repo> - clone a repository", NULL))
@@ -1607,18 +1685,13 @@ cmd_repo_clone(
 		return 1;
 	}
 
-	if (argc < 2)
-	{
-		g_printerr("error: repository identifier required (owner/repo)\n");
-		g_printerr("Usage: gitctl repo clone <owner/repo>\n");
+	if (!repo_select_target(app, argc, argv, TRUE))
 		return 1;
-	}
 
-	owner_repo = argv[1];
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                             GCTL_VERB_CLONE, owner_repo, params);
+	                             GCTL_VERB_CLONE, NULL, params);
 }
 
 /* ── repo delete ─────────────────────────────────────────────────────── */
@@ -1642,7 +1715,6 @@ cmd_repo_delete(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
-	const gchar *owner_repo;
 	gboolean opt_yes = FALSE;
 
 	GOptionEntry entries[] = {
@@ -1657,20 +1729,20 @@ cmd_repo_delete(
 		return 1;
 	}
 
-	if (argc < 2)
-	{
-		g_printerr("error: repository identifier required (owner/repo)\n");
-		g_printerr("Usage: gitctl repo delete [--yes] <owner/repo>\n");
+	if (!repo_select_target(app, argc, argv, TRUE))
 		return 1;
-	}
-
-	owner_repo = argv[1];
 
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
-		g_printerr("warning: this will PERMANENTLY delete repository '%s'\n",
-		           owner_repo);
+		const gchar *owner;
+		const gchar *repo;
+
+		/* name what the request would be built from, not the argument */
+		gctl_context_resolver_get_forced_repo(
+			gctl_app_get_resolver(app), &owner, &repo);
+		g_printerr("warning: this will PERMANENTLY delete repository '%s/%s'\n",
+		           owner, repo);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -1681,7 +1753,7 @@ cmd_repo_delete(
 		g_hash_table_insert(params, g_strdup("confirm"), g_strdup("true"));
 
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                             GCTL_VERB_DELETE, owner_repo, params);
+	                             GCTL_VERB_DELETE, NULL, params);
 }
 
 /* ── repo browse ─────────────────────────────────────────────────────── */
@@ -1737,7 +1809,6 @@ cmd_repo_star(
 	gchar   **argv
 ){
 	g_autoptr(GHashTable) params = NULL;
-	const gchar *owner_repo;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "[owner/repo] - star a repository", NULL))
@@ -1745,12 +1816,13 @@ cmd_repo_star(
 		return 1;
 	}
 
+	if (!repo_select_target(app, argc, argv, FALSE))
+		return 1;
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
-	owner_repo = (argc >= 2) ? argv[1] : NULL;
-
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                             GCTL_VERB_STAR, owner_repo, params);
+	                             GCTL_VERB_STAR, NULL, params);
 }
 
 /* ── repo unstar ─────────────────────────────────────────────────────── */
@@ -1774,7 +1846,6 @@ cmd_repo_unstar(
 	gchar   **argv
 ){
 	g_autoptr(GHashTable) params = NULL;
-	const gchar *owner_repo;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "[owner/repo] - unstar a repository", NULL))
@@ -1782,12 +1853,13 @@ cmd_repo_unstar(
 		return 1;
 	}
 
+	if (!repo_select_target(app, argc, argv, FALSE))
+		return 1;
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
-	owner_repo = (argc >= 2) ? argv[1] : NULL;
-
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                             GCTL_VERB_UNSTAR, owner_repo, params);
+	                             GCTL_VERB_UNSTAR, NULL, params);
 }
 
 /* ── repo migrate ────────────────────────────────────────────────────── */
