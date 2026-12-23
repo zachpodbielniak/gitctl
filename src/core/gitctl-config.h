@@ -211,35 +211,85 @@ gctl_config_get_api_url_for_host(
 );
 
 /**
+ * gctl_config_get_host_token:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType of @host
+ * @host: (nullable): a hostname, possibly the forge's `ssh_host`
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns the `token` / `token_file` of the `forges.<forge>.hosts`
+ * entry for @host.  %NULL without @error means the host has none of its
+ * own; %NULL with @error means it has one that cannot be used, and no
+ * other credential may be sent in its place.
+ *
+ * Returns: (transfer none) (nullable): the token, or %NULL
+ */
+const gchar *
+gctl_config_get_host_token(
+	GctlConfig     *self,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	GError        **error
+);
+
+/**
  * gctl_config_get_host_token_for_url:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType that owns the request
+ * @host: (nullable): the forge host the request is for, or %NULL for
+ *     the default host
  * @url: the request URL
+ * @error: (nullable): return location for a #GError
  *
  * Returns the `token` / `token_file` of the `forges.<forge>.hosts`
- * entry whose API origin (its `api_url`, else derived from `host`)
- * is the origin of @url.
+ * entry that a request to @url uses: the entry of @host, else the one
+ * whose API origin (its `api_url`, else derived from `host`) is the
+ * origin of @url.  %NULL with @error set means the entry's token cannot
+ * be used and the request must not be sent.
  *
  * Returns: (transfer none) (nullable): the token, or %NULL
  */
 const gchar *
 gctl_config_get_host_token_for_url(
+	GctlConfig     *self,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *url,
+	GError        **error
+);
+
+/**
+ * gctl_config_host_takes_forge_token:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType of @host
+ * @host: (nullable): a hostname, possibly the forge's `ssh_host`
+ *
+ * Says whether the forge-level credential (config `token` /
+ * `token_file` or the forge's token environment variables) may be used
+ * for @host: only the default host and its `ssh_host` alias, and only
+ * without a `token` or `token_file` of its own.
+ *
+ * Returns: %TRUE if it may
+ */
+gboolean
+gctl_config_host_takes_forge_token(
 	GctlConfig    *self,
 	GctlForgeType  forge_type,
-	const gchar   *url
+	const gchar   *host
 );
 
 /**
  * gctl_config_url_takes_forge_token:
  * @self: a #GctlConfig
  * @forge_type: the #GctlForgeType that owns the request
+ * @host: (nullable): the forge host the request is for, if known
  * @url: the request URL
  *
  * Says whether the forge-level credential (config `token` /
  * `token_file` or the forge's token environment variables) may be
- * sent to @url: only to origins the forge-level config serves.  A
- * `hosts` list replaces that forge's built-in hosts, so the built-in
- * origin stops taking the token once its host is no longer mapped.
+ * sent to @url: only to the forge-level `api_url` and the origins of
+ * the default host and its `ssh_host` alias, and not for a @host with a
+ * token of its own.
  *
  * Returns: %TRUE if it may
  */
@@ -247,6 +297,7 @@ gboolean
 gctl_config_url_takes_forge_token(
 	GctlConfig    *self,
 	GctlForgeType  forge_type,
+	const gchar   *host,
 	const gchar   *url
 );
 

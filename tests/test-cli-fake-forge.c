@@ -11,6 +11,7 @@
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <string.h>
+#include <unistd.h>
 
 #define GITCTL_BINARY GCTL_DEV_MODULE_DIR "/../gitctl"
 
@@ -30,10 +31,18 @@ typedef struct {
 	GString *log;			/* "METHOD path body", one a line */
 	const gchar *namespace_reply;	/* GitLab namespace, NULL is a 404 */
 	const gchar *refuse;		/* path suffix answered with a 403 */
+	GString *raw;			/* all requests: line, headers, body */
+	const gchar * const *env;	/* "NAME=value" for gitctl, or NULL */
 	gchar *out;
 	gchar *err;
 	gint status;
 } Fixture;
+
+static void
+append_header(const char *name, const char *value, gpointer user_data)
+{
+	g_string_append_printf(user_data, "%s: %s\n", name, value);
+}
 
 static void
 handle(
@@ -67,6 +76,16 @@ handle(
 
 	g_string_append_printf(fx->log, "%s %s %s\n", method, path,
 		fx->seen_body);
+	{
+		g_autofree gchar *uri = NULL;
+
+		uri = g_uri_to_string(soup_server_message_get_uri(msg));
+		g_string_append_printf(fx->raw, "%s %s\n", method, uri);
+		soup_message_headers_foreach(
+			soup_server_message_get_request_headers(msg),
+			append_header, fx->raw);
+		g_string_append_printf(fx->raw, "%s\n", fx->seen_body);
+	}
 
 	status = SOUP_STATUS_OK;
 	if (fx->refuse != NULL && g_str_has_suffix(path, fx->refuse)) {
@@ -150,6 +169,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	forge_key = data != NULL ? (const gchar *)data : "forgejo";
 	fx->requests = g_string_new(NULL);
 	fx->log = g_string_new(NULL);
+	fx->raw = g_string_new(NULL);
 
 	fx->server = soup_server_new(NULL, NULL);
 	soup_server_add_handler(fx->server, NULL, handle, fx, NULL);
@@ -213,6 +233,7 @@ fixture_teardown(Fixture *fx, gconstpointer data)
 	g_free(fx->seen_body);
 	g_string_free(fx->requests, TRUE);
 	g_string_free(fx->log, TRUE);
+	g_string_free(fx->raw, TRUE);
 	g_free(fx->out);
 	g_free(fx->err);
 }
@@ -238,8 +259,10 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	static const gchar *token_vars[] = {
 		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN",
 		"GITCTL_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
-		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN",
-		"GITCTL_CONFIG", "GITCTL_FORGE", "GITCTL_REMOTE",
+		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN",
+		"GITCTL_GITEA_TOKEN", "GITCTL_HOST_GITHUB",
+		"GITCTL_HOST_GITLAB", "GITCTL_HOST_FORGEJO",
+		"GITCTL_HOST_GITEA", "GITCTL_CONFIG", "GITCTL_FORGE", "GITCTL_REMOTE",
 		"GITCTL_OUTPUT", "GITCTL_REPO", NULL
 	};
 	static const struct {
@@ -268,6 +291,12 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	if (fx->env_repo != NULL)
 		g_subprocess_launcher_setenv(launcher, "GITCTL_REPO",
 			fx->env_repo, TRUE);
+	for (a = fx->env; a != NULL && *a != NULL; a++) {
+		g_auto(GStrv) pair = NULL;
+
+		pair = g_strsplit(*a, "=", 2);
+		g_subprocess_launcher_setenv(launcher, pair[0], pair[1], TRUE);
+	}
 
 	/*
 	 * git reads the fake forge's repositories from TMPDIR/forge, so a
@@ -1833,6 +1862,451 @@ add_repo_target_tests(void)
 		fixture_teardown);
 }
 
+/* ── which credential goes where (VENTURE #948, #949) ────────────────── */
+
+/* the forge-level token of a case, and a host entry's own one */
+#define SHARED "shared-tok"
+#define OWN "own-tok"
+
+/*
+ * One gitctl run with a config of its own.  In @config, @API@ is the
+ * fake forge's API address and @DIR@ the fixture's directory, which
+ * holds the token files good, empty, blank and unreadable.  SHARED must
+ * not show up anywhere in a request unless @shared says so; no token
+ * may ever be printed.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *config;
+	const gchar *env[4];
+	const gchar *remote;		/* origin's URL */
+	const gchar *args[14];
+	const gchar *requests;		/* exactly what the server must see */
+	const gchar *raw[3];		/* parts of the requests' text */
+	gboolean shared;		/* a request carries SHARED */
+	const gchar *err[4];
+	gint status;
+} CredentialCase;
+
+#define GIT_REMOTE "https://git.fake.test/acme/tools.git"
+#define SECOND_REMOTE "https://second.fake.test/acme/tools.git"
+#define FORGEJO_ENV { "FORGEJO_TOKEN=" SHARED, NULL }
+#define GITLAB_ENV { "GITLAB_TOKEN=" SHARED, NULL }
+#define TWO_HOSTS \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test, second.fake.test]\n"
+#define SECOND_DEFAULT \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test, second.fake.test]\n" \
+	"    default_host: second.fake.test\n"
+
+/* nothing is sent: a dry run says which credential it would have used */
+#define DRY { "-n", "api", "GET", "/version", NULL }
+#define DRY_SENT(remote, source) \
+	remote, DRY, "", { NULL }, FALSE, \
+	{ "[dry-run] GET https://", "auth: " source "\n", NULL }, 0
+#define DRY_WITHHELD(remote) \
+	remote, DRY, "", { NULL }, FALSE, \
+	{ "[dry-run] GET https://", "auth: none (forge token withheld", \
+	  NULL }, 0
+
+static const CredentialCase shared_token_cases[] = {
+	/* the default host is the first one, or the one named */
+	{ "first-host", TWO_HOSTS, FORGEJO_ENV,
+	  DRY_SENT(GIT_REMOTE, "FORGEJO_TOKEN") },
+	{ "second-host", TWO_HOSTS, FORGEJO_ENV,
+	  DRY_WITHHELD(SECOND_REMOTE) },
+	{ "explicit-default", SECOND_DEFAULT, FORGEJO_ENV,
+	  DRY_SENT(SECOND_REMOTE, "FORGEJO_TOKEN") },
+	{ "first-host-not-default", SECOND_DEFAULT, FORGEJO_ENV,
+	  DRY_WITHHELD(GIT_REMOTE) },
+	{ "host-override", TWO_HOSTS,
+	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=second.fake.test",
+	    NULL },
+	  DRY_SENT(SECOND_REMOTE, "FORGEJO_TOKEN") },
+	{ "host-override-replaces", TWO_HOSTS,
+	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=second.fake.test",
+	    NULL },
+	  DRY_WITHHELD(GIT_REMOTE) },
+
+	/* the token may also come from the config */
+	{ "config-token",
+	  TWO_HOSTS "    token: " SHARED "\n", { NULL },
+	  DRY_SENT(GIT_REMOTE, "forge config token") },
+	{ "config-token-second-host",
+	  TWO_HOSTS "    token: " SHARED "\n", { NULL },
+	  DRY_WITHHELD(SECOND_REMOTE) },
+	{ "config-token-file-second-host",
+	  TWO_HOSTS "    token_file: \"@DIR@/good\"\n", { NULL },
+	  DRY_WITHHELD(SECOND_REMOTE) },
+
+	/* a built-in host is only another host */
+	{ "builtin-default", "output: table\n", FORGEJO_ENV,
+	  DRY_SENT("https://codeberg.org/acme/tools.git", "FORGEJO_TOKEN") },
+	{ "builtin-listed-second",
+	  "forges:\n  forgejo:\n    hosts: [git.fake.test, codeberg.org]\n",
+	  FORGEJO_ENV, DRY_WITHHELD("https://codeberg.org/acme/tools.git") },
+	{ "builtin-not-default",
+	  "forges:\n  forgejo:\n    default_host: git.fake.test\n",
+	  FORGEJO_ENV, DRY_WITHHELD("https://codeberg.org/acme/tools.git") },
+
+	/* the other forges */
+	{ "github-second-host",
+	  "forges:\n  github:\n    hosts: [ghe.fake.test, github.com]\n",
+	  { "GITHUB_TOKEN=" SHARED, NULL },
+	  DRY_WITHHELD("https://github.com/acme/tools.git") },
+	{ "github-default",
+	  "forges:\n  github:\n    hosts: [ghe.fake.test, github.com]\n",
+	  { "GITHUB_TOKEN=" SHARED, NULL },
+	  DRY_SENT("https://ghe.fake.test/acme/tools.git", "GITHUB_TOKEN") },
+	{ "gitlab-second-host",
+	  "forges:\n  gitlab:\n    hosts: [one.fake.test, gitlab.com]\n",
+	  GITLAB_ENV, DRY_WITHHELD("https://gitlab.com/acme/tools.git") },
+	{ "gitea-second-host",
+	  "forges:\n  gitea:\n    hosts: [one.fake.test, two.fake.test]\n",
+	  { "GITEA_TOKEN=" SHARED, NULL },
+	  DRY_WITHHELD("https://two.fake.test/acme/tools.git") },
+
+	/* the ssh alias of the default host, and the forge's api_url */
+	{ "ssh-alias", TWO_HOSTS "    ssh_host: git-ssh\n", FORGEJO_ENV,
+	  DRY_SENT("git@git-ssh:acme/tools.git", "FORGEJO_TOKEN") },
+	{ "forge-api-url", TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	{ "own-api-url",
+	  "forges:\n  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, api_url: \"@API@\" }\n", FORGEJO_ENV,
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { NULL }, FALSE,
+	  { "note: sending no token to git.fake.test: ", NULL }, 0 },
+
+	/*
+	 * default_host without a value, or a first entry without a host,
+	 * must not leave codeberg.org as the default host.
+	 */
+	{ "blank-default-host",
+	  TWO_HOSTS "    default_host:\n", FORGEJO_ENV,
+	  DRY_SENT(GIT_REMOTE, "FORGEJO_TOKEN") },
+	{ "first-entry-without-host",
+	  "forges:\n  forgejo:\n    hosts:\n      - { token: x }\n"
+	  "      - git.fake.test\n", FORGEJO_ENV,
+	  DRY_SENT(GIT_REMOTE, "FORGEJO_TOKEN") }
+};
+
+/* second.fake.test with ENTRY's keys; requests go to the forge api_url */
+#define SECOND_ENTRY(entry) \
+	"forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n" \
+	"      - { host: second.fake.test, " entry " }\n" \
+	"    api_url: \"@API@\"\n"
+#define DEFAULT_ENTRY(entry) \
+	"forges:\n  forgejo:\n    hosts:\n" \
+	"      - { host: git.fake.test, " entry " }\n" \
+	"    api_url: \"@API@\"\n"
+#define SENDS_OWN(remote) \
+	remote, { "api", "GET", "/version", NULL }, \
+	"GET /api/v1/version\n", { "Authorization: token " OWN "\n", NULL }, \
+	FALSE, { NULL }, 0
+#define REFUSED(remote, host, what) \
+	remote, { "api", "GET", "/version", NULL }, "", { NULL }, FALSE, \
+	{ "'" host "'", what, NULL }, 1
+
+static const CredentialCase own_token_cases[] = {
+	{ "token", SECOND_ENTRY("token: " OWN), FORGEJO_ENV,
+	  SENDS_OWN(SECOND_REMOTE) },
+	{ "token-file", SECOND_ENTRY("token_file: \"@DIR@/good\""),
+	  FORGEJO_ENV, SENDS_OWN(SECOND_REMOTE) },
+	{ "token-own-api-url",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"@API@\", token: " OWN
+	  " }\n", FORGEJO_ENV, SENDS_OWN(SECOND_REMOTE) },
+	{ "default-host", DEFAULT_ENTRY("token: " OWN), FORGEJO_ENV,
+	  SENDS_OWN(GIT_REMOTE) },
+	{ "default-host-ssh-alias",
+	  DEFAULT_ENTRY("token: " OWN) "    ssh_host: git-ssh\n",
+	  FORGEJO_ENV, SENDS_OWN("git@git-ssh:acme/tools.git") },
+
+	{ "missing", SECOND_ENTRY("token_file: \"@DIR@/missing\""),
+	  FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "@DIR@/missing") },
+	{ "empty", SECOND_ENTRY("token_file: \"@DIR@/empty\""), FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "@DIR@/empty") },
+	{ "whitespace", SECOND_ENTRY("token_file: \"@DIR@/blank\""),
+	  FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "@DIR@/blank") },
+	{ "unreadable", SECOND_ENTRY("token_file: \"@DIR@/unreadable\""),
+	  FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "@DIR@/unreadable") },
+	{ "default-host-missing",
+	  DEFAULT_ENTRY("token_file: \"@DIR@/missing\""), FORGEJO_ENV,
+	  REFUSED(GIT_REMOTE, "git.fake.test", "@DIR@/missing") },
+	{ "own-api-url-missing",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"@API@\",\n"
+	  "          token_file: \"@DIR@/missing\" }\n", FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "@DIR@/missing") },
+	{ "empty-token", SECOND_ENTRY("token: \"\""), FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "is empty") },
+	{ "empty-token-file-key", SECOND_ENTRY("token_file: "), FORGEJO_ENV,
+	  REFUSED(SECOND_REMOTE, "second.fake.test", "no path is given") },
+	/* a dry run must not claim a credential it would not send */
+	{ "missing-dry-run", SECOND_ENTRY("token_file: \"@DIR@/missing\""),
+	  FORGEJO_ENV, SECOND_REMOTE, DRY, "", { NULL }, FALSE,
+	  { "error: ", "'second.fake.test'", "@DIR@/missing", NULL }, 1 }
+};
+
+/*
+ * Mirrors and migrations hand a credential for one GitLab host to the
+ * Forgejo at @API@, so GITLAB_TOKEN can only be there as that credential.
+ * TWO is the YAML of the second GitLab host.
+ */
+#define MIRROR_CONFIG(two) \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
+	"    api_url: \"@API@\"\n" \
+	"  gitlab:\n    hosts:\n      - one.fake.test\n      - " two "\n" \
+	"    ssh_host: one-ssh\n"
+#define PLAIN_TWO MIRROR_CONFIG("two.fake.test")
+#define TWO_WITH(entry) MIRROR_CONFIG("{ host: two.fake.test, " entry " }")
+#define MIRROR_ADD(url) \
+	GIT_REMOTE, { "mirror", "add", "--no-create-repo", "--url", url, NULL }
+#define MIRROR_POST "POST /api/v1/repos/acme/tools/push_mirrors\n"
+#define PASSWORD(token) "\"remote_password\":\"" token "\""
+#define ONE_URL "https://one.fake.test/dst/copy.git"
+#define TWO_URL "https://two.fake.test/dst/copy.git"
+#define NO_TOKEN_NOTE \
+	{ "note: using no token for two.fake.test: GITLAB_TOKEN", NULL }
+#define MIGRATE_FROM(url) \
+	GIT_REMOTE, { "repo", "migrate", url, "--to=forgejo", \
+	"--owner=acme", "--mirror-back", NULL }
+#define MIGRATE_POSTS \
+	"POST /api/v1/orgs/acme/repos\n" \
+	"POST /api/v1/repos/acme/tools/push_mirrors\n"
+#define CREATE_WITH_MIRROR \
+	GIT_REMOTE, { "repo", "create", "acme/tools", \
+	"--mirror-to=" TWO_URL, NULL }
+#define BAD_FILE { "'two.fake.test'", "@DIR@/missing", NULL }
+
+static const CredentialCase mirror_token_cases[] = {
+	{ "add-default-host", PLAIN_TWO, GITLAB_ENV, MIRROR_ADD(ONE_URL),
+	  MIRROR_POST, { PASSWORD(SHARED), NULL }, TRUE, { NULL }, 0 },
+	{ "add-ssh-alias", PLAIN_TWO, GITLAB_ENV,
+	  MIRROR_ADD("git@one-ssh:dst/copy.git"),
+	  MIRROR_POST, { PASSWORD(SHARED), NULL }, TRUE, { NULL }, 0 },
+	{ "add-second-host", PLAIN_TWO, GITLAB_ENV, MIRROR_ADD(TWO_URL),
+	  MIRROR_POST, { "\"remote_address\":\"" TWO_URL "\"", NULL }, FALSE,
+	  NO_TOKEN_NOTE, 0 },
+	{ "add-own-token", TWO_WITH("token: " OWN), GITLAB_ENV,
+	  MIRROR_ADD(TWO_URL), MIRROR_POST, { PASSWORD(OWN), NULL }, FALSE,
+	  { NULL }, 0 },
+	{ "add-own-token-file", TWO_WITH("token_file: \"@DIR@/good\""),
+	  GITLAB_ENV, MIRROR_ADD(TWO_URL), MIRROR_POST,
+	  { PASSWORD(OWN), NULL }, FALSE, { NULL }, 0 },
+	{ "add-missing-file", TWO_WITH("token_file: \"@DIR@/missing\""),
+	  GITLAB_ENV, MIRROR_ADD(TWO_URL), "", { NULL }, FALSE, BAD_FILE, 1 },
+	/* the first destination is good, and still nothing is sent */
+	{ "add-second-url-missing-file",
+	  TWO_WITH("token_file: \"@DIR@/missing\""), GITLAB_ENV,
+	  GIT_REMOTE, { "mirror", "add", "--no-create-repo", "--url", ONE_URL,
+	  "--url", TWO_URL, NULL }, "", { NULL }, FALSE, BAD_FILE, 1 },
+	{ "add-source-missing-file",
+	  "forges:\n  forgejo:\n    hosts:\n"
+	  "      - { host: git.fake.test, token_file: \"@DIR@/missing\" }\n"
+	  "    api_url: \"@API@\"\n"
+	  "  gitlab:\n    hosts:\n"
+	  "      - { host: two.fake.test, api_url: \"@API@\" }\n",
+	  GITLAB_ENV, GIT_REMOTE, { "mirror", "add", "--url", TWO_URL, NULL },
+	  "", { NULL }, FALSE,
+	  { "'git.fake.test'", "@DIR@/missing", NULL }, 1 },
+	/* --token wins; the file only matters if the host is asked */
+	{ "add-token-option", TWO_WITH("token_file: \"@DIR@/missing\""),
+	  GITLAB_ENV, GIT_REMOTE, { "mirror", "add", "--no-create-repo",
+	  "--url", TWO_URL, "--token=" OWN, NULL }, MIRROR_POST,
+	  { PASSWORD(OWN), NULL }, FALSE, { NULL }, 0 },
+	{ "add-token-option-create",
+	  TWO_WITH("token_file: \"@DIR@/missing\""), GITLAB_ENV,
+	  GIT_REMOTE, { "mirror", "add", "--url", TWO_URL, "--token=" OWN,
+	  NULL }, "", { NULL }, FALSE, BAD_FILE, 1 },
+
+	{ "back-default-host", PLAIN_TWO, GITLAB_ENV,
+	  MIGRATE_FROM("https://one.fake.test/src/tools"),
+	  MIGRATE_POSTS, { PASSWORD(SHARED), NULL }, TRUE, { NULL }, 0 },
+	{ "back-second-host", PLAIN_TWO, GITLAB_ENV,
+	  MIGRATE_FROM("https://two.fake.test/src/tools"),
+	  MIGRATE_POSTS, { "\"remote_username\":\"src\"", NULL }, FALSE,
+	  NO_TOKEN_NOTE, 0 },
+	{ "back-own-token", TWO_WITH("token: " OWN), GITLAB_ENV,
+	  MIGRATE_FROM("https://two.fake.test/src/tools"),
+	  MIGRATE_POSTS, { PASSWORD(OWN), NULL }, FALSE, { NULL }, 0 },
+	{ "back-missing-file", TWO_WITH("token_file: \"@DIR@/missing\""),
+	  GITLAB_ENV, MIGRATE_FROM("https://two.fake.test/src/tools"),
+	  "", { NULL }, FALSE, BAD_FILE, 1 },
+
+	/* --mirror-to creates the destination first, here at @API@ too */
+	{ "to-second-host", TWO_WITH("api_url: \"@API@\""), GITLAB_ENV,
+	  CREATE_WITH_MIRROR,
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/namespaces/dst\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
+	  { "\"remote_address\":\"" TWO_URL "\"", NULL }, FALSE,
+	  { "note: using no token for two.fake.test: GITLAB_TOKEN",
+	    "note: sending no token to two.fake.test: ", NULL }, 0 },
+	{ "to-own-token", TWO_WITH("api_url: \"@API@\", token: " OWN),
+	  GITLAB_ENV, CREATE_WITH_MIRROR,
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/namespaces/dst\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
+	  { "PRIVATE-TOKEN: " OWN "\n", PASSWORD(OWN), NULL }, FALSE,
+	  { NULL }, 0 },
+	{ "to-missing-file", TWO_WITH("token_file: \"@DIR@/missing\""),
+	  GITLAB_ENV, CREATE_WITH_MIRROR, "", { NULL }, FALSE, BAD_FILE, 1 },
+	{ "migrate-to-second-host", TWO_WITH("api_url: \"@API@\""),
+	  GITLAB_ENV, GIT_REMOTE, { "repo", "migrate",
+	  "https://git.fake.test/src/tools", "--to=forgejo", "--owner=acme",
+	  "--mirror-to=" TWO_URL, NULL },
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/namespaces/dst\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
+	  { NULL }, FALSE, { NULL }, 0 },
+	{ "migrate-to-missing-file",
+	  TWO_WITH("token_file: \"@DIR@/missing\""), GITLAB_ENV,
+	  GIT_REMOTE, { "repo", "migrate", "https://git.fake.test/src/tools",
+	  "--to=forgejo", "--owner=acme", "--mirror-to=" TWO_URL, NULL },
+	  "", { NULL }, FALSE, BAD_FILE, 1 },
+	/* the destination's own token, and one that cannot be read */
+	{ "migrate-destination-own-token", DEFAULT_ENTRY("token: " OWN),
+	  FORGEJO_ENV, GIT_REMOTE, { "repo", "migrate",
+	  "https://elsewhere.fake.test/src/tools", "--to=forgejo",
+	  "--owner=acme", NULL }, "POST /api/v1/orgs/acme/repos\n",
+	  { "Authorization: token " OWN "\n", NULL }, FALSE, { NULL }, 0 },
+	{ "migrate-destination-missing-file",
+	  DEFAULT_ENTRY("token_file: \"@DIR@/missing\""), FORGEJO_ENV,
+	  GIT_REMOTE, { "repo", "migrate",
+	  "https://elsewhere.fake.test/src/tools", "--to=forgejo",
+	  "--owner=acme", NULL }, "", { NULL }, FALSE,
+	  { "'git.fake.test'", "@DIR@/missing", NULL }, 1 }
+};
+
+/* @text with the fixture's values for @API@ and @DIR@ */
+static gchar *
+credential_text(Fixture *fx, const gchar *text)
+{
+	g_autoptr(GString) out = NULL;
+	g_autofree gchar *api = NULL;
+	GSList *uris;
+
+	uris = soup_server_get_uris(fx->server);
+	api = g_strdup_printf("http://127.0.0.1:%u/api/v1",
+		g_uri_get_port((GUri *)uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+	out = g_string_new(text);
+	g_string_replace(out, "@API@", api, 0);
+	g_string_replace(out, "@DIR@", fx->tmpdir, 0);
+	return g_string_free((GString *)g_steal_pointer(&out), FALSE);
+}
+
+static void
+credential_setup(Fixture *fx, gconstpointer data)
+{
+	const CredentialCase *c = data;
+	static const struct {
+		const gchar *name;
+		const gchar *text;
+		gint         mode;
+	} files[] = {
+		{ "good", "  " OWN "\n", 0600 },
+		{ "empty", "", 0600 },
+		{ "blank", " \n\t\n", 0600 },
+		{ "unreadable", OWN "\n", 0000 }
+	};
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *config_path = NULL;
+	gsize i;
+
+	fixture_setup(fx, NULL);
+	fx->create_reply = "{\"full_name\":\"acme/tools\"}";
+	fx->env = c->env;
+
+	for (i = 0; i < G_N_ELEMENTS(files); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_build_filename(fx->tmpdir, files[i].name, NULL);
+		g_assert_true(g_file_set_contents(
+			path, files[i].text, -1, NULL));
+		g_assert_cmpint(g_chmod(path, files[i].mode), ==, 0);
+	}
+
+	config = credential_text(fx, c->config);
+	config_path = g_build_filename(
+		fx->tmpdir, "xdg", "gitctl", "config.yaml", NULL);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+	run_git(fx->git_dir, "remote", "set-url", "origin", c->remote);
+}
+
+static void
+test_credential_case(Fixture *fx, gconstpointer data)
+{
+	const CredentialCase *c = data;
+	guint i;
+
+	if (g_strcmp0(c->name, "unreadable") == 0 && geteuid() == 0) {
+		g_test_skip("root can read every file");
+		return;
+	}
+
+	run_gitctl_without_token(fx, c->args);
+
+	/* first of all: where the forge-level token went */
+	if ((strstr(fx->raw->str, SHARED) != NULL) != c->shared)
+		g_error("forge-level token %s sent:\n%s",
+			c->shared ? "not" : "was", fx->raw->str);
+	for (i = 0; c->raw[i] != NULL; i++) {
+		if (strstr(fx->raw->str, c->raw[i]) == NULL)
+			g_error("not sent: %s\n%s\n%s", c->raw[i],
+				fx->raw->str, fx->err);
+	}
+	for (i = 0; c->err[i] != NULL; i++) {
+		g_autofree gchar *part = NULL;
+
+		part = credential_text(fx, c->err[i]);
+		if (strstr(fx->err, part) == NULL)
+			g_error("not in stderr: %s\n%s", part, fx->err);
+	}
+	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	g_assert_cmpint(fx->status, ==, c->status);
+
+	g_assert_null(strstr(fx->err, SHARED));
+	g_assert_null(strstr(fx->err, OWN));
+	g_assert_null(strstr(fx->out, SHARED));
+	g_assert_null(strstr(fx->out, OWN));
+}
+
+static void
+add_credential_cases(
+	const gchar          *prefix,
+	const CredentialCase *cases,
+	gsize                 n_cases
+){
+	gsize i;
+
+	for (i = 0; i < n_cases; i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat(prefix, cases[i].name, NULL);
+		g_test_add(path, Fixture, &cases[i], credential_setup,
+			test_credential_case, fixture_teardown);
+	}
+}
+
+static void
+add_credential_tests(void)
+{
+	add_credential_cases("/cli/shared-token/", shared_token_cases,
+		G_N_ELEMENTS(shared_token_cases));
+	add_credential_cases("/cli/own-token/", own_token_cases,
+		G_N_ELEMENTS(own_token_cases));
+	add_credential_cases("/cli/mirror-token/", mirror_token_cases,
+		G_N_ELEMENTS(mirror_token_cases));
+}
+
 int
 main(
 	int     argc,
@@ -1843,6 +2317,7 @@ main(
 	/* tests that need it set it for one run */
 	g_unsetenv("GITCTL_USER");
 
+	add_credential_tests();
 	g_test_add("/cli/api/get-prints-body", Fixture, NULL,
 		fixture_setup, test_api_get_prints_body, fixture_teardown);
 	g_test_add("/cli/api/body-before-method", Fixture, NULL,

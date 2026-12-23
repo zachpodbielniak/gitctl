@@ -524,33 +524,33 @@ test_config_forge_token_origins(void)
 	g_assert_no_error(error);
 
 	/* Listed host and ssh alias without api_url: derived origins */
-	g_assert_true(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_true(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"https://git.ours.example/api/v1/repos/a/b/pulls"));
-	g_assert_true(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_true(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"https://ours-ssh/api/v1/repos/a/b"));
 	/* Origin match includes the port and the scheme */
-	g_assert_false(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"https://git.ours.example:8443/api/v1/repos/a/b"));
-	g_assert_false(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"http://git.ours.example/api/v1/repos/a/b"));
 	/* Unlisted host, and a host entry with its own api_url */
-	g_assert_false(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"https://git.elsewhere.example/api/v1/repos/a/b"));
-	g_assert_false(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"https://api.theirs.example/v1/repos/a/b"));
 	/* The host token goes to its own api_url origin only */
-	g_assert_cmpstr(gctl_config_get_host_token_for_url(config, fj,
-		"https://API.theirs.example:443/v1/repos/a/b"), ==,
+	g_assert_cmpstr(gctl_config_get_host_token_for_url(config, fj, NULL,
+		"https://API.theirs.example:443/v1/repos/a/b", NULL), ==,
 		"theirs-host-token");
-	g_assert_null(gctl_config_get_host_token_for_url(config, fj,
-		"https://git.theirs.example/api/v1/repos/a/b"));
+	g_assert_null(gctl_config_get_host_token_for_url(config, fj, NULL,
+		"https://git.theirs.example/api/v1/repos/a/b", NULL));
 	/*
 	 * hosts replaced the built-in list, so codeberg.org is no longer
 	 * a forgejo host and does not take this forge's token.
 	 */
 	g_assert_cmpint(gctl_config_get_forge_for_host(config, "codeberg.org"),
 		==, GCTL_FORGE_TYPE_UNKNOWN);
-	g_assert_false(gctl_config_url_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
 		"https://codeberg.org/api/v1/repos/a/b"));
 	/* github.com belongs to another forge and stays */
 	g_assert_cmpint(gctl_config_get_forge_for_host(config, "github.com"),
@@ -559,14 +559,147 @@ test_config_forge_token_origins(void)
 	/* Built-in defaults: public origins still take the forge token */
 	defaults = gctl_config_new();
 	g_assert_true(gctl_config_url_takes_forge_token(defaults,
-		GCTL_FORGE_TYPE_GITHUB, "https://api.github.com/repos/a/b"));
+		GCTL_FORGE_TYPE_GITHUB, NULL, "https://api.github.com/repos/a/b"));
 	g_assert_false(gctl_config_url_takes_forge_token(defaults,
-		GCTL_FORGE_TYPE_GITHUB, "https://ghe.example/api/v3/repos/a/b"));
-	g_assert_true(gctl_config_url_takes_forge_token(defaults, fj,
+		GCTL_FORGE_TYPE_GITHUB, NULL, "https://ghe.example/api/v3/repos/a/b"));
+	g_assert_true(gctl_config_url_takes_forge_token(defaults, fj, NULL,
 		"https://codeberg.org/api/v1/repos/a/b"));
 
 	g_unlink(config_path);
 	g_rmdir(tmpdir);
+}
+
+/* Loads @yaml from a temporary file. */
+static GctlConfig *
+config_from_yaml(const gchar *yaml)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	GctlConfig *config;
+	gint fd;
+
+	fd = g_file_open_tmp("gitctl-config-XXXXXX", &path, &error);
+	g_assert_no_error(error);
+	close(fd);
+	g_file_set_contents(path, yaml, -1, &error);
+	g_assert_no_error(error);
+
+	config = gctl_config_new();
+	g_assert_true(gctl_config_load(config, path, &error));
+	g_assert_no_error(error);
+	g_unlink(path);
+	return config;
+}
+
+/*
+ * test_config_host_credentials: a host has its own token, takes the
+ * forge-level one, or neither; an unusable own token is an error.
+ */
+static void
+test_config_host_credentials(void)
+{
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+
+	g_unsetenv("GITCTL_HOST_FORGEJO");
+	config = config_from_yaml(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.ours.example\n"
+		"      - second.example\n"
+		"      - { host: Own.example, token: own }\n"
+		"      - { host: broken.example, token_file: /nonexistent/tok }\n"
+		"    ssh_host: ours-ssh\n");
+
+	/* the default host and its alias, in any case, and nobody else */
+	g_assert_true(gctl_config_host_takes_forge_token(config, fj,
+		"Git.Ours.example"));
+	g_assert_true(gctl_config_host_takes_forge_token(config, fj,
+		"ours-ssh"));
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+		"second.example"));
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+		"own.example"));
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj, NULL));
+	g_assert_false(gctl_config_host_takes_forge_token(config,
+		GCTL_FORGE_TYPE_GITEA, "gitea.com"));
+
+	/* no token, a token, a token that cannot be read */
+	g_assert_null(gctl_config_get_host_token(config, fj,
+		"second.example", &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_host_token(config, fj,
+		"own.EXAMPLE", &error), ==, "own");
+	g_assert_no_error(error);
+	g_assert_null(gctl_config_get_host_token(config, fj,
+		"broken.example", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+	g_assert_nonnull(strstr(error->message, "broken.example"));
+	g_assert_nonnull(strstr(error->message, "/nonexistent/tok"));
+	g_clear_error(&error);
+	g_assert_null(gctl_config_get_host_token_for_url(config, fj, NULL,
+		"https://broken.example/api/v1/version", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
+		"https://broken.example/api/v1/version"));
+
+	/*
+	 * An override makes another host the default; ssh_host is still
+	 * the alias of the configured one.
+	 */
+	g_setenv("GITCTL_HOST_FORGEJO", "second.example", TRUE);
+	g_assert_true(gctl_config_host_takes_forge_token(config, fj,
+		"second.example"));
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+		"git.ours.example"));
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+		"ours-ssh"));
+
+	/* a default host with a token of its own takes no other */
+	g_setenv("GITCTL_HOST_FORGEJO", "own.example", TRUE);
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+		"own.example"));
+	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
+		"https://own.example/api/v1/version"));
+	g_unsetenv("GITCTL_HOST_FORGEJO");
+}
+
+/*
+ * test_config_default_host_choice: once hosts replaces the built-in
+ * list, the default host is an explicit one or the first usable entry,
+ * never the built-in host.
+ */
+static void
+test_config_default_host_choice(void)
+{
+	static const struct {
+		const gchar *yaml;
+		const gchar *expected;
+	} cases[] = {
+		{ "hosts: [a.example, b.example]", "a.example" },
+		{ "hosts: [a.example, b.example]\n    default_host: b.example",
+		  "b.example" },
+		{ "hosts: [a.example]\n    default_host:", "a.example" },
+		{ "hosts: [\"\", a.example]", "a.example" },
+		{ "hosts: [\"\"]", NULL },
+		{ "hosts: []", NULL },
+		{ "default_host: \"\"", "codeberg.org" }
+	};
+	gsize i;
+
+	g_unsetenv("GITCTL_HOST_FORGEJO");
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GctlConfig) config = NULL;
+		g_autofree gchar *yaml = NULL;
+
+		yaml = g_strdup_printf("forges:\n  forgejo:\n    %s\n",
+			cases[i].yaml);
+		config = config_from_yaml(yaml);
+		g_assert_cmpstr(gctl_config_get_default_host(config,
+			GCTL_FORGE_TYPE_FORGEJO), ==, cases[i].expected);
+	}
 }
 
 /*
@@ -642,6 +775,8 @@ main(
 	g_test_add_func("/config/load-yaml-cli-ignored",
 		test_config_load_yaml_cli_ignored);
 	g_test_add_func("/config/forge-token-origins", test_config_forge_token_origins);
+	g_test_add_func("/config/host-credentials", test_config_host_credentials);
+	g_test_add_func("/config/default-host-choice", test_config_default_host_choice);
 	g_test_add_func("/config/tilde-token-file", test_config_tilde_token_file);
 
 	return g_test_run();

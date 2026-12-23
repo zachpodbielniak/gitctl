@@ -643,23 +643,35 @@ get_token_for_forge(GctlForgeType forge_type)
 }
 
 /*
- * forge_env_token:
- * @forge_type: a forge type
+ * repo_check_mirror_hosts:
+ * @app: the #GctlApp instance
+ * @urls: (nullable): the --mirror-to URLs
  *
- * Returns: (transfer none) (nullable): the token in the forge's
- *     environment variable
+ * Checks the tokens of the mirror destinations before the repository is
+ * created.  A URL that does not parse is setup_mirror_to()'s to report.
+ *
+ * Returns: %FALSE after printing the error if a destination has a token
+ *     of its own that cannot be used
  */
-static const gchar *
-forge_env_token(GctlForgeType forge_type)
-{
-	switch (forge_type)
+static gboolean
+repo_check_mirror_hosts(
+	GctlApp  *app,
+	gchar   **urls
+){
+	gint i;
+
+	for (i = 0; urls != NULL && urls[i] != NULL; i++)
 	{
-		case GCTL_FORGE_TYPE_GITHUB:  return g_getenv("GITHUB_TOKEN");
-		case GCTL_FORGE_TYPE_GITLAB:  return g_getenv("GITLAB_TOKEN");
-		case GCTL_FORGE_TYPE_FORGEJO: return g_getenv("FORGEJO_TOKEN");
-		case GCTL_FORGE_TYPE_GITEA:   return g_getenv("GITEA_TOKEN");
-		default:                      return NULL;
+		g_autofree gchar *host = NULL;
+		g_autofree gchar *owner = NULL;
+		g_autofree gchar *repo = NULL;
+
+		if (repo_parse_mirror_url(urls[i], &host, &owner, &repo) &&
+		    !gctl_cmd_check_host_token(gctl_app_get_config(app), host))
+			return FALSE;
 	}
+
+	return TRUE;
 }
 
 /*
@@ -907,12 +919,16 @@ setup_mirror_to(
 	/*
 	 * Step 5: Add push mirror on the SOURCE forge.  Auto-detect the
 	 * username from the destination URL's owner and the token from the
-	 * per-forge flag, else the forge's environment variable.  This
-	 * matches the behavior of gitctl mirror add.
+	 * per-forge flag, else from the destination host's credentials.
+	 * This matches the behavior of gitctl mirror add.
 	 */
 	token = get_token_for_forge(dest_forge_type);
-	if (token == NULL)
-		token = forge_env_token(dest_forge_type);
+	if (token == NULL &&
+	    !gctl_cmd_choose_host_token(app, dest_host, TRUE, &token))
+	{
+		g_printerr("warning: skipping mirror to %s\n", mirror_url);
+		return;
+	}
 	repo_add_push_mirror(app, source_context, mirror_url,
 	                     dest_owner, token, sync_on_commit,
 	                     branch_filter);
@@ -1385,6 +1401,9 @@ cmd_repo_create(
 
 	if (!repo_create_target(app, argv[1], &owner, &repo_name))
 		return 1;
+	ret = 1;
+	if (!repo_check_mirror_hosts(app, opt_mirror_to))
+		goto out;
 
 	/* Collapse every --mirror-branches occurrence into one filter */
 	mirror_branch_filter = gctl_cmd_normalize_branch_filter(
@@ -1425,9 +1444,10 @@ cmd_repo_create(
 			gctl_app_get_resolver(app), owner, repo_name);
 	}
 
-	ret = 1;
 	context = gctl_cmd_resolve_context(app, &forge);
-	if (context == NULL)
+	if (context == NULL ||
+	    !gctl_cmd_check_host_token(gctl_app_get_config(app),
+	                               gctl_forge_context_get_host(context)))
 		goto out;
 
 	result = gctl_cmd_send_verb(app, forge, context,
@@ -1993,6 +2013,7 @@ cmd_repo_mass_migrate(
 	GctlForge *source_forge;
 	GctlForge *dest_forge;
 	const gchar *dest_host;
+	const gchar *host_token = NULL;
 	g_autoptr(GPtrArray) repos = NULL;
 	g_autoptr(GError) error = NULL;
 	gboolean is_dry_run;
@@ -2028,6 +2049,12 @@ cmd_repo_mass_migrate(
 		           gctl_forge_type_to_string(dest_forge_type));
 		return 1;
 	}
+
+	/* The source host's token, as in cmd_repo_migrate() */
+	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
+	    !gctl_cmd_choose_host_token(app, source_host, TRUE,
+	                                &host_token))
+		return 1;
 
 	/*
 	 * Step 1: List all repos from the source org/user.
@@ -2220,30 +2247,12 @@ cmd_repo_mass_migrate(
 			g_hash_table_insert(params, g_strdup("service"),
 			                    g_strdup(inferred_service));
 
-		/* Source token: use explicit --token or fall back to env */
+		/* Source token: --token, else the source host's */
 		{
 			const gchar *src_token;
 
-			src_token = opt_migrate_token_src;
-			if (src_token == NULL)
-			{
-				switch (source_forge_type) {
-				case GCTL_FORGE_TYPE_GITHUB:
-					src_token = g_getenv("GITHUB_TOKEN");
-					break;
-				case GCTL_FORGE_TYPE_GITLAB:
-					src_token = g_getenv("GITLAB_TOKEN");
-					break;
-				case GCTL_FORGE_TYPE_FORGEJO:
-					src_token = g_getenv("FORGEJO_TOKEN");
-					break;
-				case GCTL_FORGE_TYPE_GITEA:
-					src_token = g_getenv("GITEA_TOKEN");
-					break;
-				default:
-					break;
-				}
-			}
+			src_token = (opt_migrate_token_src != NULL)
+				? opt_migrate_token_src : host_token;
 			if (src_token != NULL)
 				g_hash_table_insert(params,
 				    g_strdup("source_token"),
@@ -2294,8 +2303,7 @@ cmd_repo_mass_migrate(
 		 */
 		if (opt_migrate_mirror_back)
 			repo_add_push_mirror(app, dest_ctx, repo_source_url,
-			                     source_owner,
-			                     forge_env_token(source_forge_type),
+			                     source_owner, host_token,
 			                     opt_migrate_sync_on_commit,
 			                     mirror_branch_filter);
 
@@ -2375,6 +2383,7 @@ cmd_repo_migrate(
 	GctlForgeType source_forge_type;
 	GctlForge *dest_forge;
 	const gchar *source_url;
+	const gchar *source_token = NULL;
 	const gchar *dest_owner;
 	const gchar *dest_host;
 	g_autofree gchar *repo_name = NULL;
@@ -2641,45 +2650,31 @@ cmd_repo_migrate(
 		g_hash_table_insert(params, g_strdup("service"),
 		                    g_strdup(inferred_service));
 
-	if (opt_migrate_token_src != NULL) {
-		g_hash_table_insert(params, g_strdup("source_token"),
-		                    g_strdup(opt_migrate_token_src));
-	} else {
-		/*
-		 * Fall back to forge-specific environment variables for the
-		 * SOURCE forge token.  This token is needed by the destination
-		 * forge's migration worker to pull issues, PRs, etc. from
-		 * the source via its API.
-		 */
-		const gchar *env_token = NULL;
-
-		switch (source_forge_type) {
-		case GCTL_FORGE_TYPE_GITHUB:
-			env_token = g_getenv("GITHUB_TOKEN");
-			break;
-		case GCTL_FORGE_TYPE_GITLAB:
-			env_token = g_getenv("GITLAB_TOKEN");
-			break;
-		case GCTL_FORGE_TYPE_FORGEJO:
-			env_token = g_getenv("FORGEJO_TOKEN");
-			break;
-		case GCTL_FORGE_TYPE_GITEA:
-			env_token = g_getenv("GITEA_TOKEN");
-			break;
-		default:
-			break;
-		}
-
-		if (env_token != NULL && *env_token != '\0') {
-			g_hash_table_insert(params, g_strdup("source_token"),
-			                    g_strdup(env_token));
-			if (verbose)
-				g_printerr("note: using %s_TOKEN env var for "
-				           "source authentication\n",
-				           gctl_forge_type_to_string(
-				               source_forge_type));
-		}
+	/*
+	 * The SOURCE host's token: a forge that migrates natively reads
+	 * issues, PRs, etc. from the source with it, and --mirror-back
+	 * signs in to the source with it.  --token replaces it for the
+	 * first only.
+	 */
+	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
+	    !gctl_cmd_choose_host_token(app, source_host,
+	                                opt_migrate_mirror_back,
+	                                &source_token))
+	{
+		ret = 1;
+		goto cleanup;
 	}
+	if (!gctl_cmd_check_host_token(config, dest_host) ||
+	    !repo_check_mirror_hosts(app, opt_migrate_mirror_to))
+	{
+		ret = 1;
+		goto cleanup;
+	}
+	if (opt_migrate_token_src != NULL || source_token != NULL)
+		g_hash_table_insert(params, g_strdup("source_token"),
+		                    g_strdup(opt_migrate_token_src != NULL
+		                                 ? opt_migrate_token_src
+		                                 : source_token));
 
 	/*
 	 * REST backends do not implement a native migrate verb: create a
@@ -2790,7 +2785,7 @@ cmd_repo_migrate(
 		if (opt_migrate_mirror_back)
 			repo_add_push_mirror(app, created, source_url,
 			                     source_owner,
-			                     forge_env_token(source_forge_type),
+			                     source_token,
 			                     opt_migrate_sync_on_commit,
 			                     mirror_branch_filter);
 

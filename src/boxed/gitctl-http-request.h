@@ -28,6 +28,7 @@ G_BEGIN_DECLS
  * @method: HTTP method (GET, POST, PATCH, PUT, DELETE)
  * @url: fully-qualified request URL
  * @body: (nullable): JSON request body, or %NULL
+ * @host: (nullable): forge host the request is for, or %NULL
  *
  * A boxed type describing one REST call to a forge.  Tokens are
  * applied by #GctlHttpClient and are never stored here so dry-run
@@ -38,6 +39,7 @@ struct _GctlHttpRequest
 	gchar *method;
 	gchar *url;
 	gchar *body;
+	gchar *host;
 };
 
 GType
@@ -74,6 +76,15 @@ gctl_http_request_get_url(const GctlHttpRequest *self);
 
 const gchar *
 gctl_http_request_get_body(const GctlHttpRequest *self);
+
+void
+gctl_http_request_set_host(
+	GctlHttpRequest *self,
+	const gchar     *host
+);
+
+const gchar *
+gctl_http_request_get_host(const GctlHttpRequest *self);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GctlHttpRequest, gctl_http_request_free)
 

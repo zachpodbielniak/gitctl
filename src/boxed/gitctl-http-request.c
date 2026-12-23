@@ -54,9 +54,13 @@ gctl_http_request_new(
 GctlHttpRequest *
 gctl_http_request_copy(const GctlHttpRequest *src)
 {
+	GctlHttpRequest *copy;
+
 	g_return_val_if_fail(src != NULL, NULL);
 
-	return gctl_http_request_new(src->method, src->url, src->body);
+	copy = gctl_http_request_new(src->method, src->url, src->body);
+	copy->host = g_strdup(src->host);
+	return copy;
 }
 
 /**
@@ -74,6 +78,7 @@ gctl_http_request_free(GctlHttpRequest *self)
 	g_free(self->method);
 	g_free(self->url);
 	g_free(self->body);
+	g_free(self->host);
 	g_free(self);
 }
 
@@ -99,4 +104,41 @@ gctl_http_request_get_body(const GctlHttpRequest *self)
 	g_return_val_if_fail(self != NULL, NULL);
 
 	return self->body;
+}
+
+/**
+ * gctl_http_request_set_host:
+ * @self: a #GctlHttpRequest
+ * @host: (nullable): the forge host, or %NULL
+ *
+ * Records which forge host the request is for.  See
+ * gctl_http_request_get_host().
+ */
+void
+gctl_http_request_set_host(
+	GctlHttpRequest *self,
+	const gchar     *host
+){
+	g_return_if_fail(self != NULL);
+
+	g_free(self->host);
+	self->host = g_strdup(host);
+}
+
+/**
+ * gctl_http_request_get_host:
+ * @self: a #GctlHttpRequest
+ *
+ * The forge host the request is for, as the config names it.  An
+ * `api_url` can send it to another address, so the URL does not always
+ * tell; #GctlHttpClient needs it to pick the host's own token.
+ *
+ * Returns: (transfer none) (nullable): the host, or %NULL if unknown
+ */
+const gchar *
+gctl_http_request_get_host(const GctlHttpRequest *self)
+{
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return self->host;
 }

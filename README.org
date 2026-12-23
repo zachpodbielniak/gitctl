@@ -14,7 +14,7 @@ A kubectl-like CLI tool and library for managing git repositories across forges 
 - =--dry-run= mode prints the HTTP method and URL without sending the request
 - Multiple output formats: table, JSON, YAML, CSV
 - Extensible module system for forge backends
-- Tokens from config (=token= / =token_file=) or =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=
+- Tokens from config (=token= / =token_file=) or =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=; these belong to the forge's =default_host=, so any other host needs its own =token= or =token_file= (see [[file:docs/architecture.org][API credentials]])
 
 * Quick Start
 #+begin_src bash

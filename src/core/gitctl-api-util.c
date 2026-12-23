@@ -1219,6 +1219,7 @@ gctl_api_make_request(
 	g_autofree gchar *base = NULL;
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *url = NULL;
+	GctlHttpRequest *request;
 	const gchar *host;
 	const gchar *override;
 
@@ -1238,7 +1239,9 @@ gctl_api_make_request(
 	path = gctl_api_expand_path(path_tmpl, context, params);
 	url = gctl_api_url_join(base, path);
 
-	return gctl_http_request_new(method, url, body);
+	request = gctl_http_request_new(method, url, body);
+	gctl_http_request_set_host(request, host);
+	return request;
 }
 
 /**

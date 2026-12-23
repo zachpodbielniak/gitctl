@@ -733,6 +733,50 @@ gctl_cmd_ensure_repo_visibility(
 );
 
 /**
+ * gctl_cmd_check_host_token:
+ * @config: the configuration
+ * @host: (nullable): a host the command will use
+ *
+ * Whether @host's own `token` or `token_file`, if it has one, can be
+ * used.  A command with several requests asks this for every host
+ * before the first of them, so that a bad token_file stops it before it
+ * has changed anything.  Prints the error, which names host and file.
+ *
+ * Returns: %FALSE if @host has a token of its own that cannot be used
+ */
+gboolean
+gctl_cmd_check_host_token(
+	GctlConfig    *config,
+	const gchar   *host
+);
+
+/**
+ * gctl_cmd_choose_host_token:
+ * @app: the #GctlApp instance
+ * @host: the host the credential is for
+ * @say_withheld: print a note when the forge's variable is set but does
+ *     not belong to @host
+ * @out_token: (out) (transfer none) (nullable): the token, or %NULL for
+ *     none
+ *
+ * Picks the credential a command hands to a forge for @host, as the
+ * password of a push mirror or for a migration's source.  It is the
+ * `token` or `token_file` of @host's own `hosts` entry, else the forge's
+ * environment variable if @host is the forge's default_host (or its
+ * ssh_host), else none.  Command-line token options are the caller's.
+ *
+ * Returns: %FALSE after printing the error if @host has a token of its
+ *     own that cannot be used
+ */
+gboolean
+gctl_cmd_choose_host_token(
+	GctlApp       *app,
+	const gchar   *host,
+	gboolean       say_withheld,
+	const gchar  **out_token
+);
+
+/**
  * gctl_cmd_build_clone_url:
  * @config: the configuration, for the forge's ssh_host
  * @forge_type: the forge

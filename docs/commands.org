@@ -239,7 +239,7 @@ The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) 
 
 The owner follows the rules of =create=. An owner is taken as an organization or group unless it equals =GITCTL_USER=, which also holds for the default from the source URL. On GitLab the namespace is looked up first, as for =create=. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, or none for your own account, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
 
-=--mirror-back= signs in to the source with the owner in the source URL and the source forge's token variable (=GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=). A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status.
+=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status.
 
 ** List Options
 | Option             | Description                        |
@@ -334,6 +334,16 @@ The =ID= differs by forge, because the APIs do:
 | =--username USER=        | Username override for all destinations              |
 | =--no-create-repo=       | Skip creating the destination repo                  |
 | =--private= / =--public= | Visibility of created repos (default: match source) |
+
+** Token
+The source forge signs in to the remote with this password, for =mirror add= as well as for =--mirror-to= and =--mirror-back= of =repo=:
+
+1. the token option on the command line, if given
+2. the =token= or =token_file= of the remote host's own entry under =forges.<name>.hosts=
+3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=, only if the remote host is that forge's =default_host= (or its =ssh_host=)
+4. none, with a note if the variable is set
+
+So a remote on any other host, such as =codeberg.org= beside your own Forgejo, needs its own =token= or =token_file= in the config, or =--token=. If a host's =token_file= is missing, unreadable or empty, the command stops with exit status 1 before it sends anything.
 
 ** Branch Filter
 =--branches= takes a comma-separated list of branch names, each of which may contain glob patterns. Spaces around names are trimmed, and the flag may be repeated. Without it, every branch is mirrored.

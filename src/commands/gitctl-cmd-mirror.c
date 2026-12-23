@@ -427,6 +427,34 @@ cmd_mirror_add(
 		goto out;
 	}
 
+	/*
+	 * A host's own token that cannot be used stops the command before
+	 * its first request.  With --token a destination is only signed in
+	 * to when its repository is created.
+	 */
+	if (!gctl_cmd_check_host_token(
+	        config, gctl_forge_context_get_host(context)))
+	{
+		ret = 1;
+		goto out;
+	}
+	for (url_idx = 0; mirror_urls[url_idx] != NULL; url_idx++)
+	{
+		g_autofree gchar *host = NULL;
+		g_autofree gchar *owner = NULL;
+		g_autofree gchar *repo = NULL;
+
+		if (opt_token != NULL && skip_create_repo)
+			break;
+		if (parse_mirror_url(mirror_urls[url_idx],
+		                     &host, &owner, &repo) &&
+		    !gctl_cmd_check_host_token(config, host))
+		{
+			ret = 1;
+			goto out;
+		}
+	}
+
 	source_forge_type = gctl_forge_context_get_forge_type(context);
 	is_dry_run = gctl_executor_get_dry_run(executor);
 
@@ -530,7 +558,7 @@ cmd_mirror_add(
 		g_autofree gchar *dest_owner = NULL;
 		g_autofree gchar *dest_repo = NULL;
 		g_autofree gchar *auto_username = NULL;
-		g_autofree gchar *auto_token = NULL;
+		const gchar *auto_token = NULL;
 		const gchar *use_username;
 		const gchar *use_token;
 		g_autofree gchar *body = NULL;
@@ -547,38 +575,12 @@ cmd_mirror_add(
 		{
 			auto_username = g_strdup(dest_owner);
 
-			if (opt_token == NULL && config != NULL)
+			if (opt_token == NULL &&
+			    !gctl_cmd_choose_host_token(app, dest_host, TRUE,
+			                                &auto_token))
 			{
-				GctlForgeType dest_ft;
-				const gchar *env_token = NULL;
-
-				dest_ft = gctl_config_get_forge_for_host(
-					config, dest_host);
-
-				switch (dest_ft) {
-				case GCTL_FORGE_TYPE_GITHUB:
-					env_token = g_getenv("GITHUB_TOKEN");
-					break;
-				case GCTL_FORGE_TYPE_GITLAB:
-					env_token = g_getenv("GITLAB_TOKEN");
-					break;
-				case GCTL_FORGE_TYPE_FORGEJO:
-					env_token = g_getenv("FORGEJO_TOKEN");
-					break;
-				case GCTL_FORGE_TYPE_GITEA:
-					env_token = g_getenv("GITEA_TOKEN");
-					break;
-				default:
-					break;
-				}
-
-				if (env_token != NULL && *env_token != '\0') {
-					auto_token = g_strdup(env_token);
-					if (gctl_app_get_verbose(app))
-						g_printerr("note: using %s token for %s\n",
-						           gctl_forge_type_to_string(dest_ft),
-						           cur_url);
-				}
+				ret = 1;
+				goto out;
 			}
 		}
 

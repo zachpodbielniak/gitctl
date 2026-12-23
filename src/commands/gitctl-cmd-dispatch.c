@@ -215,6 +215,99 @@ run_git(
 	return 0;
 }
 
+/*
+ * forge_env_token_name:
+ * @forge_type: a forge type
+ *
+ * Returns: (transfer none) (nullable): the environment variable with
+ *     the forge's token
+ */
+static const gchar *
+forge_env_token_name(GctlForgeType forge_type)
+{
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:  return "GITHUB_TOKEN";
+	case GCTL_FORGE_TYPE_GITLAB:  return "GITLAB_TOKEN";
+	case GCTL_FORGE_TYPE_FORGEJO: return "FORGEJO_TOKEN";
+	case GCTL_FORGE_TYPE_GITEA:   return "GITEA_TOKEN";
+	default:                      return NULL;
+	}
+}
+
+gboolean
+gctl_cmd_check_host_token(
+	GctlConfig    *config,
+	const gchar   *host
+){
+	g_autoptr(GError) error = NULL;
+
+	if (host == NULL)
+		return TRUE;
+
+	gctl_config_get_host_token(config,
+		gctl_config_get_forge_for_host(config, host), host, &error);
+	if (error == NULL)
+		return TRUE;
+
+	g_printerr("error: %s\n", error->message);
+	return FALSE;
+}
+
+gboolean
+gctl_cmd_choose_host_token(
+	GctlApp       *app,
+	const gchar   *host,
+	gboolean       say_withheld,
+	const gchar  **out_token
+){
+	g_autoptr(GError) error = NULL;
+	GctlConfig *config;
+	GctlForgeType forge_type;
+	const gchar *forge_name;
+	const gchar *env_name;
+	const gchar *env_token;
+
+	*out_token = NULL;
+
+	config = gctl_app_get_config(app);
+	forge_type = gctl_config_get_forge_for_host(config, host);
+	forge_name = gctl_forge_type_to_string(forge_type);
+
+	/* the host's own token, usable or not, rules out every other */
+	*out_token = gctl_config_get_host_token(
+		config, forge_type, host, &error);
+	if (error != NULL) {
+		g_printerr("error: %s\n", error->message);
+		return FALSE;
+	}
+	if (*out_token != NULL) {
+		if (gctl_app_get_verbose(app))
+			g_printerr("note: using the token of the forges.%s."
+			           "hosts entry for %s\n", forge_name, host);
+		return TRUE;
+	}
+
+	/* the variable holds the default host's token and no other's */
+	env_name = forge_env_token_name(forge_type);
+	env_token = (env_name != NULL) ? g_getenv(env_name) : NULL;
+	if (env_token == NULL || *env_token == '\0')
+		return TRUE;
+
+	if (gctl_config_host_takes_forge_token(config, forge_type, host)) {
+		*out_token = env_token;
+		if (gctl_app_get_verbose(app))
+			g_printerr("note: using %s for %s\n", env_name, host);
+	} else if (say_withheld) {
+		g_printerr("note: using no token for %s: %s belongs to the "
+		           "default_host of forges.%s. To authenticate, set "
+		           "token or token_file on the forges.%s.hosts entry "
+		           "of this host ({ host: %s, token_file: PATH }).\n",
+		           host, env_name, forge_name, forge_name, host);
+	}
+
+	return TRUE;
+}
+
 gchar *
 gctl_cmd_build_clone_url(
 	GctlConfig     *config,

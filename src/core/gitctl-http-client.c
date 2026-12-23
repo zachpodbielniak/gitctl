@@ -126,37 +126,59 @@ lookup_forge_token(
 }
 
 /**
+ * TokenChoice:
+ * @token: (nullable): the token to send, or %NULL
+ * @source: where @token came from, for messages
+ * @takes_forge_token: whether the request may carry the forge-level
+ *     token
+ * @withheld: %TRUE when a forge-level token exists but the request does
+ *     not take it
+ *
+ * What lookup_token() decided for one request.
+ */
+typedef struct {
+	const gchar *token;
+	const gchar *source;
+	gboolean     takes_forge_token;
+	gboolean     withheld;
+} TokenChoice;
+
+/**
  * lookup_token:
  * @self: a #GctlHttpClient
  * @forge_type: forge that owns the request
- * @url: the request URL
- * @out_source: (out): where the token came from, for messages
- * @out_withheld: (out): %TRUE when a forge-level token exists but
- *     does not belong to the origin of @url
+ * @request: the request
+ * @choice: (out caller-allocates): the decision
+ * @error: (nullable): return location for a #GError
  *
- * Picks the credential for the origin @url points at.  The token of
- * the matching `hosts` entry wins.  The forge-level token (config,
- * then environment) is used only for origins the forge-level config
- * serves (see gctl_config_url_takes_forge_token()).  Any other origin
- * gets no token.  Never logs the value.
+ * Picks the credential for @request.  The token of the matching `hosts`
+ * entry wins.  The forge-level token (config, then environment) belongs
+ * to the default host's server only (see
+ * gctl_config_url_takes_forge_token()).  Any other origin gets no
+ * token.  Never logs the value.
  *
- * Returns: (transfer none) (nullable): the token, or %NULL
+ * Returns: %FALSE with @error set if the host's own token cannot be
+ *     used; the request must then not be sent
  */
-static const gchar *
+static gboolean
 lookup_token(
-	GctlHttpClient  *self,
-	GctlForgeType    forge_type,
-	const gchar     *url,
-	const gchar    **out_source,
-	gboolean        *out_withheld
+	GctlHttpClient         *self,
+	GctlForgeType           forge_type,
+	const GctlHttpRequest  *request,
+	TokenChoice            *choice,
+	GError                **error
 ){
 	g_autoptr(GctlConfig) fallback = NULL;
+	g_autoptr(GError) token_error = NULL;
 	GctlConfig *config;
-	const gchar *token;
 	const gchar *forge_source;
+	const gchar *host;
+	const gchar *url;
 
-	*out_source = "none";
-	*out_withheld = FALSE;
+	choice->token = NULL;
+	choice->source = "none";
+	choice->takes_forge_token = FALSE;
+	choice->withheld = FALSE;
 
 	config = self->config;
 	if (config == NULL) {
@@ -165,55 +187,87 @@ lookup_token(
 		config = fallback;
 	}
 
-	token = gctl_config_get_host_token_for_url(config, forge_type, url);
-	if (token != NULL && token[0] != '\0') {
-		*out_source = "host entry token";
-		return token;
+	host = gctl_http_request_get_host(request);
+	url = gctl_http_request_get_url(request);
+
+	choice->token = gctl_config_get_host_token_for_url(
+		config, forge_type, host, url, &token_error);
+	if (token_error != NULL) {
+		g_propagate_error(error,
+			(GError *)g_steal_pointer(&token_error));
+		return FALSE;
+	}
+	if (choice->token != NULL) {
+		choice->source = "host entry token";
+		return TRUE;
 	}
 
-	if (gctl_config_url_takes_forge_token(config, forge_type, url))
-		return lookup_forge_token(self, forge_type, out_source);
+	choice->takes_forge_token = gctl_config_url_takes_forge_token(
+		config, forge_type, host, url);
+	if (choice->takes_forge_token) {
+		choice->token = lookup_forge_token(
+			self, forge_type, &choice->source);
+		return TRUE;
+	}
 
-	*out_withheld =
+	choice->withheld =
 		lookup_forge_token(self, forge_type, &forge_source) != NULL;
-	return NULL;
+	return TRUE;
+}
+
+/**
+ * request_host:
+ * @request: the request
+ *
+ * The name to give the server of @request in a message about the
+ * config.  The URL's host is the fallback: it is not always a name that
+ * can stand in `hosts` (api.github.com serves github.com).
+ *
+ * Returns: (transfer full): the host
+ */
+static gchar *
+request_host(const GctlHttpRequest *request)
+{
+	g_autoptr(GUri) uri = NULL;
+	const gchar *host;
+	const gchar *url;
+
+	host = gctl_http_request_get_host(request);
+	if (host != NULL && host[0] != '\0')
+		return g_strdup(host);
+
+	url = gctl_http_request_get_url(request);
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	return g_strdup((uri != NULL && g_uri_get_host(uri) != NULL)
+		? g_uri_get_host(uri) : url);
 }
 
 /**
  * note_withheld:
  * @forge_type: forge that owns the request
- * @url: the request URL
+ * @request: the request
  *
- * Tells the user once per process why a request to @url carries no
- * token, and which config key to set for it.
+ * Tells the user once per process why @request carries no token, and
+ * which config key to set for it.
  */
 static void
 note_withheld(
-	GctlForgeType  forge_type,
-	const gchar   *url
+	GctlForgeType           forge_type,
+	const GctlHttpRequest  *request
 ){
 	static gboolean noted = FALSE;
-	g_autoptr(GUri) uri = NULL;
-	const gchar *host;
+	g_autofree gchar *host = NULL;
 
 	if (noted)
 		return;
 	noted = TRUE;
 
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-	host = (uri != NULL && g_uri_get_host(uri) != NULL)
-		? g_uri_get_host(uri)
-		: url;
-
-	/*
-	 * Covers an unlisted host and a listed host whose own api_url
-	 * does not inherit the forge-level token.  Neither is "this
-	 * origin takes the forge token".
-	 */
+	host = request_host(request);
 	g_printerr(
-		"note: sending no token to %s: the forges.%s token is not "
-		"used for this origin. To authenticate, set token or "
-		"token_file on its forges.%s.hosts entry "
+		"note: sending no token to %s: the forges.%s token (config "
+		"or environment) is only for the address of its "
+		"default_host and for its api_url. To authenticate, set token or token_file on the "
+		"forges.%s.hosts entry of this host "
 		"({ host: %s, token_file: PATH }).\n",
 		host,
 		gctl_forge_type_to_string(forge_type),
@@ -407,6 +461,10 @@ gctl_http_client_new(GctlConfig *config)
  * Sends @request over libsoup.  Dry-run prints `[dry-run] METHOD URL`
  * to stderr and returns a synthetic success.  Tokens are never printed.
  *
+ * If the request's host has a `token` or `token_file` of its own that
+ * cannot be used, nothing is sent (nor shown by a dry run) and @error is
+ * %GCTL_ERROR_AUTH.
+ *
  * Returns: (transfer full) (nullable): a #GctlCommandResult
  */
 GctlCommandResult *
@@ -424,9 +482,7 @@ gctl_http_client_send(
 	const gchar *method;
 	const gchar *url;
 	const gchar *body;
-	const gchar *token;
-	const gchar *token_source;
-	gboolean withheld;
+	TokenChoice choice;
 	gchar *argv[4];
 	gchar *stdout_text;
 	gchar *stderr_text;
@@ -445,7 +501,8 @@ gctl_http_client_send(
 	argv[1] = (gchar *)url;
 	argv[2] = NULL;
 
-	token = lookup_token(self, forge_type, url, &token_source, &withheld);
+	if (!lookup_token(self, forge_type, request, &choice, error))
+		return NULL;
 
 	if (self->verbose || self->dry_run) {
 		g_printerr("%s %s %s\n",
@@ -454,9 +511,10 @@ gctl_http_client_send(
 		/* The source of the token is printed, never its value. */
 		g_printerr("%s auth: %s%s\n",
 			self->dry_run ? "[dry-run]" : "[http]",
-			token_source,
-			withheld ? " (forge token withheld: not a configured host)"
-			         : "");
+			choice.source,
+			choice.withheld
+				? " (forge token withheld: not for this address)"
+				: "");
 		/* secrets in the body are masked, like the token */
 		if (body != NULL && body[0] != '\0' && self->verbose) {
 			g_autofree gchar *shown = NULL;
@@ -492,9 +550,9 @@ gctl_http_client_send(
 		g_bytes_unref(bytes);
 	}
 
-	if (withheld)
-		note_withheld(forge_type, url);
-	apply_auth(msg, forge_type, token);
+	if (choice.withheld)
+		note_withheld(forge_type, request);
+	apply_auth(msg, forge_type, choice.token);
 
 	timer = g_timer_new();
 	response = soup_session_send_and_read(
@@ -514,21 +572,35 @@ gctl_http_client_send(
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
 
-	if (token == NULL && !withheld &&
+	if (choice.token == NULL && !choice.withheld &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||
 	     status == SOUP_STATUS_FORBIDDEN ||
 	     status == SOUP_STATUS_NOT_FOUND)) {
-		g_autofree gchar *env_names = NULL;
+		g_autofree gchar *where = NULL;
 
-		env_names = g_strjoinv(", ",
-			(gchar **)forge_token_env_vars(forge_type));
+		if (choice.takes_forge_token) {
+			g_autofree gchar *env_names = NULL;
+
+			env_names = g_strjoinv(", ",
+				(gchar **)forge_token_env_vars(forge_type));
+			where = g_strdup_printf(
+				"one of %s, or token or token_file under "
+				"forges.%s in the config", env_names,
+				gctl_forge_type_to_string(forge_type));
+		} else {
+			g_autofree gchar *host = NULL;
+
+			host = request_host(request);
+			where = g_strdup_printf(
+				"token or token_file on the forges.%s.hosts "
+				"entry of %s in the config",
+				gctl_forge_type_to_string(forge_type), host);
+		}
 		exit_code = 1;
 		stderr_text = g_strdup_printf(
 			"%s\nnote: no token was sent, and a forge answers %u "
-			"for a private repository without one. Set one of %s, "
-			"or token or token_file under forges.%s in the config.",
-			stdout_text, status, env_names,
-			gctl_forge_type_to_string(forge_type));
+			"for a private repository without one. Set %s.",
+			stdout_text, status, where);
 	} else if (status >= 400) {
 		exit_code = 1;
 		stderr_text = g_strdup(stdout_text);
