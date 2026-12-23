@@ -587,18 +587,48 @@ test_gitlab_create_with_owner(void)
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("name"), g_strdup("myrepo"));
-	g_hash_table_insert(params, g_strdup("owner"), g_strdup("mygroup"));
+	g_hash_table_insert(params, g_strdup("owner"),
+		g_strdup("mygroup/sub"));
+	g_hash_table_insert(params, g_strdup("namespace_id"), g_strdup("42"));
 
 	req = build_repo(GCTL_FORGE_TYPE_GITLAB, GCTL_VERB_CREATE,
-		"mygroup", "myrepo", params);
+		"mygroup/sub", "myrepo", params);
 	if (req == NULL)
 		return;
 
+	/* POST /projects with the id as a number (VENTURE #946) */
 	g_assert_cmpstr(gctl_http_request_get_method(req), ==, "POST");
-	g_assert_true(strstr(gctl_http_request_get_url(req),
-		"/groups/mygroup/projects") != NULL);
-	g_assert_true(strstr(gctl_http_request_get_body(req),
-		"\"name\":\"myrepo\"") != NULL);
+	g_assert_cmpstr(gctl_http_request_get_url(req), ==,
+		"https://gitlab.com/api/v4/projects");
+	g_assert_cmpstr(gctl_http_request_get_body(req), ==,
+		"{\"name\":\"myrepo\",\"namespace_id\":42}");
+}
+
+/* without the id the project would land in the user's own namespace */
+static void
+test_gitlab_create_owner_needs_id(void)
+{
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+
+	forge = get_forge(GCTL_FORGE_TYPE_GITLAB);
+	if (forge == NULL)
+		return;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("name"), g_strdup("myrepo"));
+	g_hash_table_insert(params, g_strdup("owner"), g_strdup("mygroup"));
+	ctx = gctl_forge_context_new(GCTL_FORGE_TYPE_GITLAB, NULL,
+		"mygroup", "myrepo", "gitlab.com");
+
+	req = gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_REPO,
+		GCTL_VERB_CREATE, ctx, params, &error);
+	g_assert_null(req);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS);
+	g_assert_nonnull(strstr(error->message, "'mygroup'"));
 }
 
 static void
@@ -615,10 +645,10 @@ test_gitlab_create_without_owner(void)
 	if (req == NULL)
 		return;
 
-	g_assert_true(strstr(gctl_http_request_get_url(req),
-		"/projects") != NULL);
-	g_assert_true(strstr(gctl_http_request_get_url(req),
-		"/groups/") == NULL);
+	g_assert_cmpstr(gctl_http_request_get_url(req), ==,
+		"https://gitlab.com/api/v4/projects");
+	g_assert_cmpstr(gctl_http_request_get_body(req), ==,
+		"{\"name\":\"myrepo\"}");
 }
 
 static void
@@ -1286,6 +1316,8 @@ main(
 		test_github_edit_visibility);
 	g_test_add_func("/forge-request/gitlab/create-with-owner",
 		test_gitlab_create_with_owner);
+	g_test_add_func("/forge-request/gitlab/create-owner-needs-id",
+		test_gitlab_create_owner_needs_id);
 	g_test_add_func("/forge-request/gitlab/create-without-owner",
 		test_gitlab_create_without_owner);
 	g_test_add_func("/forge-request/forgejo/edit-private",

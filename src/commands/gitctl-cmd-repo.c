@@ -766,8 +766,7 @@ setup_mirror_to(
 
 		if (create_result == NULL)
 		{
-			g_printerr("warning: could not build repo create command for "
-			           "%s: %s\n",
+			g_printerr("warning: repo creation on %s failed: %s\n",
 			           gctl_forge_type_to_string(dest_forge_type),
 			           create_error ? create_error->message : "unknown error");
 		}

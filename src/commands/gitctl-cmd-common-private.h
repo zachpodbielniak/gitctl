@@ -658,6 +658,36 @@ gctl_cmd_api_call(
 		http, req, gctl_forge_get_forge_type(forge), error);
 }
 
+/**
+ * gctl_cmd_add_namespace_id:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the context the create request will be sent with
+ * @params: (nullable): the repo create params; the function adds
+ *     "namespace_id"
+ * @error: (nullable): return location for a #GError
+ *
+ * Prepares a repo create.  GitLab takes the group of a new project only
+ * as a numeric id, so when @params names an owner its namespace is
+ * looked up first, with `GET /namespaces/{url-encoded full path}`.  That
+ * answers for a user's namespace as well as for a group.  Other forges,
+ * and a create without an owner, need nothing and send nothing.
+ *
+ * A dry run has no answer: the id is then a placeholder, and a note
+ * says so.
+ *
+ * Returns: %TRUE when the create may go ahead, %FALSE with @error set
+ *     when the namespace is unknown or the answer has no usable id
+ */
+gboolean
+gctl_cmd_add_namespace_id(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GHashTable        *params,
+	GError           **error
+);
+
 static inline GctlCommandResult *
 gctl_cmd_forge_call(
 	GctlApp           *app,
@@ -677,6 +707,11 @@ gctl_cmd_forge_call(
 			"application not properly initialized");
 		return NULL;
 	}
+
+	/* every repo create passes here; GitLab needs a lookup first */
+	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE &&
+	    !gctl_cmd_add_namespace_id(app, forge, context, params, error))
+		return NULL;
 
 	req = gctl_forge_build_request(
 		forge, kind, verb, context, params, error);

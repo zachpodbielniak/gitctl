@@ -307,6 +307,25 @@ gitlab_build_body(
 		ADD_STR("description", "body");
 	} else if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE) {
 		ADD_STR("name", "name");
+		/*
+		 * The id is a JSON number.  Anything else is the
+		 * placeholder of a dry run, which has no id, and is
+		 * written as the string it is.
+		 */
+		val = gctl_api_param(params, "namespace_id");
+		if (val != NULL) {
+			guint64 id;
+
+			if (g_ascii_string_to_unsigned(val, 10, 1, G_MAXINT64,
+			                               &id, NULL)) {
+				if (!first) g_string_append_c(out, ',');
+				first = FALSE;
+				g_string_append_printf(out,
+					"\"namespace_id\":%" G_GUINT64_FORMAT, id);
+			} else {
+				ADD_STR("namespace_id", "namespace_id");
+			}
+		}
 		ADD_STR("description", "description");
 		val = gctl_api_param(params, "private");
 		if (val != NULL && g_strcmp0(val, "true") == 0) {
@@ -547,8 +566,22 @@ gitlab_forge_build_request(
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}", params, NULL);
 		case GCTL_VERB_CREATE:
-			if (gctl_api_param(params, "owner") != NULL)
-				return req(context, "POST", "/groups/{owner}/projects", params, body);
+			/*
+			 * GitLab names the group by numeric id only.  One
+			 * request cannot look it up, so the caller has to
+			 * (gctl_cmd_add_namespace_id()).  Without the id
+			 * GitLab would create the project in the user's own
+			 * namespace, so refuse.
+			 */
+			if (gctl_api_param(params, "owner") != NULL &&
+			    gctl_api_param(params, "namespace_id") == NULL) {
+				g_set_error(error, GCTL_ERROR,
+					GCTL_ERROR_INVALID_ARGS,
+					"creating a project in the GitLab "
+					"namespace '%s' needs its namespace_id",
+					gctl_api_param(params, "owner"));
+				return NULL;
+			}
 			return req(context, "POST", "/projects", params, body);
 		case GCTL_VERB_EDIT:
 			return gitlab_repo_edit_request(context, params, body,

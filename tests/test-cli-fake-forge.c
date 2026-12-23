@@ -27,6 +27,9 @@ typedef struct {
 	GString *requests;		/* every "METHOD path", one a line */
 	const gchar *create_reply;	/* body answering a repo create */
 	const gchar *env_repo;		/* GITCTL_REPO, or NULL */
+	GString *log;			/* "METHOD path body", one a line */
+	const gchar *namespace_reply;	/* GitLab namespace, NULL is a 404 */
+	const gchar *refuse;		/* path suffix answered with a 403 */
 	gchar *out;
 	gchar *err;
 	gint status;
@@ -62,8 +65,17 @@ handle(
 	fx->seen_body = g_strndup(request_body->data, request_body->length);
 	g_string_append_printf(fx->requests, "%s %s\n", method, path);
 
+	g_string_append_printf(fx->log, "%s %s %s\n", method, path,
+		fx->seen_body);
+
 	status = SOUP_STATUS_OK;
-	if (g_strcmp0(method, "POST") == 0 &&
+	if (fx->refuse != NULL && g_str_has_suffix(path, fx->refuse)) {
+		status = SOUP_STATUS_FORBIDDEN;
+		body = "{\"message\":\"refused by the test\"}";
+	} else if (fx->namespace_reply != NULL &&
+	           g_str_has_prefix(path, "/api/v1/namespaces/")) {
+		body = fx->namespace_reply;
+	} else if (g_strcmp0(method, "POST") == 0 &&
 	    g_str_has_suffix(path, "/comments")) {
 		/* any issue or PR comment is accepted */
 		status = SOUP_STATUS_CREATED;
@@ -136,6 +148,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	/* @data names the forge to configure; NULL is forgejo */
 	forge_key = data != NULL ? (const gchar *)data : "forgejo";
 	fx->requests = g_string_new(NULL);
+	fx->log = g_string_new(NULL);
 
 	fx->server = soup_server_new(NULL, NULL);
 	soup_server_add_handler(fx->server, NULL, handle, fx, NULL);
@@ -198,6 +211,7 @@ fixture_teardown(Fixture *fx, gconstpointer data)
 	g_free(fx->seen_method);
 	g_free(fx->seen_body);
 	g_string_free(fx->requests, TRUE);
+	g_string_free(fx->log, TRUE);
 	g_free(fx->out);
 	g_free(fx->err);
 }
@@ -1249,7 +1263,7 @@ static const RepoCreateCase repo_create_cases[] = {
 	  "POST /api/v1/projects\n"
 	  "PUT /api/v1/projects/group/sub/tools\n"
 	  "PUT /api/v1/projects/group/sub/tools\n"
-	  "POST /api/v1/groups/dst/projects\n"
+	  "GET /api/v1/namespaces/dst\n"
 	  "PUT /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n",
 	  "Cloning https://git.fake.test/group/sub/tools.git...", 0 },
@@ -1429,6 +1443,164 @@ test_repo_create_dry_run(Fixture *fx, gconstpointer data)
 		==, c->user == NULL);
 }
 
+/* ── creating in another namespace (VENTURE #945, #946) ──────────────── */
+
+/*
+ * One gitctl run against the fake forge.  The server must see exactly
+ * @requests; @logged are parts of its log ("METHOD path body"), and
+ * @err the parts of stderr, both ending at the first NULL.  The server
+ * decodes paths, so %2F is checked in the URL that --verbose prints.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *forge;		/* NULL is forgejo */
+	const gchar *user;		/* GITCTL_USER, or NULL */
+	const gchar *create_reply;
+	const gchar *namespace_reply;	/* NULL: no such namespace */
+	const gchar *refuse;		/* path suffix the forge refuses */
+	const gchar *args[14];
+	const gchar *requests;
+	const gchar *logged[4];
+	const gchar *err[4];
+	gint status;
+} NamespaceCase;
+
+#define GROUP_SUB "{\"id\":42,\"full_path\":\"group/sub\"}"
+#define MIRROR_TO_GROUP "--mirror-to=https://127.0.0.1/group/sub/copy.git"
+
+static const NamespaceCase gitlab_create_cases[] = {
+	{ "nested-group", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"group/sub/tools\"}", GROUP_SUB, NULL,
+	  { "--verbose", "repo", "create", "group/sub/tools", "--private", NULL },
+	  "GET /api/v1/namespaces/group/sub\n"
+	  "POST /api/v1/projects\n"
+	  "PUT /api/v1/projects/group/sub/tools\n",
+	  { "POST /api/v1/projects {\"name\":\"tools\",\"namespace_id\":42,"
+	    "\"visibility\":\"private\"}\n", NULL },
+	  { "/api/v1/namespaces/group%2Fsub\n", NULL }, 0 },
+	{ "unknown-group", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"nogroup/tools\"}", NULL, NULL,
+	  { "repo", "create", "nogroup/tools", "--clone", NULL },
+	  "GET /api/v1/namespaces/nogroup\n", { NULL },
+	  { "error: could not look up the GitLab namespace 'nogroup'",
+	    NULL }, 1 },
+	{ "no-id", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"group/tools\"}",
+	  "{\"full_path\":\"group\"}", NULL,
+	  { "repo", "create", "group/tools", NULL },
+	  "GET /api/v1/namespaces/group\n", { NULL },
+	  { "the namespace 'group' has no usable id", NULL }, 1 },
+	{ "id-not-a-number", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"group/tools\"}",
+	  "{\"id\":\"42\",\"full_path\":\"group\"}", NULL,
+	  { "repo", "create", "group/tools", NULL },
+	  "GET /api/v1/namespaces/group\n", { NULL },
+	  { "the namespace 'group' has no usable id", NULL }, 1 },
+	{ "not-json", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"group/tools\"}", "<html>", NULL,
+	  { "repo", "create", "group/tools", NULL },
+	  "GET /api/v1/namespaces/group\n", { NULL },
+	  { "the namespace 'group' has no usable id", NULL }, 1 },
+	/* GitLab takes a path of digits for an id */
+	{ "digits-are-an-id", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"other/tools\"}",
+	  "{\"id\":123,\"full_path\":\"other\"}", NULL,
+	  { "repo", "create", "123/tools", NULL },
+	  "GET /api/v1/namespaces/123\n", { NULL },
+	  { "answered with the namespace 'other' for '123'", NULL }, 1 },
+	{ "no-owner", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"me/tools\"}", NULL, NULL,
+	  { "repo", "create", "tools", NULL },
+	  "POST /api/v1/projects\n",
+	  { "POST /api/v1/projects {\"name\":\"tools\"}\n", NULL },
+	  { NULL }, 0 },
+	{ "owner-is-user", "gitlab", "me",
+	  "{\"path_with_namespace\":\"me/tools\"}", NULL, NULL,
+	  { "repo", "create", "me/tools", NULL },
+	  "POST /api/v1/projects\n",
+	  { "POST /api/v1/projects {\"name\":\"tools\"}\n", NULL },
+	  { NULL }, 0 },
+	{ "mirror-to", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"me/tools\"}", GROUP_SUB, NULL,
+	  { "repo", "create", "tools", MIRROR_TO_GROUP, NULL },
+	  "POST /api/v1/projects\n"
+	  "GET /api/v1/namespaces/group/sub\n"
+	  "POST /api/v1/projects\n"
+	  "POST /api/v1/projects/me/tools/remote_mirrors\n",
+	  { "POST /api/v1/projects {\"name\":\"copy\","
+	    "\"namespace_id\":42}\n", NULL },
+	  { NULL }, 0 },
+	/* only a warning: the repository may exist already */
+	{ "mirror-to-unknown-group", "gitlab", NULL,
+	  "{\"path_with_namespace\":\"me/tools\"}", NULL, NULL,
+	  { "repo", "create", "tools", MIRROR_TO_GROUP, NULL },
+	  "POST /api/v1/projects\n"
+	  "GET /api/v1/namespaces/group/sub\n"
+	  "POST /api/v1/projects/me/tools/remote_mirrors\n", { NULL },
+	  { "warning: repo creation on gitlab failed: could not look up the "
+	    "GitLab namespace 'group/sub'", NULL }, 0 },
+	{ "dry-run", "gitlab", NULL, NULL, NULL, NULL,
+	  { "-n", "--verbose", "repo", "create", "group/sub/tools", NULL },
+	  "", { NULL },
+	  { "/api/v1/namespaces/group%2Fsub\n",
+	    "sends namespace_id NAMESPACE_ID, which stands for the id of "
+	    "'group/sub'",
+	    "/api/v1/projects\n", NULL }, 0 }
+};
+
+static void
+namespace_setup(Fixture *fx, gconstpointer data)
+{
+	const NamespaceCase *c = data;
+
+	fixture_setup(fx, c->forge);
+	fx->create_reply = c->create_reply;
+	fx->namespace_reply = c->namespace_reply;
+	fx->refuse = c->refuse;
+}
+
+static void
+test_namespace_case(Fixture *fx, gconstpointer data)
+{
+	const NamespaceCase *c = data;
+	guint i;
+
+	if (c->user != NULL)
+		g_setenv("GITCTL_USER", c->user, TRUE);
+	run_gitctl_without_token(fx, c->args);
+	g_unsetenv("GITCTL_USER");
+
+	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	for (i = 0; c->logged[i] != NULL; i++) {
+		if (strstr(fx->log->str, c->logged[i]) == NULL)
+			g_error("not in the log: %s\n%s", c->logged[i],
+				fx->log->str);
+	}
+	for (i = 0; c->err[i] != NULL; i++) {
+		if (strstr(fx->err, c->err[i]) == NULL)
+			g_error("not in stderr: %s\n%s", c->err[i], fx->err);
+	}
+	g_assert_cmpint(fx->status, ==, c->status);
+	g_assert_null(strstr(fx->err, "lightsite"));
+}
+
+static void
+add_namespace_tests(
+	const gchar         *prefix,
+	const NamespaceCase *cases,
+	gsize                n_cases
+){
+	gsize i;
+
+	for (i = 0; i < n_cases; i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat(prefix, cases[i].name, NULL);
+		g_test_add(path, Fixture, &cases[i], namespace_setup,
+			test_namespace_case, fixture_teardown);
+	}
+}
+
 /*
  * add_repo_target_tests:
  *
@@ -1595,6 +1767,8 @@ main(
 		fixture_setup, test_verb_short_option_wins, fixture_teardown);
 
 	add_repo_target_tests();
+	add_namespace_tests("/cli/gitlab-create/", gitlab_create_cases,
+		G_N_ELEMENTS(gitlab_create_cases));
 
 	return g_test_run();
 }

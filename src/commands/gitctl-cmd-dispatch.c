@@ -13,6 +13,7 @@
 #include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
+#include <json-glib/json-glib.h>
 #include <string.h>
 
 /* global options every verb also accepts; set once by the program */
@@ -498,6 +499,122 @@ handle_local_verb(
 	}
 
 	return -1;
+}
+
+/* what a dry run sends as namespace_id; only the forge knows the id */
+#define NAMESPACE_ID_PLACEHOLDER "NAMESPACE_ID"
+
+/*
+ * parse_namespace_id:
+ * @response: (nullable): the answer to `GET /namespaces/{path}`
+ * @path: the full path asked for
+ * @error: return location for a #GError
+ *
+ * GitLab reads a path of digits as an id, so a namespace whose
+ * full_path is not @path is another one and is refused.
+ *
+ * Returns: the id, or 0 with @error set
+ */
+static gint64
+parse_namespace_id(
+	const gchar  *response,
+	const gchar  *path,
+	GError      **error
+){
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	JsonNode *node;
+	JsonObject *obj;
+	const gchar *full_path;
+	gint64 id;
+
+	parser = json_parser_new();
+	root = NULL;
+	if (response != NULL &&
+	    json_parser_load_from_data(parser, response, -1, NULL))
+		root = json_parser_get_root(parser);
+	obj = (root != NULL && JSON_NODE_HOLDS_OBJECT(root))
+		? json_node_get_object(root) : NULL;
+
+	node = (obj != NULL) ? json_object_get_member(obj, "id") : NULL;
+	id = (node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+	      json_node_get_value_type(node) == G_TYPE_INT64)
+		? json_node_get_int(node) : 0;
+	if (id <= 0) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+			"GitLab's answer for the namespace '%s' has no usable "
+			"id; no repository was created", path);
+		return 0;
+	}
+
+	node = json_object_get_member(obj, "full_path");
+	full_path = (node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+	             json_node_get_value_type(node) == G_TYPE_STRING)
+		? json_node_get_string(node) : NULL;
+	if (full_path != NULL && g_ascii_strcasecmp(full_path, path) != 0) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+			"GitLab answered with the namespace '%s' for '%s'; "
+			"no repository was created", full_path, path);
+		return 0;
+	}
+
+	return id;
+}
+
+gboolean
+gctl_cmd_add_namespace_id(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GHashTable        *params,
+	GError           **error
+){
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) lookup_error = NULL;
+	g_autofree gchar *encoded = NULL;
+	g_autofree gchar *endpoint = NULL;
+	const gchar *owner;
+	gint64 id;
+
+	owner = gctl_api_param(params, "owner");
+	if (owner == NULL ||
+	    gctl_forge_get_forge_type(forge) != GCTL_FORGE_TYPE_GITLAB)
+		return TRUE;
+
+	/* a nested path is one segment: group%2Fsub */
+	encoded = gctl_api_percent_encode(owner);
+	endpoint = g_strconcat("/namespaces/", encoded, NULL);
+	result = gctl_cmd_api_call(app, forge, context, "GET", endpoint,
+	                           NULL, &lookup_error);
+	if (result == NULL ||
+	    gctl_command_result_get_exit_code(result) != 0)
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"could not look up the GitLab namespace '%s'; no "
+			"repository was created: %s", owner,
+			result != NULL
+				? gctl_command_result_get_stderr(result)
+				: lookup_error->message);
+		return FALSE;
+	}
+
+	if (gctl_app_get_dry_run(app)) {
+		g_printerr("note: the create below sends namespace_id "
+			NAMESPACE_ID_PLACEHOLDER ", which stands for the id "
+			"of '%s' from the lookup above\n", owner);
+		g_hash_table_insert(params, g_strdup("namespace_id"),
+			g_strdup(NAMESPACE_ID_PLACEHOLDER));
+		return TRUE;
+	}
+
+	id = parse_namespace_id(
+		gctl_command_result_get_stdout(result), owner, error);
+	if (id == 0)
+		return FALSE;
+
+	g_hash_table_insert(params, g_strdup("namespace_id"),
+		g_strdup_printf("%" G_GINT64_FORMAT, id));
+	return TRUE;
 }
 
 GctlForgeContext *

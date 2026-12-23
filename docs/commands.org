@@ -222,6 +222,8 @@ The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) 
 
 =--dry-run= has no response. It shows the owner you gave, else =GITCTL_USER=, else the placeholder =OWNER=.
 
+*GitLab* takes the group of a new project only as a numeric id, so an owner costs one more request: =GET /namespaces/PATH= first, then =POST /projects= with that =namespace_id=. Nested groups work (=group/sub/tools=). If GitLab does not know the namespace, or its answer has no id, gitctl names the namespace, stops with exit status 1 and creates nothing. For the destination of a =--mirror-to= it is only a warning, because the repository may already exist. With =--dry-run= the id is not known: gitctl shows the lookup, then the create, and says that =NAMESPACE_ID= stands for the id.
+
 ** List Options
 | Option             | Description                        |
 |--------------------+------------------------------------|
