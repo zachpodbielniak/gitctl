@@ -4519,6 +4519,7 @@ test_visibility_generated(Fixture *fx, gconstpointer data)
 #define ADD(...) { "mirror", "add", __VA_ARGS__, NULL }
 #define TWO_VIS_URL "--url=https://dest.fake.test/dst/two.git"
 #define ELSEWHERE "https://else.fake.test/dst/copy.git"
+#define FILE_URL "file:///srv/pub@dest.fake.test:dst/copy.git"
 #define NOT_CONFIRMED "error: dst/copy on dest.fake.test is not confirmed private"
 
 static const VisCase vis_cases[] = {
@@ -4682,6 +4683,37 @@ static const VisCase vis_cases[] = {
 	  P, P, EXISTS, P, P, "",
 	  { "error: cannot check that 'https://dest.fake.test/copy.git' is "
 	    "private", NULL }, NULL, 1 },
+
+	/* what git reads as something else names no repository to check */
+	{ "file-url", 0, ADD("--private", "--url", FILE_URL),
+	  P, P, EXISTS, P, P, "", { "error: cannot check that ",
+	    "the URL does not name a host", NULL }, NULL, 1 },
+	{ "file-url-source-private", 0, ADD("--url", FILE_URL),
+	  P, P, EXISTS, P, P, SOURCE_GET, { "error: cannot check that ",
+	    NULL }, NULL, 1 },
+	{ "helper-url", 0, ADD("--private",
+	  "--url=ext::sh@dest.fake.test:dst/copy"),
+	  P, P, EXISTS, P, P, "", { "error: cannot check that ", NULL },
+	  NULL, 1 },
+	{ "git-url-source-public", 0,
+	  ADD("--url=git://dest.fake.test/dst/copy.git"),
+	  PUB, P, EXISTS, P, P, SOURCE_GET SOURCE_MIRROR, { NULL },
+	  "error:", 0 },
+	{ "create-path-url", 0, { "repo", "create", "tools", "--private",
+	  "--mirror-to=/srv/a@dest.fake.test:dst/copy.git", NULL },
+	  P, P, EXISTS, P, P, OWN_CREATE,
+	  { "error: could not parse mirror URL", "WAS created. Not done: "
+	    "push mirror to ", NULL }, NULL, 1 },
+	{ "upper-case-scheme", 0, ADD("--private",
+	  "--url=HTTPS://u@dest.fake.test:443/dst/copy.git"),
+	  P, P, EXISTS, P, P, DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { NULL }, "error:", 0 },
+	{ "create-upper-case-scheme", 0, { "repo", "create", "tools",
+	  "--private",
+	  "--mirror-to=HTTPS://u@dest.fake.test:443/dst/copy.git", NULL },
+	  P, P, EXISTS, P, P,
+	  OWN_CREATE DEST_CREATE DEST_CHANGE OWN_MIRROR,
+	  { NULL }, "error:", 0 },
 
 	{ "no-create-repo", 0, ADD("--no-create-repo", "--url", VIS_URL),
 	  P, P, EXISTS, FAILS, PUB, SOURCE_MIRROR, { NULL }, "warning:", 0 },

@@ -404,6 +404,15 @@ A host that is in no =forges.<name>.hosts= of the config cannot be asked. With =
 
 =--dry-run= sends nothing and shows the requests as if every check succeeds. The source's visibility is not known then, so it shows what happens for a private one.
 
+** URL
+Three kinds of =--url=, =--mirror-to= and =repo migrate= source name a repository on a forge:
+
+- =https://HOST/OWNER/REPO.git=, also with =http=; the scheme may be in upper case
+- =ssh://git@HOST/OWNER/REPO.git=, with or without a port
+- =git@HOST:OWNER/REPO.git=, with or without the user; there is no =/= before the first =:=
+
+Everything else cannot be checked: a local path, =file://=, =git://=, a remote helper such as =ext::=, and a URL that a server could read as another repository, because its path has =..= or a percent-encoded character or because it has a query or a fragment. An =ssh://= URL must not have a percent-encoded character at all. =mirror add= adds such a mirror only with =--no-create-repo= or if the destination does not have to be private. =repo create= and =repo migrate= never add it; that is an error with =--private=, else a warning.
+
 ** Token
 The source forge signs in to the remote with this password, for =mirror add= as well as for =--mirror-to= and =--mirror-back= of =repo=:
 

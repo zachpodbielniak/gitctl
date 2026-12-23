@@ -636,100 +636,6 @@ static gchar *opt_token_gitlab = NULL;
 static gchar *opt_token_forgejo = NULL;
 static gchar *opt_token_gitea = NULL;
 
-/* ── URL parsing helper (shared with mirror command) ─────────────────── */
-
-/**
- * repo_parse_mirror_url:
- * @url: a remote repository URL (HTTPS or SSH)
- * @host: (out) (transfer full): the hostname
- * @owner: (out) (transfer full): the repository owner
- * @repo: (out) (transfer full): the repository name (without .git suffix)
- *
- * Parses a mirror destination URL into its component parts.  Handles
- * HTTPS URLs (https://host/owner/repo.git) and SSH URLs
- * (git@host:owner/repo.git).
- *
- * Returns: %TRUE on success, %FALSE if the URL could not be parsed
- */
-static gboolean
-repo_parse_mirror_url(
-	const gchar  *url,
-	gchar       **host,
-	gchar       **owner,
-	gchar       **repo
-){
-	/* HTTPS / HTTP / ssh:// URLs — GUri handles ports correctly */
-	if (g_str_has_prefix(url, "https://") ||
-	    g_str_has_prefix(url, "http://") ||
-	    g_str_has_prefix(url, "ssh://"))
-	{
-		g_autoptr(GUri) uri = NULL;
-		const gchar *uri_host;
-		const gchar *path;
-		g_auto(GStrv) segments = NULL;
-		gchar *owner_name = NULL;
-		gchar *repo_name = NULL;
-
-		uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-		if (uri == NULL)
-			return FALSE;
-
-		uri_host = g_uri_get_host(uri);
-		path = g_uri_get_path(uri);
-
-		if (uri_host == NULL || path == NULL || *path == '\0')
-			return FALSE;
-
-		if (*path == '/')
-			path++;
-
-		segments = g_strsplit(path, "/", 0);
-		if (!gctl_split_owner_repo(segments, &owner_name, &repo_name))
-			return FALSE;
-
-		*host  = g_strdup(uri_host);
-		*owner = owner_name;
-		*repo  = repo_name;
-
-		return TRUE;
-	}
-
-	/* SCP-style SSH URLs: git@host:owner/repo.git */
-	if (g_str_has_prefix(url, "git@") || strchr(url, ':') != NULL)
-	{
-		const gchar *at_sign;
-		const gchar *colon;
-		g_auto(GStrv) parts = NULL;
-		gchar *owner_name = NULL;
-		gchar *repo_name = NULL;
-
-		at_sign = strchr(url, '@');
-		if (at_sign == NULL)
-			return FALSE;
-
-		colon = strchr(at_sign + 1, ':');
-		if (colon == NULL)
-			return FALSE;
-
-		*host = g_strndup(at_sign + 1, (gsize)(colon - at_sign - 1));
-
-		parts = g_strsplit(colon + 1, "/", 0);
-		if (!gctl_split_owner_repo(parts, &owner_name, &repo_name))
-		{
-			g_free(*host);
-			*host = NULL;
-			return FALSE;
-		}
-
-		*owner = owner_name;
-		*repo  = repo_name;
-
-		return TRUE;
-	}
-
-	return FALSE;
-}
-
 /* ── Push mirror body builder ────────────────────────────────────────── */
 
 /**
@@ -892,7 +798,7 @@ repo_check_mirror_hosts(
 		g_autofree gchar *repo = NULL;
 		GctlForgeType forge_type;
 
-		if (!repo_parse_mirror_url(urls[i], &host, &owner, &repo))
+		if (!gctl_cmd_parse_mirror_url(urls[i], &host, &owner, &repo))
 			continue;
 
 		forge_type = gctl_config_get_forge_for_host(
@@ -1059,7 +965,8 @@ setup_mirror_to(
 	shown_url = gctl_cmd_url_for_message(mirror_url);
 
 	/* Step 1: Parse the mirror URL */
-	if (!repo_parse_mirror_url(mirror_url, &dest_host, &dest_owner, &dest_repo))
+	if (!gctl_cmd_parse_mirror_url(mirror_url, &dest_host, &dest_owner,
+	                               &dest_repo))
 	{
 		g_printerr("%s: could not parse mirror URL '%s', skipping\n",
 		           make_private ? "error" : "warning", shown_url);
@@ -2835,8 +2742,8 @@ cmd_repo_migrate(
 	}
 
 	/* Parse the source URL to extract host, owner, repo name */
-	if (!repo_parse_mirror_url(source_url, &source_host,
-	                           &source_owner, &source_repo))
+	if (!gctl_cmd_parse_mirror_url(source_url, &source_host,
+	                               &source_owner, &source_repo))
 	{
 		g_printerr("error: could not parse source URL '%s'\n",
 		           shown_source);

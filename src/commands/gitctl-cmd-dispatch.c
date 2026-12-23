@@ -191,6 +191,91 @@ gctl_cmd_url_for_message(const gchar *url)
 		(int)strcspn(rest, "?#"), rest);
 }
 
+/*
+ * has_dot_part:
+ * @path: a path, or a URL with one
+ *
+ * Returns: %TRUE if a component of @path is "." or ".."
+ */
+static gboolean
+has_dot_part(const gchar *path)
+{
+	g_auto(GStrv) parts = NULL;
+
+	parts = g_strsplit(path, "/", -1);
+	return g_strv_contains((const gchar * const *)parts, ".") ||
+	       g_strv_contains((const gchar * const *)parts, "..");
+}
+
+gboolean
+gctl_cmd_parse_mirror_url(
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo
+){
+	g_autofree gchar *known = NULL;
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	const gchar *rest;
+
+	/* GUri would resolve them, and not all of git's transports do */
+	if (has_dot_part(url))
+		return FALSE;
+
+	rest = strstr(url, "://");
+	if (rest != NULL) {
+		g_autoptr(GUri) uri = NULL;
+		g_autofree gchar *scheme = NULL;
+		const gchar *plain;
+
+		scheme = g_ascii_strdown(url, (gssize)(rest - url));
+		if (g_strcmp0(scheme, "ssh") == 0)
+			/*
+			 * git decodes all of it before it looks for the host,
+			 * so an encoded '/' in the user name would move that
+			 */
+			plain = url;
+		else if (g_strcmp0(scheme, "http") == 0 ||
+		         g_strcmp0(scheme, "https") == 0)
+			/* user name and password may be encoded */
+			plain = strchr(rest + strlen("://"), '/');
+		else
+			return FALSE;
+
+		uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+		if (uri == NULL || plain == NULL ||
+		    strchr(plain, '%') != NULL ||
+		    g_uri_get_query(uri) != NULL ||
+		    g_uri_get_fragment(uri) != NULL)
+			return FALSE;
+
+		/* gctl_parse_remote_url() knows the scheme in lower case only */
+		known = g_strconcat(scheme, rest, NULL);
+	} else {
+		const gchar *p;
+
+		/* git takes NAME::ADDRESS for the remote helper NAME */
+		p = url;
+		while (g_ascii_isalnum(*p) || *p == '+' || *p == '-' ||
+		       *p == '.')
+			p++;
+		if (g_str_has_prefix(p, "::"))
+			return FALSE;
+		known = g_strdup(url);
+	}
+
+	if (!gctl_parse_remote_url(known, &host, &owner, &repo, NULL) ||
+	    host[0] == '\0')
+		return FALSE;
+
+	*out_host = (gchar *)g_steal_pointer(&host);
+	*out_owner = (gchar *)g_steal_pointer(&owner);
+	*out_repo = (gchar *)g_steal_pointer(&repo);
+	return TRUE;
+}
+
 /* ── Repository visibility ───────────────────────────────────────────── */
 
 /*

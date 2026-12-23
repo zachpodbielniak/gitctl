@@ -769,6 +769,30 @@ gchar *
 gctl_cmd_url_for_message(const gchar *url);
 
 /*
+ * gctl_cmd_parse_mirror_url:
+ * @url: the URL of a mirror's destination, or of a repository to migrate
+ * @out_host: (out) (transfer full): the hostname
+ * @out_owner: (out) (transfer full): the owner or nested namespace
+ * @out_repo: (out) (transfer full): the repository name, without ".git"
+ *
+ * Which repository on which forge git means by @url.  Only http, https
+ * and ssh URLs, with the scheme in any case, and the scp form
+ * ([user@]host:owner/repo) say that.  Everything else is refused: a path,
+ * a file:// or git:// URL and a remote helper (ext::...), but also a
+ * path that a server can read as another repository, with ".." or a
+ * percent-encoded character in it, and a query or fragment.
+ *
+ * Returns: %FALSE, with nothing set, if @url names no such repository
+ */
+gboolean
+gctl_cmd_parse_mirror_url(
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo
+);
+
+/*
  * GctlRepoVisibility:
  *
  * What a forge says about who can see a repository.  Unknown is an

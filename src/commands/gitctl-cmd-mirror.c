@@ -23,7 +23,6 @@
 
 #include "commands/gitctl-cmd-common-private.h"
 #include "commands/gitctl-cmd-mirror.h"
-#include "core/gitctl-remote-url-private.h"
 
 /* ── Verb dispatch table ─────────────────────────────────────────────── */
 
@@ -49,100 +48,6 @@ static void
 print_usage(void)
 {
 	gctl_cmd_print_verb_table("mirror", mirror_verbs, N_MIRROR_VERBS);
-}
-
-/* ── URL parsing helper ──────────────────────────────────────────────── */
-
-/**
- * parse_mirror_url:
- * @url: a remote repository URL (HTTPS or SSH)
- * @host: (out) (transfer full): the hostname
- * @owner: (out) (transfer full): the repository owner
- * @repo: (out) (transfer full): the repository name (without .git suffix)
- *
- * Parses a mirror destination URL into its component parts.  Handles
- * HTTPS URLs (https://host/owner/repo.git) and SSH URLs
- * (git@host:owner/repo.git).
- *
- * Returns: %TRUE on success, %FALSE if the URL could not be parsed
- */
-static gboolean
-parse_mirror_url(
-	const gchar  *url,
-	gchar       **host,
-	gchar       **owner,
-	gchar       **repo
-){
-	/* HTTPS / HTTP / ssh:// URLs — GUri handles ports correctly */
-	if (g_str_has_prefix(url, "https://") ||
-	    g_str_has_prefix(url, "http://") ||
-	    g_str_has_prefix(url, "ssh://"))
-	{
-		g_autoptr(GUri) uri = NULL;
-		const gchar *uri_host;
-		const gchar *path;
-		g_auto(GStrv) segments = NULL;
-		gchar *owner_name = NULL;
-		gchar *repo_name = NULL;
-
-		uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-		if (uri == NULL)
-			return FALSE;
-
-		uri_host = g_uri_get_host(uri);
-		path = g_uri_get_path(uri);
-
-		if (uri_host == NULL || path == NULL || *path == '\0')
-			return FALSE;
-
-		if (*path == '/')
-			path++;
-
-		segments = g_strsplit(path, "/", 0);
-		if (!gctl_split_owner_repo(segments, &owner_name, &repo_name))
-			return FALSE;
-
-		*host  = g_strdup(uri_host);
-		*owner = owner_name;
-		*repo  = repo_name;
-
-		return TRUE;
-	}
-
-	/* SCP-style SSH URLs: git@host:owner/repo.git */
-	if (g_str_has_prefix(url, "git@") || strchr(url, ':') != NULL)
-	{
-		const gchar *at_sign;
-		const gchar *colon;
-		g_auto(GStrv) parts = NULL;
-		gchar *owner_name = NULL;
-		gchar *repo_name = NULL;
-
-		at_sign = strchr(url, '@');
-		if (at_sign == NULL)
-			return FALSE;
-
-		colon = strchr(at_sign + 1, ':');
-		if (colon == NULL)
-			return FALSE;
-
-		*host = g_strndup(at_sign + 1, (gsize)(colon - at_sign - 1));
-
-		parts = g_strsplit(colon + 1, "/", 0);
-		if (!gctl_split_owner_repo(parts, &owner_name, &repo_name))
-		{
-			g_free(*host);
-			*host = NULL;
-			return FALSE;
-		}
-
-		*owner = owner_name;
-		*repo  = repo_name;
-
-		return TRUE;
-	}
-
-	return FALSE;
 }
 
 /* ── JSON body builder ───────────────────────────────────────────────── */
@@ -539,8 +444,8 @@ cmd_mirror_add(
 		g_autofree gchar *repo = NULL;
 		GctlForgeType host_forge;
 
-		if (!parse_mirror_url(mirror_urls[url_idx],
-		                      &host, &owner, &repo))
+		if (!gctl_cmd_parse_mirror_url(mirror_urls[url_idx],
+		                               &host, &owner, &repo))
 			continue;
 
 		host_forge = gctl_config_get_forge_for_host(config, host);
@@ -638,7 +543,8 @@ cmd_mirror_add(
 		 * Auto-detect username and token from the destination URL.
 		 * Explicit --token/--username override the auto-detected values.
 		 */
-		if (parse_mirror_url(cur_url, &dest_host, &dest_owner, &dest_repo))
+		if (gctl_cmd_parse_mirror_url(cur_url, &dest_host,
+		                              &dest_owner, &dest_repo))
 		{
 			auto_username = g_strdup(dest_owner);
 
