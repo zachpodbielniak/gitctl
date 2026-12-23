@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-redact-private.h"
 
 static void
 print_bash_completion(void)
@@ -170,6 +171,8 @@ gctl_cmd_completion(
     gint      argc,
     gchar   **argv
 ){
+    g_autofree gchar *shown = NULL;
+
     (void)app;
 
     if (argc < 1 ||
@@ -186,7 +189,8 @@ gctl_cmd_completion(
         return 0;
     }
 
-    g_printerr("error: unsupported shell '%s'\n", argv[0]);
+    shown = gctl_arg_for_message(argv[0]);
+    g_printerr("error: unsupported shell '%s'\n", shown);
     g_printerr("Supported: bash\n");
     return 1;
 }

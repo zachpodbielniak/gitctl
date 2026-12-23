@@ -205,10 +205,13 @@ apply_global_options(
 
 		fmt = parse_output_format(opts->output);
 		if (fmt < 0) {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(opts->output);
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 			            "unknown output format '%s' "
 			            "(valid: table, json, yaml, csv)",
-			            opts->output);
+			            shown);
 			return FALSE;
 		}
 		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
@@ -221,8 +224,14 @@ apply_global_options(
 
 		config = gctl_app_get_config(app);
 		if (!gctl_config_load(config, opts->config, &cfg_err)) {
+			g_autofree gchar *shown = NULL;
+			g_autofree gchar *said = NULL;
+
+			shown = gctl_arg_for_message(opts->config);
+			said = gctl_text_hide_arg(cfg_err->message,
+			                          opts->config);
 			g_printerr("warning: failed to load config '%s': %s\n",
-			           opts->config, cfg_err->message);
+			           shown, said);
 		}
 	}
 
@@ -238,10 +247,13 @@ apply_global_options(
 
 		forge_type = gctl_forge_type_from_string(opts->forge);
 		if (forge_type == GCTL_FORGE_TYPE_UNKNOWN) {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(opts->forge);
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 			            "unknown forge type '%s' "
 			            "(valid: github, gitlab, forgejo, gitea)",
-			            opts->forge);
+			            shown);
 			return FALSE;
 		}
 		gctl_context_resolver_set_forced_forge(
@@ -392,6 +404,30 @@ parse_output_format(const gchar *name)
 	return -1;
 }
 
+/*
+ * print_error_text:
+ * @text: what g_printerr() was given
+ *
+ * The last thing before stderr: no URL leaves with its user info, also
+ * where it stands in a word that has no reason to be one, such as a name
+ * or an owner.  g_printerr() converts to the locale's charset by itself,
+ * but not for a handler.
+ */
+static void
+print_error_text(const gchar *text)
+{
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *converted = NULL;
+	const gchar *charset;
+
+	shown = gctl_text_for_message(text, FALSE);
+	if (!g_get_console_charset(&charset))
+		converted = g_convert_with_fallback(shown, -1, charset,
+			"UTF-8", "?", NULL, NULL, NULL);
+	fputs(converted != NULL ? converted : shown, stderr);
+	fflush(stderr);
+}
+
 int
 main(
 	int     argc,
@@ -414,6 +450,7 @@ main(
 	 * comment body) fails with "Invalid byte sequence".
 	 */
 	setlocale(LC_ALL, "");
+	g_set_printerr_handler(print_error_text);
 
 	/*
 	 * Parse the global options written before the noun.  Strict POSIX
@@ -434,7 +471,10 @@ main(
 	g_option_context_set_help_enabled(context, FALSE);
 
 	if (!g_option_context_parse(context, &argc, &argv, &error)) {
-		g_printerr("Error: %s\n", error->message);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_option_error_for_message(error->message, argv);
+		g_printerr("Error: %s\n", shown);
 		g_printerr("Run 'gitctl --help' for usage.\n");
 		return 1;
 	}
@@ -587,9 +627,15 @@ main(
 				sub_argc = new_sub_argc;
 				sub_argv = expanded_sub_argv;
 
-				if (gctl_app_get_verbose(app))
+				if (gctl_app_get_verbose(app)) {
+					g_autofree gchar *shown_name = NULL;
+					g_autofree gchar *shown_value = NULL;
+
+					shown_name = gctl_arg_for_message(argv[1]);
+					shown_value = gctl_words_for_message(alias_value);
 					g_printerr("alias: %s -> %s\n",
-					           argv[1], alias_value);
+					           shown_name, shown_value);
+				}
 			}
 
 			g_strfreev(alias_parts);
@@ -605,7 +651,10 @@ main(
 		}
 
 		if (cmd == NULL) {
-			g_printerr("Error: unknown command '%s'\n", command_name);
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(command_name);
+			g_printerr("Error: unknown command '%s'\n", shown);
 			g_printerr("Run 'gitctl --help' for a list of commands.\n");
 			g_free(expanded_command_name);
 			g_strfreev(expanded_sub_argv);

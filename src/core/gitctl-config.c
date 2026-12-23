@@ -8,6 +8,7 @@
 #define GCTL_COMPILATION
 #include "gitctl.h"
 #include "core/gitctl-config-private.h"
+#include "core/gitctl-redact-private.h"
 #include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
@@ -187,14 +188,16 @@ add_host_entry(
 	GctlConfig *self,
 	HostEntry  *entry
 ){
+	g_autofree gchar *shown = NULL;
 	HostEntry *other;
 
+	shown = gctl_arg_for_message(entry->name);
 	other = find_host_entry(self, entry->forge, entry->name);
 	if (other != NULL) {
 		g_warning("gitctl: forges.%s.hosts lists '%s' more than once; "
 		          "only the last entry is used, and nothing of the "
 		          "earlier one", forge_type_key(entry->forge),
-		          entry->name);
+		          shown);
 		g_ptr_array_remove(self->host_entries, other);
 	}
 
@@ -202,7 +205,7 @@ add_host_entry(
 	if (other != NULL && !other->builtin)
 		g_warning("gitctl: host '%s' is listed under forges.%s and "
 		          "forges.%s; without --forge it is a %s host",
-		          entry->name, forge_type_key(other->forge),
+		          shown, forge_type_key(other->forge),
 		          forge_type_key(entry->forge),
 		          forge_type_key(entry->forge));
 
@@ -327,9 +330,13 @@ apply_scalar_overrides(
 		ft = gctl_forge_type_from_string(val);
 		if (ft != GCTL_FORGE_TYPE_UNKNOWN)
 			self->default_forge = ft;
-		else
+		else {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(val);
 			g_warning("gitctl: unknown forge type '%s' in "
-			          "default_forge, keeping default", val);
+			          "default_forge, keeping default", shown);
+		}
 	}
 }
 
@@ -433,8 +440,11 @@ apply_forges_override(
 
 		ft = gctl_forge_type_from_string(forge_name);
 		if (ft == GCTL_FORGE_TYPE_UNKNOWN) {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(forge_name);
 			g_warning("gitctl: unknown forge '%s' in config, "
-			          "skipping", forge_name);
+			          "skipping", shown);
 			continue;
 		}
 
@@ -1379,13 +1389,15 @@ entry_token(
 	g_autoptr(GError) problem = NULL;
 	g_autofree gchar *raw = NULL;
 	g_autofree gchar *clean = NULL;
+	g_autofree gchar *shown = NULL;
 	gboolean from_file;
 
+	shown = gctl_arg_for_message(entry->name);
 	from_file = text_is_blank(entry->token);
 	if (from_file && entry->token_file == NULL) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 			"the token of host '%s' (forges.%s.hosts) is empty",
-			entry->name, forge_type_key(entry->forge));
+			shown, forge_type_key(entry->forge));
 		return NULL;
 	}
 
@@ -1396,7 +1408,7 @@ entry_token(
 	if (clean == NULL && !from_file) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 			"cannot use the token of host '%s' (forges.%s.hosts): %s",
-			entry->name, forge_type_key(entry->forge),
+			shown, forge_type_key(entry->forge),
 			problem->message);
 		return NULL;
 	}
@@ -1404,7 +1416,7 @@ entry_token(
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 			"cannot use the token_file '%s' of host '%s' "
 			"(forges.%s.hosts): %s",
-			entry->token_file, entry->name,
+			entry->token_file, shown,
 			forge_type_key(entry->forge),
 			problem != NULL ? problem->message
 			                : "the file is empty");
@@ -1584,12 +1596,15 @@ gctl_config_get_host_token_for_url(
 	if (named && entry->api_url == NULL &&
 	    gctl_config_get_api_url(self, forge_type) != NULL &&
 	    !entry_is_configured_default(self, entry)) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(entry->name);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 			"host '%s' (forges.%s.hosts) has a token of its own but "
 			"no api_url, and forges.%s.api_url is the address of the "
 			"default_host. Set api_url on the entry of '%s'",
-			entry->name, forge_type_key(forge_type),
-			forge_type_key(forge_type), entry->name);
+			shown, forge_type_key(forge_type),
+			forge_type_key(forge_type), shown);
 		return NULL;
 	}
 

@@ -257,7 +257,7 @@ prepare_destination(
 
 		if (!needs_private)
 			return TRUE;
-		shown_url = gctl_cmd_url_for_message(url);
+		shown_url = gctl_url_for_message(url);
 		g_printerr("error: cannot check that '%s' is private: the "
 		           "URL does not name a host, an owner and a "
 		           "repository. No mirror to it was added. Use "
@@ -682,8 +682,7 @@ cmd_mirror_remove(
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
-		g_printerr("warning: this will PERMANENTLY remove mirror '%s'\n",
-		           mirror_id);
+		gctl_cmd_print_permanent("remove mirror", mirror_id);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -824,8 +823,7 @@ gctl_cmd_mirror(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for mirror command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("mirror", verb_name);
 		print_usage();
 		return 1;
 	}

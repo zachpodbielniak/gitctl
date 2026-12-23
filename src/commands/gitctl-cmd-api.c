@@ -153,7 +153,10 @@ gctl_cmd_api(
 	/* Validate the HTTP method */
 	if (!is_valid_method(method))
 	{
-		g_printerr("error: invalid HTTP method '%s'\n", method);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(method);
+		g_printerr("error: invalid HTTP method '%s'\n", shown);
 		g_printerr("Valid methods: GET, POST, PUT, PATCH, DELETE\n");
 		g_free(body);
 		return 1;

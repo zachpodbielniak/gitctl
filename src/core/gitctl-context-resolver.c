@@ -8,6 +8,7 @@
 #define GCTL_COMPILATION
 #include "gitctl.h"
 #include "core/gitctl-remote-url-private.h"
+#include "core/gitctl-redact-private.h"
 
 #include <gio/gio.h>
 #include <string.h>
@@ -105,10 +106,18 @@ run_git_remote_get_url(
 	}
 
 	if (!g_subprocess_get_successful(proc)) {
+		g_autofree gchar *shown_name = NULL;
+		g_autofree gchar *said = NULL;
+		g_autofree gchar *shown = NULL;
+
+		/* --remote may be given a URL, and git repeats it */
+		shown_name = gctl_arg_for_message(remote_name);
+		said = gctl_text_hide_arg(
+			stderr_buf ? stderr_buf : "(no output)", remote_name);
+		shown = gctl_text_for_message(said, TRUE);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_NO_REMOTE,
 		            "git remote get-url %s failed: %s",
-		            remote_name,
-		            stderr_buf ? stderr_buf : "(no output)");
+		            shown_name, shown);
 		return NULL;
 	}
 
@@ -141,22 +150,28 @@ parse_https_url(
 	GError      **error
 ){
 	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *shown = NULL;
 	const gchar *host;
 	const gchar *path;
 	g_auto(GStrv) segments = NULL;
 	gchar *owner = NULL;
 	gchar *repo_name = NULL;
 
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, error);
-	if (uri == NULL)
+	shown = gctl_url_for_message(url);
+	/* GLib's own message can repeat a part of the password */
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (uri == NULL) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "Could not parse the remote URL: %s", shown);
 		return FALSE;
+	}
 
 	host = g_uri_get_host(uri);
 	path = g_uri_get_path(uri);
 
 	if (host == NULL || path == NULL || *path == '\0') {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "Could not extract host/path from URL: %s", url);
+		            "Could not extract host/path from URL: %s", shown);
 		return FALSE;
 	}
 
@@ -171,7 +186,7 @@ parse_https_url(
 	segments = g_strsplit(path, "/", 0);
 	if (!gctl_split_owner_repo(segments, &owner, &repo_name)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "URL path has fewer than 2 segments: %s", url);
+		            "URL path has fewer than 2 segments: %s", shown);
 		return FALSE;
 	}
 
@@ -220,16 +235,19 @@ parse_ssh_url(
 	const gchar *slash;
 	const gchar *at_sign;
 	const gchar *p;
+	g_autofree gchar *shown = NULL;
 	g_auto(GStrv) parts = NULL;
 	gchar *owner = NULL;
 	gchar *repo_name = NULL;
+
+	shown = gctl_url_for_message(url);
 
 	/* A DOS drive prefix ("C:\..." or "C:/...") is a local path */
 	if (g_ascii_isalpha(url[0]) && url[1] == ':' &&
 	    (url[2] == '\\' || url[2] == '/'))
 	{
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "Remote is a local path, not a URL: %s", url);
+		            "Remote is a local path, not a URL: %s", shown);
 		return FALSE;
 	}
 
@@ -252,7 +270,7 @@ parse_ssh_url(
 		host_end = strchr(host_start, ']');
 		if (host_end == NULL || host_end[1] != ':') {
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-			            "SSH URL has an unclosed '[' host: %s", url);
+			            "SSH URL has an unclosed '[' host: %s", shown);
 			return FALSE;
 		}
 		colon = host_end + 1;
@@ -266,13 +284,13 @@ parse_ssh_url(
 	slash = strchr(url, '/');
 	if (colon == NULL || (slash != NULL && slash < colon)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "Remote is a local path, not a URL: %s", url);
+		            "Remote is a local path, not a URL: %s", shown);
 		return FALSE;
 	}
 
 	if (host_end == host_start) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL has an empty host: %s", url);
+		            "SSH URL has an empty host: %s", shown);
 		return FALSE;
 	}
 
@@ -282,7 +300,7 @@ parse_ssh_url(
 	parts = g_strsplit(colon + 1, "/", 0);
 	if (!gctl_split_owner_repo(parts, &owner, &repo_name)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL path has fewer than 2 segments: %s", url);
+		            "SSH URL path has fewer than 2 segments: %s", shown);
 		g_free(*out_host);
 		*out_host = NULL;
 		return FALSE;
@@ -318,22 +336,28 @@ parse_ssh_scheme_url(
 	GError      **error
 ){
 	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *shown = NULL;
 	const gchar *host;
 	const gchar *path;
 	g_auto(GStrv) segments = NULL;
 	gchar *owner = NULL;
 	gchar *repo_name = NULL;
 
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, error);
-	if (uri == NULL)
+	shown = gctl_url_for_message(url);
+	/* GLib's own message can repeat a part of the password */
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (uri == NULL) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "Could not parse the remote URL: %s", shown);
 		return FALSE;
+	}
 
 	host = g_uri_get_host(uri);
 	path = g_uri_get_path(uri);
 
 	if (host == NULL || path == NULL || *path == '\0') {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "Could not extract host/path from SSH URL: %s", url);
+		            "Could not extract host/path from SSH URL: %s", shown);
 		return FALSE;
 	}
 
@@ -347,7 +371,7 @@ parse_ssh_scheme_url(
 	segments = g_strsplit(path, "/", 0);
 	if (!gctl_split_owner_repo(segments, &owner, &repo_name)) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-		            "SSH URL path has fewer than 2 segments: %s", url);
+		            "SSH URL path has fewer than 2 segments: %s", shown);
 		return FALSE;
 	}
 
@@ -378,6 +402,8 @@ gctl_parse_remote_url(
 	gchar       **out_repo,
 	GError      **error
 ){
+	g_autofree gchar *shown = NULL;
+
 	if (g_str_has_prefix(url, "https://") ||
 	    g_str_has_prefix(url, "http://"))
 	{
@@ -395,8 +421,9 @@ gctl_parse_remote_url(
 		return parse_ssh_url(url, out_host, out_owner, out_repo, error);
 	}
 
+	shown = gctl_url_for_message(url);
 	g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
-	            "Unrecognized remote URL format: %s", url);
+	            "Unrecognized remote URL format: %s", shown);
 	return FALSE;
 }
 

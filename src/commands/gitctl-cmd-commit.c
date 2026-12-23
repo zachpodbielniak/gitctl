@@ -319,8 +319,7 @@ gctl_cmd_commit(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for commit command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("commit", verb_name);
 		print_usage();
 		return 1;
 	}

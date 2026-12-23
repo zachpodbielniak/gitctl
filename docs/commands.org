@@ -24,6 +24,8 @@ These options apply to all commands:
 
 Global options may come before the noun or after the verb: =gitctl -o json pr list= and =gitctl pr list -o json= are the same.  When a verb has its own option with the same short letter, the verb's option wins after the verb (=release create -n= is =--notes=; =repo migrate -o= is =--owner=); use the long name (=--dry-run=, =--output=) there.  =--version= and =--license= are read only before the noun.
 
+No message has the user name and password of a URL in it, nor the query and fragment of a remote or of a URL you gave; =https://bob:PASSWORD@git.example.com/o/r?sig=X= is printed as =https://git.example.com/o/r=.  That holds for errors, =--verbose= and =--dry-run= alike.  The =[http]= line keeps the query of the request, with =***= for a parameter named like a secret (=private_token=), and the =body:= line has =***= for such a member.  What is sent does not change.  A token given as an option (=--token=) is never printed by gitctl, but your shell and =ps= show the command line.
+
 =--repo= and =GITCTL_REPO= take =owner/repo= only. A URL, an scp-style remote (=git@host:a/b=), or a name with an empty, =.= or =..= component is refused with exit status 1 before any request is sent, and the message names the one that was wrong.
 
 Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
@@ -433,7 +435,7 @@ The source forge signs in to the remote with this password, for =mirror add= as 
 
 So a remote on any other host, such as =codeberg.org= beside your own Forgejo, needs its own =token= or =token_file= in the config, or =--token=. If a host's =token_file= is missing, unreadable or empty, or the token has whitespace or a control character inside it, the command stops with exit status 1 before it sends anything. It also stops if the destination's repository is to be created and its entry has a token but no =api_url= while the forge has one: set =api_url= on that entry.
 
-=--verbose= prints the request body with the password shown as =***=.
+=--verbose= prints the request body with the password shown as =***=, and the URL without user info, query and fragment.
 
 ** Branch Filter
 =--branches= takes a comma-separated list of branch names, each of which may contain glob patterns. Spaces around names are trimmed, and the flag may be repeated. Without it, every branch is mirrored.
@@ -501,7 +503,7 @@ The hook is created active.  =--events push,pull_request= is sent as the array =
 | =release=                      | =releases_events=            |
 | =wiki=, =wiki_page=            | =wiki_page_events=           |
 
-With =--events= given, GitLab's push flag is off unless =push= is listed.  =--verbose= prints the request body with the value of every member whose name contains =secret=, =token= or =password= shown as =***=.
+With =--events= given, GitLab's push flag is off unless =push= is listed.  =--verbose= prints the request body with the value of every member whose name contains =secret=, =token=, =password= or the like shown as =***=, and a URL without its user info, query and fragment.
 
 ** Examples
 #+begin_src bash

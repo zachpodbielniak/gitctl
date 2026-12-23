@@ -35,6 +35,7 @@ typedef struct {
 	GString *log;			/* "METHOD path body", one a line */
 	const gchar *namespace_reply;	/* GitLab namespace, NULL is a 404 */
 	const gchar *refuse;		/* path suffix answered with a 403 */
+	const gchar *refuse_body;	/* the answer then, or NULL */
 	GString *raw;			/* all requests: line, headers, body */
 	const gchar * const *env;	/* "NAME=value" for gitctl, or NULL */
 	gconstpointer redirect;		/* the RedirectRun of a redirect test */
@@ -112,7 +113,8 @@ handle(
 	status = SOUP_STATUS_OK;
 	if (fx->refuse != NULL && g_str_has_suffix(path, fx->refuse)) {
 		status = SOUP_STATUS_FORBIDDEN;
-		body = "{\"message\":\"refused by the test\"}";
+		body = fx->refuse_body != NULL ? fx->refuse_body
+			: "{\"message\":\"refused by the test\"}";
 	} else if (fx->namespace_reply != NULL &&
 	           g_str_has_prefix(path, "/api/v1/namespaces/")) {
 		body = fx->namespace_reply;
@@ -5372,6 +5374,327 @@ add_visibility_tests(void)
 	}
 }
 
+/* ── secrets stay out of the output (VENTURE #953, #957) ─────────────────── */
+
+/*
+ * One place where a secret can stand.  Every dummy secret starts with
+ * HUSH, and a run prints none of it, neither with no flag nor with
+ * --verbose, --dry-run or both.
+ */
+#define HUSH "hush-"
+#define HUSH_URL(name) \
+	"https://bob:" HUSH name "-pw@git.fake.test/acme/copy.git"
+#define HUSH_FULL(name) \
+	HUSH_URL(name) "?sig=" HUSH name "-query#" HUSH name "-fragment"
+
+typedef struct {
+	const gchar *name;
+	const gchar *config;		/* NULL is SECRET_CONFIG */
+	const gchar *env[4];
+	const gchar *remote;		/* origin's URL, or NULL */
+	const gchar *args[10];
+	const gchar *sent[3];		/* the server must see these */
+	const gchar *err;		/* printed with --verbose, or NULL */
+	const gchar *refuse;		/* as in the Fixture */
+	const gchar *refuse_body;
+	gint status;
+} SecretCase;
+
+#define SECRET_CONFIG \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
+	"    api_url: \"@API@\"\n"
+#define SECRET_ALIAS \
+	SECRET_CONFIG "aliases:\n" \
+	"  ver: \"api GET /version?private_token=" HUSH "alias\"\n"
+/* a verb that does not exist */
+#define VERB(noun) \
+	{ "verb-" noun, NULL, { NULL }, NULL, { noun, HUSH_FULL("verb"), NULL }, \
+	  { NULL }, "unknown verb 'https://git.fake.test/acme/copy.git'", \
+	  NULL, NULL, 1 }
+
+static const SecretCase secret_cases[] = {
+	/* the request line */
+	{ "api-query", NULL, { NULL }, NULL,
+	  { "api", "GET", "/version?page=2&private_token=" HUSH "query", NULL },
+	  { "/api/v1/version?page=2&private_token=" HUSH "query", NULL },
+	  "/api/v1/version?page=2&private_token=***\n", NULL, NULL, 0 },
+	{ "api-path-url", NULL, { NULL }, NULL,
+	  { "api", "GET", "/https://bob:" HUSH "path@x.test/version", NULL },
+	  { HUSH "path@x.test/version", NULL }, "//x.test/version\n",
+	  NULL, NULL, 1 },
+	{ "api-method", NULL, { NULL }, NULL,
+	  { "api", HUSH_FULL("method"), "/version", NULL }, { NULL },
+	  NULL, NULL, NULL, 1 },
+	{ "pr-number", NULL, { NULL }, NULL,
+	  { "pr", "view", HUSH_URL("number"), NULL }, { NULL }, NULL,
+	  NULL, NULL, 1 },
+	{ "api-url", "forges:\n  forgejo:\n    hosts: [git.fake.test]\n"
+	  "    api_url: \"http://bob:" HUSH "api@@APIHOST@/api/v1\"\n",
+	  { NULL }, NULL, { "api", "GET", "/version", NULL },
+	  { "GET http://127.0.0.1", NULL }, "/api/v1/version\n", NULL, NULL,
+	  0 },
+	{ "api-url-invalid", "forges:\n  forgejo:\n    hosts: [git.fake.test]\n"
+	  "    api_url: \"http://bob:" HUSH "api@git.fake.test:x/api\"\n",
+	  { NULL }, NULL, { "api", "GET", "/version", NULL }, { NULL },
+	  "error: ", NULL, NULL, 1 },
+	{ "api-url-scheme", "forges:\n  forgejo:\n    hosts: [git.fake.test]\n"
+	  "    api_url: \"ftp://bob:" HUSH "api@git.fake.test/api?token="
+	  HUSH "q\"\n",
+	  { NULL }, NULL, { "api", "GET", "/version", NULL }, { NULL },
+	  "error: ", NULL, NULL, 1 },
+
+	/* the request body */
+	{ "body-url", NULL, { NULL }, NULL,
+	  { "api", "POST", "/repos/lightsite/journeys/releases", "--body",
+	    "{\"list\":[{\"clone_addr\":\"" HUSH_FULL("body") "\"}],"
+	    "\"text\":\"see " HUSH_URL("text") " now\"}", NULL },
+	  { HUSH_FULL("body"), HUSH_URL("text"), NULL },
+	  "\"clone_addr\":\"https://git.fake.test/acme/copy.git\"", NULL,
+	  NULL, 0 },
+	{ "body-token", NULL, { NULL }, NULL,
+	  { "api", "POST", "/repos/lightsite/journeys/releases", "--body",
+	    "{\"deep\":[{\"runners_token\":\"" HUSH "token\"}]}", NULL },
+	  { "\"" HUSH "token\"", NULL }, "\"runners_token\":\"***\"", NULL,
+	  NULL, 0 },
+	{ "body-not-json", NULL, { NULL }, NULL,
+	  { "api", "POST", "/repos/lightsite/journeys/releases", "--body",
+	    "{\"password\":\"" HUSH "broken\"", NULL },
+	  { HUSH "broken", NULL }, "[http] body: (not JSON", NULL, NULL, 0 },
+	{ "webhook", NULL, { NULL }, NULL,
+	  { "webhook", "create", "--url", HUSH_FULL("hook"), "--secret",
+	    HUSH "hook-secret", NULL },
+	  { HUSH_FULL("hook"), "\"" HUSH "hook-secret\"", NULL },
+	  "\"url\":\"https://git.fake.test/acme/copy.git\"", NULL, NULL, 0 },
+
+	/* a URL as argument */
+	{ "mirror-add", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--no-create-repo", "--url", HUSH_FULL("mirror"),
+	    "--token=" HUSH "mirror-token", NULL },
+	  { HUSH "mirror-pw", "\"" HUSH "mirror-token\"", NULL },
+	  "\"remote_address\":\"https://git.fake.test/acme/copy.git\"",
+	  NULL, NULL, 0 },
+	{ "mirror-add-refused", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--no-create-repo", "--url",
+	    "https://git.fake.test/acme/copy.git",
+	    "--token=" HUSH "mirror-token", NULL },
+	  { "\"" HUSH "mirror-token\"", NULL }, NULL,
+	  "/push_mirrors", "{\"message\":\"cannot push to "
+	  "https://oauth2:" HUSH "answer@git.fake.test/acme/copy.git?"
+	  HUSH "answer-query\"}", 1 },
+	{ "mirror-add-user-info", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--no-create-repo", "--url", HUSH_URL("mirror"),
+	    NULL }, { HUSH "mirror-pw", NULL }, "\"remote_address\":\""
+	  "https://git.fake.test/acme/copy.git\"", NULL, NULL, 0 },
+	{ "create-mirror-to", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--mirror-to", HUSH_FULL("to"),
+	    NULL }, { "POST http://127.0.0.1", NULL },
+	  "could not parse mirror URL 'https://git.fake.test/acme/copy.git'",
+	  NULL, NULL, 0 },
+	{ "create-mirror-to-user-info", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--mirror-to", HUSH_URL("to"),
+	    "--token-forgejo=" HUSH "to-token", NULL },
+	  { HUSH "to-pw", "\"" HUSH "to-token\"", NULL },
+	  "\"remote_address\":\"https://git.fake.test/acme/copy.git\"",
+	  NULL, NULL, 0 },
+	{ "migrate-source", NULL, { NULL }, NULL,
+	  { "repo", "migrate", HUSH_URL("source"), "--to=forgejo",
+	    "--owner=acme", NULL },
+	  { "POST http://127.0.0.1", NULL },
+	  "git clone --bare https://git.fake.test/acme/copy.git ", NULL, NULL,
+	  0 },
+	{ "migrate-to", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools", "--to",
+	    HUSH_FULL("forge"), NULL }, { NULL },
+	  "unknown forge type 'https://git.fake.test/acme/copy.git'", NULL,
+	  NULL, 1 },
+	{ "list-url", NULL, { NULL }, NULL,
+	  { "repo", "list", "https://bob:" HUSH "list@git.fake.test:x/acme",
+	    NULL }, { NULL }, "error: ", NULL, NULL, 1 },
+	{ "list-extra", NULL, { NULL }, NULL,
+	  { "repo", "list", "acme", HUSH_FULL("extra"), NULL }, { NULL },
+	  "extra argument 'https://git.fake.test/acme/copy.git'", NULL, NULL,
+	  1 },
+	{ "create-extra", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", HUSH_FULL("extra"), NULL },
+	  { NULL }, "extra argument 'https://git.fake.test/acme/copy.git'",
+	  NULL, NULL, 1 },
+	{ "migrate-extra", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    HUSH_FULL("extra"), "--to=forgejo", NULL }, { NULL },
+	  "extra argument 'https://git.fake.test/acme/copy.git'", NULL, NULL,
+	  1 },
+	{ "get-extra", NULL, { NULL }, NULL,
+	  { "repo", "get", "acme/tools", "bob:" HUSH "extra@git.fake.test/x",
+	    NULL }, { NULL }, "extra argument 'git.fake.test/x'", NULL, NULL,
+	  1 },
+
+	/* the repository of the command */
+	{ "repo-option", NULL, { NULL }, NULL,
+	  { "-R", "https://bob:" HUSH "slug@git.fake.test", "pr", "list",
+	    NULL }, { NULL }, "--repo: 'https://git.fake.test'", NULL, NULL, 1 },
+	{ "repo-variable", NULL,
+	  { "GITCTL_REPO=bob:" HUSH "slug@git.fake.test", NULL }, NULL,
+	  { "pr", "list", NULL }, { NULL }, "GITCTL_REPO: 'git.fake.test'", NULL, NULL, 1 },
+	{ "remote-invalid", NULL, { NULL },
+	  "https://bob:" HUSH "remote@git.fake.test:x/acme/tools.git",
+	  { "pr", "list", NULL }, { NULL }, "error: ", NULL, NULL, 1 },
+	{ "remote-unknown-host", NULL, { NULL },
+	  "https://bob:" HUSH "remote@other.fake.test/acme/tools.git?" HUSH "q",
+	  { "pr", "list", NULL }, { NULL }, "error: ", NULL, NULL, 1 },
+	{ "remote-no-repo", NULL, { NULL },
+	  "https://bob:" HUSH "remote@git.fake.test/",
+	  { "pr", "list", NULL }, { NULL }, "error: ", NULL, NULL, 1 },
+	{ "remote-option", NULL, { NULL }, NULL,
+	  { "-r", HUSH_FULL("name"), "pr", "list", NULL }, { NULL },
+	  "error: ", NULL, NULL, 1 },
+
+	/* an error of the command line, and names in it */
+	VERB("ci"), VERB("commit"), VERB("config"), VERB("issue"),
+	VERB("key"), VERB("label"), VERB("mirror"), VERB("notification"),
+	VERB("pr"), VERB("release"), VERB("repo"), VERB("webhook"),
+	{ "command", NULL, { NULL }, NULL, { HUSH_FULL("command"), NULL },
+	  { NULL }, "unknown command 'https://git.fake.test/acme/copy.git'",
+	  NULL, NULL, 1 },
+	{ "option-value", NULL, { NULL }, NULL,
+	  { "repo", "list", "--limit=bob:" HUSH "limit@git.fake.test/x",
+	    NULL }, { NULL }, "git.fake.test/x", NULL, NULL, 1 },
+	{ "global-output", NULL, { NULL }, NULL,
+	  { "--output=" HUSH_FULL("output"), "pr", "list", NULL }, { NULL },
+	  "'https://git.fake.test/acme/copy.git'", NULL, NULL, 1 },
+	{ "global-forge", NULL, { NULL }, NULL,
+	  { "--forge=" HUSH_FULL("forge"), "pr", "list", NULL }, { NULL },
+	  "'https://git.fake.test/acme/copy.git'", NULL, NULL, 1 },
+	{ "global-config", NULL, { NULL }, NULL,
+	  { "--config=" HUSH_FULL("config"), "pr", "list", NULL }, { NULL },
+	  "failed to load config 'https://git.fake.test/acme/copy.git'", NULL,
+	  NULL, 0 },
+	{ "completion", NULL, { NULL }, NULL,
+	  { "completion", HUSH_FULL("shell"), NULL }, { NULL },
+	  "'https://git.fake.test/acme/copy.git'", NULL, NULL, 1 },
+	{ "config-key", NULL, { NULL }, NULL,
+	  { "config", "get", HUSH_FULL("key"), NULL }, { NULL },
+	  "'https://git.fake.test/acme/copy.git'", NULL, NULL, 1 },
+	{ "config-set", NULL, { NULL }, NULL,
+	  { "config", "set", "default.remote", HUSH_FULL("value"), NULL },
+	  { NULL }, NULL, NULL, NULL, 0 },
+	{ "delete", NULL, { NULL }, NULL,
+	  { "webhook", "delete", HUSH_FULL("id"), NULL }, { NULL },
+	  "https://git.fake.test/acme/copy.git", NULL, NULL, 1 },
+	{ "alias", SECRET_ALIAS, { NULL }, NULL, { "ver", NULL },
+	  { "private_token=" HUSH "alias", NULL },
+	  "alias: ver -> api GET /version\n", NULL, NULL, 0 },
+
+	/* git's command line, and its answer */
+	{ "pr-checkout", NULL, { NULL },
+	  "https://bob:" HUSH "remote@git.fake.test/lightsite/journeys.git",
+	  { "-r", "origin", "pr", "checkout", "805", NULL }, { NULL }, NULL,
+	  NULL, NULL, 1 },
+
+	/* a token of the environment and of the config */
+	{ "token-variable", NULL, { "FORGEJO_TOKEN=" HUSH "variable", NULL },
+	  NULL, { "api", "GET", "/version", NULL },
+	  { "Authorization: token " HUSH "variable\n", NULL },
+	  "auth: FORGEJO_TOKEN", NULL, NULL, 0 },
+	{ "token-config", SECRET_CONFIG "    token: " HUSH "config\n",
+	  { NULL }, NULL, { "api", "GET", "/version", NULL },
+	  { "Authorization: token " HUSH "config\n", NULL },
+	  "auth: forge config token", NULL, NULL, 0 }
+};
+
+static void
+secret_setup(Fixture *fx, gconstpointer data)
+{
+	const SecretCase *c = data;
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *origin = NULL;
+	g_autoptr(GString) text = NULL;
+
+	fixture_setup(fx, NULL);
+	fx->create_reply = "{\"full_name\":\"acme/tools\"}";
+	fx->refuse = c->refuse;
+	fx->refuse_body = c->refuse_body;
+	fx->env = c->env;
+
+	config = credential_text(fx, c->config != NULL
+		? c->config : SECRET_CONFIG);
+	origin = credential_text(fx, "@GW@");
+	host = g_strdup(origin + strlen("http://"));
+	text = g_string_new(config);
+	g_string_replace(text, "@APIHOST@", host, 0);
+	config_path = g_build_filename(
+		fx->tmpdir, "xdg", "gitctl", "config.yaml", NULL);
+	g_assert_true(g_file_set_contents(config_path, text->str, -1, NULL));
+	run_git(fx->git_dir, "remote", "set-url", "origin",
+		c->remote != NULL ? c->remote : GIT_REMOTE);
+}
+
+static void
+test_secret_case(Fixture *fx, gconstpointer data)
+{
+	const SecretCase *c = data;
+	static const gchar * const flags[4][3] = {
+		{ NULL }, { "--verbose", NULL }, { "--dry-run", NULL },
+		{ "--verbose", "--dry-run", NULL }
+	};
+	guint mode;
+	guint i;
+
+	for (mode = 0; mode < G_N_ELEMENTS(flags); mode++) {
+		g_autoptr(GPtrArray) args = NULL;
+
+		args = g_ptr_array_new();
+		for (i = 0; flags[mode][i] != NULL; i++)
+			g_ptr_array_add(args, (gpointer)flags[mode][i]);
+		for (i = 0; c->args[i] != NULL; i++)
+			g_ptr_array_add(args, (gpointer)c->args[i]);
+		g_ptr_array_add(args, NULL);
+		g_string_truncate(fx->raw, 0);
+		g_clear_pointer(&fx->out, g_free);
+		g_clear_pointer(&fx->err, g_free);
+
+		run_gitctl_without_token(fx,
+			(const gchar * const *)args->pdata);
+		if (strstr(fx->err, HUSH) != NULL ||
+		    strstr(fx->out, HUSH) != NULL)
+			g_error("mode %u prints a secret:\n%s\n%s", mode,
+				fx->out, fx->err);
+		if (strstr(fx->err, "CRITICAL") != NULL)
+			g_error("mode %u:\n%s", mode, fx->err);
+
+		/* a dry run sends nothing */
+		if (mode >= 2) {
+			g_assert_cmpstr(fx->raw->str, ==, "");
+			continue;
+		}
+		for (i = 0; c->sent[i] != NULL; i++) {
+			if (strstr(fx->raw->str, c->sent[i]) == NULL)
+				g_error("not sent: %s\n%s\n%s", c->sent[i],
+					fx->raw->str, fx->err);
+		}
+		if (mode == 1 && c->err != NULL)
+			vis_assert_err(fx, c->err);
+		if (fx->status != c->status)
+			g_error("status %d, not %d:\n%s", fx->status,
+				c->status, fx->err);
+	}
+}
+
+static void
+add_secret_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(secret_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/secret/", secret_cases[i].name, NULL);
+		g_test_add(path, Fixture, &secret_cases[i], secret_setup,
+			test_secret_case, fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -5446,6 +5769,8 @@ main(
 	add_redirect_tests();
 	add_close_tests();
 	add_visibility_tests();
+
+	add_secret_tests();
 
 	return g_test_run();
 }

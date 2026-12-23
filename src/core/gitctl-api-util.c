@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-redact-private.h"
 
 #include <json-glib/json-glib.h>
 #include <string.h>
@@ -397,30 +398,32 @@ gctl_api_clean_token(
 }
 
 /*
- * redact_is_secret_key:
- * @key: a JSON member name
+ * redact_string:
+ * @text: a string value
  *
- * Whether @key names a credential whose value must not be printed: any
- * name with "secret", "token" or "password" in it, such as
- * remote_password.  A name like token_expires_at matches too; a log
- * that hides too much is the better mistake.
+ * A value that is a URL, or has the form of one, loses its user info,
+ * query and fragment.  In a longer text only user info is left out.
+ *
+ * Returns: (transfer full): the value to print
  */
-static gboolean
-redact_is_secret_key(const gchar *key)
+static gchar *
+redact_string(const gchar *text)
 {
-	g_autofree gchar *lower = NULL;
+	const gchar *sep;
 
-	lower = g_ascii_strdown(key, -1);
-	return strstr(lower, "secret") != NULL ||
-	       strstr(lower, "token") != NULL ||
-	       strstr(lower, "password") != NULL;
+	sep = strstr(text, "://");
+	if (strpbrk(text, " \t\r\n") == NULL ||
+	    (sep != NULL && strcspn(text, " \t\r\n") > (gsize)(sep - text)))
+		return gctl_arg_for_message(text);
+	return gctl_text_for_message(text, FALSE);
 }
 
 /*
  * redact_node:
  * @node: a JSON node, changed in place
  *
- * Replaces the value of every secret member below @node with "***".
+ * Replaces the value of every secret member below @node with "***", and
+ * every other string by redact_string() of it.
  *
  * Returns: %TRUE if anything was replaced
  */
@@ -444,7 +447,7 @@ redact_node(JsonNode *node)
 		/* collect first: the object is not changed while iterating */
 		json_object_iter_init(&iter, obj);
 		while (json_object_iter_next(&iter, &member, &child)) {
-			if (redact_is_secret_key(member) &&
+			if (gctl_name_is_secret(member) &&
 			    !JSON_NODE_HOLDS_NULL(child))
 				g_ptr_array_add(secrets, g_strdup(member));
 			else if (redact_node(child))
@@ -464,6 +467,15 @@ redact_node(JsonNode *node)
 			if (redact_node(json_array_get_element(arr, i)))
 				changed = TRUE;
 		}
+	} else if (JSON_NODE_HOLDS_VALUE(node) &&
+	           json_node_get_value_type(node) == G_TYPE_STRING) {
+		g_autofree gchar *shown = NULL;
+
+		shown = redact_string(json_node_get_string(node));
+		if (g_strcmp0(shown, json_node_get_string(node)) != 0) {
+			json_node_set_string(node, shown);
+			changed = TRUE;
+		}
 	}
 
 	return changed;
@@ -474,10 +486,14 @@ redact_node(JsonNode *node)
  * @json: (nullable): a request body
  *
  * Returns @json for printing.  The value of every member whose name
- * contains `secret`, `token` or `password`, in any case and at any
- * depth, is replaced by "***".
- * A body with no such member, or that is not JSON, is returned
- * unchanged, byte for byte.
+ * contains `secret`, `token`, `password` or the like, in any case and at any
+ * depth, is replaced by "***".  A string that is a URL is returned
+ * without its user info, query and fragment, and a URL inside a longer
+ * string without its user info.
+ *
+ * A body with nothing of that is returned unchanged, byte for byte.  In
+ * one that is not JSON no member can be told from another: if it has one
+ * of those words in it, nothing of it is returned.
  *
  * Returns: (transfer full) (nullable): the text to print
  */
@@ -492,8 +508,12 @@ gctl_api_json_redact(const gchar *json)
 		return NULL;
 
 	parser = json_parser_new();
-	if (!json_parser_load_from_data(parser, json, -1, NULL))
-		return g_strdup(json);
+	if (!json_parser_load_from_data(parser, json, -1, NULL)) {
+		if (gctl_name_is_secret(json))
+			return g_strdup("(not JSON, and it may hold a secret: "
+			                "not shown)");
+		return gctl_text_for_message(json, TRUE);
+	}
 
 	root = json_parser_get_root(parser);
 	if (root == NULL || !redact_node(root))
@@ -679,11 +699,14 @@ gctl_api_gitea_repo_edit_json(
 				forge_name);
 			return NULL;
 		} else {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(visibility);
 			g_set_error(error, GCTL_ERROR,
 				GCTL_ERROR_INVALID_ARGS,
 				"unknown visibility '%s' "
 				"(valid on %s: public, private)",
-				visibility, forge_name);
+				shown, forge_name);
 			return NULL;
 		}
 		g_hash_table_insert(mapped, (gpointer)"private",

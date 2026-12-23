@@ -79,7 +79,21 @@ Before 0.3.0 the interface also had =get_cli_tool()= and =is_available()=, =Gctl
 ** Request bodies
 A request body is JSON text.  Build it with =gctl_api_json_object_from_params()= where the keys map one to one.  When a body is assembled by hand, every user-supplied string goes through =gctl_api_json_escape()= (quotes, backslashes and control characters escaped, UTF-8 kept), and a comma-separated option becomes an array with =gctl_api_json_csv_array()=.  Never use =g_strescape()=: it writes non-ASCII bytes as octal escapes, which are not JSON, so UTF-8 text was refused or stored as mojibake on GitLab.  Never insert a value with a bare =%s= between quotes.  A webhook body on GitHub, Forgejo and Gitea comes from =gctl_api_webhook_json()= (active, events array, =config= with url, content type and secret; =name= or =type= names the hook kind).
 
-=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any =secret=, =token= or =password= member, at any depth, is printed as =***=.  A body without one is printed byte for byte.
+=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any member whose name has =secret=, =token=, =password=, =passwd=, =passphrase=, =credential=, =private_key= or =api_key= in it, at any depth, is printed as =***=.  A string that is a URL is printed without user info, query and fragment, and a URL inside a longer string without its user info.  A body with none of these is printed byte for byte.  One that is not JSON is not printed at all if it has such a word in it.  What is sent is the body as it was given.
+
+** URLs in messages
+Nothing gitctl prints may hold the user info of a URL, nor the query or fragment of a remote or of an argument, whatever the flags and the way a command ends.  =src/core/gitctl-redact.c= has one function for each kind of text; use it for every string that did not come from gitctl itself:
+
+| Function                          | For                                                                  |
+|-----------------------------------+----------------------------------------------------------------------|
+| =gctl_url_for_message()=          | what is a URL                                                        |
+| =gctl_arg_for_message()=          | any argument or config value; one that is no URL is printed as it is |
+| =gctl_text_for_message()=         | a text with URLs in it, such as an error of a library                |
+| =gctl_words_for_message()=        | a command line, such as an alias                                     |
+| =gctl_option_error_for_message()= | an error of =GOption=, which quotes the argument                     |
+| =gctl_request_url_for_message()=  | the URL of an API request                                            |
+
+As a last safety net =main()= installs a handler for =g_printerr()= that leaves user info out of whatever it is given.  It does not know a query from the rest of a message, so it does not replace the functions above.  Data of a forge that was asked for (a table, =--output json=, =gitctl api=) is printed as it came.
 
 * Resource Model
 Parsed output is normalized into =GctlResource=, which carries a small set of common fields -- kind, number, title, state, author, description, url, created_at, updated_at -- plus an =extra= hash table for anything forge- or kind-specific (a mirror's =interval=, =branch_filter= and =mirror_id=, a CI run's =branch=, a release's =tag=).
@@ -173,6 +187,8 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - =--dry-run= and =--verbose= print an =auth:= line naming where the token came from (=host entry token=, =forge config token=, an environment variable name, or =none=). The value is never printed.
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
+- Both print the URL through =gctl_request_url_for_message()=: with its query, but without user info and fragment, and with =***= for a parameter whose name is that of a secret, such as =private_token=.
+- The error text of a result (=gctl_command_result_get_stderr()=) is the forge's answer without the user info, query and fragment of a URL in it.  The result's =stdout= is the answer as it came.
 - Redirects are followed one by one, up to 20, and the token is chosen again for each; see "Redirects" under "API credentials".
 - A final 3xx is a =GError=, not a result, except a 304 to a write.
 - HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
@@ -181,7 +197,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 =GctlExecutor= still runs local git (clone, checkout, commit).
 
 - Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=. The kill closes the child's pipes, so =g_subprocess_communicate()= returns on its own; it is cancelled only if it has not returned two seconds later (a grandchild still holding the pipes). Cancelling first left GLib's pipe reads pending and leaked their buffers.
-- =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning.
+- =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning. A URL among the arguments is printed without user info, query and fragment, and so is one in what the command wrote to stderr.
 - =--output= / =gctl_app_set_output_format()= is forwarded to the formatter even after =gctl_app_initialize()=.
 - Subprocess output that is not valid UTF-8 is replaced rather than failing the call.
 

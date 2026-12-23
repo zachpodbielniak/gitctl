@@ -98,11 +98,13 @@ print_config_value(
 	}
 	else if (g_strcmp0(key, "default.remote") == 0)
 	{
-		const gchar *remote;
+		g_autofree gchar *shown = NULL;
 
-		remote = gctl_config_get_default_remote(config);
+		/* a remote's name, but git takes a URL as well */
+		shown = gctl_arg_for_message(
+			gctl_config_get_default_remote(config));
 		g_print("default.remote = %s\n",
-		        (remote != NULL) ? remote : "(unset)");
+		        (shown != NULL) ? shown : "(unset)");
 		return TRUE;
 	}
 	else if (g_strcmp0(key, "default.forge") == 0)
@@ -211,7 +213,10 @@ cmd_config_get(
 
 	if (!print_config_value(config, key))
 	{
-		g_printerr("error: unknown configuration key '%s'\n", key);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(key);
+		g_printerr("error: unknown configuration key '%s'\n", shown);
 		g_printerr("\nAvailable keys:\n");
 		g_printerr("  output.format    Output format (table/json/yaml/csv)\n");
 		g_printerr("  default.remote   Default git remote name\n");
@@ -371,6 +376,7 @@ cmd_config_set(
 	g_autoptr(GError) error = NULL;
 	const gchar *yaml_key;
 	const gchar *yaml_value;
+	g_autofree gchar *shown_value = NULL;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "<key> <value> - set a configuration value", NULL))
@@ -410,7 +416,10 @@ cmd_config_set(
 		fmt = config_parse_output_format(value);
 		if (fmt < 0)
 		{
-			g_printerr("error: invalid output format '%s'\n", value);
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(value);
+			g_printerr("error: invalid output format '%s'\n", shown);
 			g_printerr("Valid values: table, json, yaml, csv\n");
 			return 1;
 		}
@@ -433,7 +442,10 @@ cmd_config_set(
 		ft = gctl_forge_type_from_string(value);
 		if (ft == GCTL_FORGE_TYPE_UNKNOWN)
 		{
-			g_printerr("error: unknown forge type '%s'\n", value);
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(value);
+			g_printerr("error: unknown forge type '%s'\n", shown);
 			g_printerr("Valid values: github, gitlab, forgejo, gitea\n");
 			return 1;
 		}
@@ -444,7 +456,10 @@ cmd_config_set(
 	}
 	else
 	{
-		g_printerr("error: unknown configuration key '%s'\n", key);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(key);
+		g_printerr("error: unknown configuration key '%s'\n", shown);
 		g_printerr("\nAvailable keys:\n");
 		g_printerr("  output.format    Output format (table/json/yaml/csv)\n");
 		g_printerr("  default.remote   Default git remote name\n");
@@ -499,7 +514,8 @@ cmd_config_set(
 		return 1;
 	}
 
-	g_print("%s = %s\n", key, yaml_value);
+	shown_value = gctl_arg_for_message(yaml_value);
+	g_print("%s = %s\n", key, shown_value);
 	return 0;
 }
 
@@ -545,8 +561,7 @@ gctl_cmd_config(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for config command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("config", verb_name);
 		print_usage();
 		return 1;
 	}

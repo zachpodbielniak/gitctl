@@ -9,6 +9,7 @@
 
 #define GCTL_COMPILATION
 #include <gitctl.h>
+#include "core/gitctl-redact-private.h"
 #include <gmodule.h>
 #include <string.h>
 
@@ -171,17 +172,19 @@ gitlab_check_hook_events(
 
 	parts = g_strsplit(events, ",", -1);
 	for (i = 0; parts[i] != NULL; i++) {
+		g_autofree gchar *shown = NULL;
 		gchar *name;
 
 		name = g_strstrip(parts[i]);
 		if (name[0] == '\0' || gitlab_hook_event_field(name) != NULL)
 			continue;
 
+		shown = gctl_arg_for_message(name);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 		            "unknown GitLab webhook event '%s' (valid: push, "
 		            "tag_push, merge_request, pull_request, issues, "
 		            "confidential_issues, note, comment, pipeline, job, "
-		            "deployment, release, wiki)", name);
+		            "deployment, release, wiki)", shown);
 		return FALSE;
 	}
 	return TRUE;
@@ -450,10 +453,13 @@ gitlab_repo_edit_request(
 	    g_strcmp0(visibility, "private") != 0 &&
 	    g_strcmp0(visibility, "internal") != 0)
 	{
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(visibility);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 			"unknown visibility '%s' "
 			"(valid on GitLab: public, private, internal)",
-			visibility);
+			shown);
 		return NULL;
 	}
 

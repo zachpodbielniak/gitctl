@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-redact-private.h"
 
 #include <gio/gio.h>
 #include <signal.h>
@@ -45,6 +46,7 @@ static GParamSpec *properties[N_PROPS];
  *
  * Joins @argv into a single space-separated string with shell-style
  * quoting applied to each element so the result is safe to display.
+ * An element that is a URL is shown without user info and query.
  *
  * Returns: (transfer full): the formatted command string
  */
@@ -57,12 +59,14 @@ format_argv(const gchar * const *argv)
 	buf = g_string_new(NULL);
 
 	for (i = 0; argv[i] != NULL; i++) {
+		g_autofree gchar *shown = NULL;
 		g_autofree gchar *quoted = NULL;
 
 		if (i > 0)
 			g_string_append_c(buf, ' ');
 
-		quoted = g_shell_quote(argv[i]);
+		shown = gctl_arg_for_message(argv[i]);
+		quoted = g_shell_quote(shown);
 		g_string_append(buf, quoted);
 	}
 
@@ -169,6 +173,33 @@ bytes_to_text(GBytes *bytes)
 		return g_strdup("");
 
 	return g_utf8_make_valid((const gchar *)data, (gssize)len);
+}
+
+/*
+ * error_text:
+ * @bytes: (nullable): what the subprocess wrote to stderr
+ * @argv: (array zero-terminated=1): its arguments
+ *
+ * Returns: (transfer full): valid UTF-8 without the user info, query and
+ *     fragment of a URL, since it is there to be printed
+ */
+static gchar *
+error_text(
+	GBytes               *bytes,
+	const gchar * const  *argv
+){
+	g_autofree gchar *text = NULL;
+	gint i;
+
+	text = bytes_to_text(bytes);
+	for (i = 0; argv[i] != NULL; i++) {
+		gchar *next;
+
+		next = gctl_text_hide_arg(text, argv[i]);
+		g_free(text);
+		text = next;
+	}
+	return gctl_text_for_message(text, TRUE);
 }
 
 /* ── GObject vfuncs ────────────────────────────────────────────────── */
@@ -319,7 +350,9 @@ gctl_executor_new(void)
  * On non-zero exit the result is still returned so the caller can
  * inspect it.
  *
- * Captured stdout and stderr are coerced to valid UTF-8.
+ * Captured stdout and stderr are coerced to valid UTF-8.  A URL in the
+ * printed command or in stderr is without its user info, query and
+ * fragment.
  *
  * Returns: (transfer full) (nullable): a #GctlCommandResult, or %NULL on
  *     spawn or timeout failure
@@ -444,7 +477,7 @@ gctl_executor_run(
 	g_timer_destroy(timer);
 
 	out_text = bytes_to_text(out_bytes);
-	err_text = bytes_to_text(err_bytes);
+	err_text = error_text(err_bytes, argv);
 
 	/* Check for user interruption.
 	 * g_interrupted is defined in main.c and exported via --export-dynamic.

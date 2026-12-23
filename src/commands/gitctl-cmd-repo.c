@@ -56,6 +56,23 @@ print_usage(void)
 	           "Manage push/pull mirrors (see: gitctl mirror --help)");
 }
 
+/*
+ * repo_print_extra:
+ * @what: what the verb takes one of
+ * @arg: the argument that is one too many
+ */
+static void
+repo_print_extra(
+	const gchar *what,
+	const gchar *arg
+){
+	g_autofree gchar *shown = NULL;
+
+	shown = gctl_arg_for_message(arg);
+	g_printerr("error: only one %s may be given, but found extra "
+	           "argument '%s'\n", what, shown);
+}
+
 /* ── repo list ───────────────────────────────────────────────────────── */
 
 /*
@@ -396,8 +413,7 @@ cmd_repo_list(
 
 	if (argc > 2 || (argc == 2 && owner != NULL))
 	{
-		g_printerr("error: only one owner may be given, but found "
-		           "extra argument '%s'\n", argv[argc - 1]);
+		repo_print_extra("owner", argv[argc - 1]);
 		return 1;
 	}
 
@@ -518,8 +534,7 @@ repo_select_target(
 			g_printerr("error: repository identifier required "
 			           "(owner/repo)\n");
 		else
-			g_printerr("error: only one repository may be given, "
-			           "but found extra argument '%s'\n", argv[2]);
+			repo_print_extra("repository", argv[2]);
 		g_printerr("Usage: gitctl repo %s [options] %s\n", argv[0],
 		           required ? "<owner/repo>" : "[owner/repo]");
 		return FALSE;
@@ -817,7 +832,7 @@ repo_add_push_mirror(
 	const gchar *stderr_text;
 	g_autofree gchar *shown_url = NULL;
 
-	shown_url = gctl_cmd_url_for_message(url);
+	shown_url = gctl_url_for_message(url);
 	forge_type = gctl_forge_context_get_forge_type(context);
 	forge = gctl_module_manager_find_forge(
 		gctl_app_get_module_manager(app), forge_type);
@@ -933,7 +948,7 @@ setup_mirror_to(
 	g_autofree gchar *token = NULL;
 
 	config = gctl_app_get_config(app);
-	shown_url = gctl_cmd_url_for_message(mirror_url);
+	shown_url = gctl_url_for_message(mirror_url);
 
 	/* Step 1: Parse the mirror URL */
 	if (!gctl_cmd_parse_mirror_url(mirror_url, &dest_host, &dest_owner,
@@ -1041,7 +1056,7 @@ repo_setup_mirrors(
 		if (setup_mirror_to(app, urls[i], created, sync_on_commit,
 		                    make_private, make_public, branch_filter))
 			continue;
-		shown_url = gctl_cmd_url_for_message(urls[i]);
+		shown_url = gctl_url_for_message(urls[i]);
 		g_string_append_printf(refused, "%spush mirror to %s",
 			refused->len > 0 ? ", " : "", shown_url);
 	}
@@ -1296,10 +1311,13 @@ repo_create_target(
 		if (g_strcmp0(repo, forced_repo) != 0 ||
 		    (owner != NULL && g_strcmp0(owner, forced_owner) != 0))
 		{
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(arg);
 			g_printerr("error: argument '%s' and --repo (or "
 			           "GITCTL_REPO) '%s/%s' name different "
 			           "repositories\n",
-			           arg, forced_owner, forced_repo);
+			           shown, forced_owner, forced_repo);
 			return FALSE;
 		}
 		if (owner == NULL)
@@ -1419,6 +1437,7 @@ repo_clone_created(
 	const gchar      *branch
 ){
 	g_autofree gchar *url = NULL;
+	g_autofree gchar *shown_url = NULL;
 	g_autofree gchar *ref = NULL;
 	g_autoptr(GSubprocess) clone_proc = NULL;
 	g_autoptr(GSubprocess) head_proc = NULL;
@@ -1438,13 +1457,15 @@ repo_clone_created(
 		gctl_forge_context_get_host(created),
 		gctl_forge_context_get_owner(created), repo, use_ssh);
 
+	/* the host is the config's, which may be written as a URL */
+	shown_url = gctl_arg_for_message(url);
 	if (gctl_app_get_dry_run(app))
 	{
-		g_print("[dry-run] 'git' 'clone' '%s'\n", url);
+		g_print("[dry-run] 'git' 'clone' '%s'\n", shown_url);
 		return;
 	}
 
-	g_printerr("Cloning %s...\n", url);
+	g_printerr("Cloning %s...\n", shown_url);
 	clone_proc = g_subprocess_new(
 		G_SUBPROCESS_FLAGS_NONE, &error, "git", "clone", url, NULL);
 	if (clone_proc == NULL)
@@ -1574,8 +1595,7 @@ cmd_repo_create(
 
 	if (argc > 2)
 	{
-		g_printerr("error: only one repository may be given, but found "
-		           "extra argument '%s'\n", argv[2]);
+		repo_print_extra("repository", argv[2]);
 		return 1;
 	}
 
@@ -2214,8 +2234,10 @@ cmd_repo_mass_migrate(
 	}
 	if (dest_forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 	{
-		g_printerr("error: unknown destination forge '%s'\n",
-		           opt_migrate_to_forge);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(opt_migrate_to_forge);
+		g_printerr("error: unknown destination forge '%s'\n", shown);
 		return 1;
 	}
 
@@ -2311,8 +2333,14 @@ cmd_repo_mass_migrate(
 			{
 				gint m;
 				for (m = 0; opt_migrate_mirror_to[m] != NULL; m++)
+				{
+					g_autofree gchar *shown = NULL;
+
+					shown = gctl_url_for_message(
+						opt_migrate_mirror_to[m]);
 					g_printerr(" --mirror-to %s/<reponame>",
-					           opt_migrate_mirror_to[m]);
+					           shown);
+				}
 			}
 			g_printerr("\n");
 			return 0;
@@ -2678,14 +2706,13 @@ cmd_repo_migrate(
 
 	if (argc > 2)
 	{
-		g_printerr("error: only one source URL may be given, but found "
-		           "extra argument '%s'\n", argv[2]);
+		repo_print_extra("source URL", argv[2]);
 		ret = 1;
 		goto cleanup;
 	}
 
 	source_url = argv[1];
-	shown_source = gctl_cmd_url_for_message(source_url);
+	shown_source = gctl_url_for_message(source_url);
 	config = gctl_app_get_config(app);
 	executor = gctl_app_get_executor(app);
 	mm = gctl_app_get_module_manager(app);
@@ -2695,8 +2722,10 @@ cmd_repo_migrate(
 	dest_forge_type = gctl_forge_type_from_string(opt_migrate_to_forge);
 	if (dest_forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 	{
-		g_printerr("error: unknown forge type '%s'\n",
-		           opt_migrate_to_forge);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(opt_migrate_to_forge);
+		g_printerr("error: unknown forge type '%s'\n", shown);
 		g_printerr("Supported: github, gitlab, forgejo, gitea\n");
 		ret = 1;
 		goto cleanup;
@@ -3063,8 +3092,7 @@ gctl_cmd_repo(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for repo command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("repo", verb_name);
 		print_usage();
 		return 1;
 	}

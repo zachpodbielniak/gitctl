@@ -778,7 +778,7 @@ gctl_cmd_pr(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for pr command\n", verb_name);
+		gctl_cmd_print_unknown_verb("pr", verb_name);
 		print_usage();
 		return 1;
 	}

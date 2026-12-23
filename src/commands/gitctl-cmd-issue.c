@@ -544,8 +544,7 @@ gctl_cmd_issue(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for issue command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("issue", verb_name);
 		print_usage();
 		return 1;
 	}

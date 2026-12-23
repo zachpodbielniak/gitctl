@@ -193,8 +193,7 @@ cmd_key_remove(
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
-		g_printerr("warning: this will PERMANENTLY remove SSH key '%s'\n",
-		           key_id);
+		gctl_cmd_print_permanent("remove SSH key", key_id);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -250,8 +249,7 @@ gctl_cmd_key(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for key command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("key", verb_name);
 		print_usage();
 		return 1;
 	}

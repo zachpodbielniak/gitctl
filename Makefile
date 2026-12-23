@@ -34,6 +34,7 @@ LIB_SRCS := \
 	src/core/gitctl-executor.c \
 	src/core/gitctl-http-client.c \
 	src/core/gitctl-api-util.c \
+	src/core/gitctl-redact.c \
 	src/core/gitctl-context-resolver.c \
 	src/core/gitctl-config.c \
 	src/core/gitctl-output-formatter.c \

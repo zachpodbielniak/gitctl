@@ -8,6 +8,7 @@
 #define GCTL_COMPILATION
 #include "gitctl.h"
 #include "core/gitctl-http-redirect-private.h"
+#include "core/gitctl-redact-private.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -233,10 +234,14 @@ lookup_token(
 		choice->token = lookup_forge_token(
 			self, forge_type, &choice->source, &token_error);
 		if (token_error != NULL) {
+			g_autofree gchar *shown = NULL;
+
+			shown = (host != NULL && host[0] != '\0')
+				? gctl_arg_for_message(host)
+				: gctl_request_url_for_message(url);
 			g_propagate_prefixed_error(error,
 				(GError *)g_steal_pointer(&token_error),
-				"no request sent to %s: ",
-				(host != NULL && host[0] != '\0') ? host : url);
+				"no request sent to %s: ", shown);
 			return FALSE;
 		}
 		return TRUE;
@@ -299,12 +304,13 @@ request_host(const GctlHttpRequest *request)
 
 	host = gctl_http_request_get_host(request);
 	if (host != NULL && host[0] != '\0')
-		return g_strdup(host);
+		return gctl_arg_for_message(host);
 
 	url = gctl_http_request_get_url(request);
 	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-	return g_strdup((uri != NULL && g_uri_get_host(uri) != NULL)
-		? g_uri_get_host(uri) : url);
+	return (uri != NULL && g_uri_get_host(uri) != NULL)
+		? g_strdup(g_uri_get_host(uri))
+		: gctl_request_url_for_message(url);
 }
 
 /**
@@ -955,10 +961,12 @@ send_following(
 			return NULL;
 		}
 		if (response == NULL) {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_text_for_message(send_error != NULL
+				? send_error->message : "unknown error", TRUE);
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
-				"HTTP request failed: %s",
-				send_error != NULL
-					? send_error->message : "unknown error");
+				"HTTP request failed: %s", shown);
 			return NULL;
 		}
 
@@ -1180,7 +1188,9 @@ gctl_http_client_new(GctlConfig *config)
  * @error: (nullable): return location for a #GError, or %NULL
  *
  * Sends @request over libsoup.  Dry-run prints `[dry-run] METHOD URL`
- * to stderr and returns a synthetic success.  Tokens are never printed.
+ * to stderr and returns a synthetic success.  Tokens are never printed,
+ * nor is the user info of a URL.  It is left out of the error text of
+ * the result too, which is otherwise the forge's answer.
  *
  * If the token that belongs to the request cannot be used, nothing is
  * sent (nor shown by a dry run) and @error is %GCTL_ERROR_AUTH.  That is
@@ -1229,6 +1239,7 @@ gctl_http_client_send_for_answer(
 	g_autoptr(GBytes) response = NULL;
 	g_autoptr(GTimer) timer = NULL;
 	g_autofree gchar *without_token = NULL;
+	g_autofree gchar *shown_answer = NULL;
 	SoupStatus status;
 	gboolean after_write;
 	const gchar *method;
@@ -1261,9 +1272,14 @@ gctl_http_client_send_for_answer(
 		return NULL;
 
 	if (self->verbose || self->dry_run) {
+		g_autofree gchar *shown_method = NULL;
+		g_autofree gchar *shown_url = NULL;
+
+		shown_method = gctl_arg_for_message(method);
+		shown_url = gctl_request_url_for_message(url);
 		g_printerr("%s %s %s\n",
 			self->dry_run ? "[dry-run]" : "[http]",
-			method, url);
+			shown_method, shown_url);
 		/* The source of the token is printed, never its value. */
 		g_printerr("%s auth: %s%s\n",
 			self->dry_run ? "[dry-run]" : "[http]",
@@ -1306,10 +1322,12 @@ gctl_http_client_send_for_answer(
 		return NULL;
 	}
 
+	/* the error text is a copy to print: a forge repeats what it got */
 	data = g_bytes_get_data(response, &len);
 	stdout_text = (data != NULL && len > 0)
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
+	shown_answer = gctl_text_for_message(stdout_text, TRUE);
 
 	if (without_token != NULL &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||
@@ -1320,7 +1338,7 @@ gctl_http_client_send_for_answer(
 		stderr_text = g_strdup_printf(
 			"%s\nnote: a redirect led to %s, and gitctl sends no "
 			"token there.",
-			stdout_text, without_token);
+			shown_answer, without_token);
 	} else if (choice.token == NULL && !choice.withheld &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||
 	     status == SOUP_STATUS_FORBIDDEN ||
@@ -1349,10 +1367,10 @@ gctl_http_client_send_for_answer(
 		stderr_text = g_strdup_printf(
 			"%s\nnote: no token was sent, and a forge answers %u "
 			"for a private repository without one. Set %s.",
-			stdout_text, status, where);
+			shown_answer, status, where);
 	} else if (status >= 400) {
 		exit_code = 1;
-		stderr_text = g_strdup(stdout_text);
+		stderr_text = g_strdup(shown_answer);
 	} else {
 		exit_code = 0;
 		stderr_text = g_strdup("");

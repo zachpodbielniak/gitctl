@@ -268,8 +268,7 @@ cmd_release_delete(
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
-		g_printerr("warning: this will PERMANENTLY delete release '%s'\n",
-		           tag);
+		gctl_cmd_print_permanent("delete release", tag);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -326,8 +325,7 @@ gctl_cmd_release(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for release command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("release", verb_name);
 		print_usage();
 		return 1;
 	}

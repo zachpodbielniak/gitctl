@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "gitctl-error.h"
+#include "core/gitctl-redact-private.h"
 
 /*
  * gctl_same_host:
@@ -175,14 +176,16 @@ gctl_parse_repo_slug(
 	gchar       **out_repo,
 	GError      **error
 ){
+	g_autofree gchar *shown = NULL;
 	g_auto(GStrv) parts = NULL;
 	gint i;
 
+	shown = gctl_arg_for_message(arg);
 	if (strchr(arg, ':') != NULL)
 	{
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 		            "'%s' is a URL; give the repository as owner/repo",
-		            arg);
+		            shown);
 		return FALSE;
 	}
 
@@ -200,7 +203,7 @@ gctl_parse_repo_slug(
 	{
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 		            "'%s' is not a repository; it must be in "
-		            "owner/repo format", arg);
+		            "owner/repo format", shown);
 		return FALSE;
 	}
 

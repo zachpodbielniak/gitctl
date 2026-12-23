@@ -176,8 +176,7 @@ gctl_cmd_notification(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for notification command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("notification", verb_name);
 		print_usage();
 		return 1;
 	}

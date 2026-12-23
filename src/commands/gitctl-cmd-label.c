@@ -201,8 +201,7 @@ cmd_label_delete(
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
-		g_printerr("warning: this will PERMANENTLY delete label '%s'\n",
-		           label_name);
+		gctl_cmd_print_permanent("delete label", label_name);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -258,8 +257,7 @@ gctl_cmd_label(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for label command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("label", verb_name);
 		print_usage();
 		return 1;
 	}

@@ -33,6 +33,7 @@
 #include "core/gitctl-executor.h"
 #include "core/gitctl-http-client.h"
 #include "core/gitctl-http-redirect-private.h"
+#include "core/gitctl-redact-private.h"
 #include "core/gitctl-context-resolver.h"
 #include "core/gitctl-config.h"
 #include "core/gitctl-api-util.h"
@@ -133,6 +134,42 @@ gctl_cmd_print_verb_table(
 	           noun);
 }
 
+/*
+ * gctl_cmd_print_unknown_verb:
+ * @noun: the command noun
+ * @verb_name: what was given as its verb
+ *
+ * The error for a verb that @noun does not have.
+ */
+static inline void
+gctl_cmd_print_unknown_verb(
+	const gchar *noun,
+	const gchar *verb_name
+){
+	g_autofree gchar *shown = NULL;
+
+	shown = gctl_arg_for_message(verb_name);
+	g_printerr("error: unknown verb '%s' for %s command\n", shown, noun);
+}
+
+/*
+ * gctl_cmd_print_permanent:
+ * @action: what is done to what, e.g. "delete webhook"
+ * @id: the identifier from the command line
+ *
+ * The warning before a destructive verb that was given without --yes.
+ */
+static inline void
+gctl_cmd_print_permanent(
+	const gchar *action,
+	const gchar *id
+){
+	g_autofree gchar *shown = NULL;
+
+	shown = gctl_arg_for_message(id);
+	g_printerr("warning: this will PERMANENTLY %s '%s'\n", action, shown);
+}
+
 /**
  * GctlCmdGlobalsApplyFunc:
  * @user_data: the data given to gctl_cmd_set_verb_globals()
@@ -224,7 +261,10 @@ gctl_cmd_parse_verb_options(
 
 	if (!g_option_context_parse(context, argc, argv, &error))
 	{
-		g_printerr("error: %s\n", error->message);
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_option_error_for_message(error->message, *argv);
+		g_printerr("error: %s\n", shown);
 		return FALSE;
 	}
 
@@ -755,19 +795,6 @@ gctl_cmd_repo_context_new(
 	const gchar   *repo,
 	const gchar   *host
 );
-
-/*
- * gctl_cmd_url_for_message:
- * @url: a repository URL from the command line
- *
- * A URL may hold a password.  Whatever is before the last '@' is left
- * out, and so is a query or fragment.  A URL that does not parse is
- * treated the same, so the '@' is not looked for in the host part only.
- *
- * Returns: (transfer full): the URL to print
- */
-gchar *
-gctl_cmd_url_for_message(const gchar *url);
 
 /*
  * gctl_cmd_parse_mirror_url:

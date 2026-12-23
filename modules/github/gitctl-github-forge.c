@@ -11,6 +11,7 @@
 
 #define GCTL_COMPILATION
 #include <gitctl.h>
+#include "core/gitctl-redact-private.h"
 #include <gmodule.h>
 #include <string.h>
 
@@ -273,10 +274,13 @@ github_repo_edit_json(
 	    g_strcmp0(visibility, "private") != 0 &&
 	    g_strcmp0(visibility, "internal") != 0)
 	{
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(visibility);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
 			"unknown visibility '%s' "
 			"(valid on GitHub: public, private, internal)",
-			visibility);
+			shown);
 		return NULL;
 	}
 

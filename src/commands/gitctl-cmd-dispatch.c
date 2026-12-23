@@ -173,25 +173,6 @@ gctl_cmd_repo_context_new(
 	return context;
 }
 
-gchar *
-gctl_cmd_url_for_message(const gchar *url)
-{
-	const gchar *scheme_end;
-	const gchar *rest;
-	const gchar *at;
-
-	scheme_end = strstr(url, "://");
-	rest = (scheme_end != NULL) ? scheme_end + 3 : url;
-	at = strrchr(rest, '@');
-	/* the '@' of a password comes first: it may have a '?' or '#' */
-	if (at != NULL)
-		rest = at + 1;
-
-	return g_strdup_printf("%.*s%.*s",
-		scheme_end != NULL ? (int)(scheme_end + 3 - url) : 0, url,
-		(int)strcspn(rest, "?#"), rest);
-}
-
 /*
  * has_dot_part:
  * @path: a path, or a URL with one
@@ -1137,6 +1118,7 @@ handle_local_verb(
 
 	if (verb == GCTL_VERB_BROWSE) {
 		g_autofree gchar *url = NULL;
+		g_autofree gchar *shown = NULL;
 		g_autoptr(GError) error = NULL;
 
 		if (host == NULL || owner == NULL || repo == NULL) {
@@ -1165,13 +1147,15 @@ handle_local_verb(
 			url = g_strdup_printf("https://%s/%s/%s", host, owner, repo);
 		}
 
+		/* the number may be any word, and the host one of the config */
+		shown = gctl_arg_for_message(url);
 		if (gctl_app_get_dry_run(app)) {
-			g_printerr("[dry-run] open %s\n", url);
+			g_printerr("[dry-run] open %s\n", shown);
 			return 0;
 		}
 
 		if (!g_app_info_launch_default_for_uri(url, NULL, &error)) {
-			g_print("%s\n", url);
+			g_print("%s\n", shown);
 			if (error != NULL)
 				g_printerr("note: could not open browser: %s\n",
 					error->message);

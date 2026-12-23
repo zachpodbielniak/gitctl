@@ -216,8 +216,7 @@ cmd_webhook_delete(
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
-		g_printerr("warning: this will PERMANENTLY delete webhook '%s'\n",
-		           webhook_id);
+		gctl_cmd_print_permanent("delete webhook", webhook_id);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -315,8 +314,7 @@ gctl_cmd_webhook(
 
 	if (entry == NULL)
 	{
-		g_printerr("error: unknown verb '%s' for webhook command\n",
-		           verb_name);
+		gctl_cmd_print_unknown_verb("webhook", verb_name);
 		print_usage();
 		return 1;
 	}
