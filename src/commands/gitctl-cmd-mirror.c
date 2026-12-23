@@ -452,7 +452,8 @@ cmd_mirror_add(
 		if ((!skip_create_repo &&
 		     !gctl_cmd_check_host_token(app, host_forge, host)) ||
 		    (opt_token == NULL &&
-		     !gctl_cmd_check_host_password(app, host_forge, host)))
+		     !gctl_cmd_check_mirror_password(app, host_forge, host,
+		                                     mirror_urls[url_idx])))
 		{
 			ret = 1;
 			goto out;
@@ -549,9 +550,10 @@ cmd_mirror_add(
 			auto_username = g_strdup(dest_owner);
 
 			if (opt_token == NULL &&
-			    !gctl_cmd_choose_host_token(app,
+			    !gctl_cmd_choose_mirror_password(app,
 			        gctl_config_get_forge_for_host(config, dest_host),
-			        dest_host, TRUE, &auto_token))
+			        dest_host, cur_url, "give it with --token",
+			        &auto_token))
 			{
 				ret = 1;
 				goto out;

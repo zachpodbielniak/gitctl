@@ -248,7 +248,7 @@ With or without =--private=, a destination gets no mirror and the exit status is
 
 The owner follows the rules of =create=. An owner is taken as an organization or group unless it equals =GITCTL_USER=, which also holds for the default from the source URL. On GitLab the namespace is looked up first, as for =create=. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, or none for your own account, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
 
-=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status, unless =--private= is given and the destination is not confirmed private, or the config does not say where the API of the destination's host is.
+=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is, and for the URLs (another port, =http=) that get none. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status, unless =--private= is given and the destination is not confirmed private, or the config does not say where the API of the destination's host is.
 
 =--private= works as for =create= (see "Create: private"): if the new repository is not confirmed private, gitctl adds no mirrors, prints no =git push= commands and exits with status 1. The source is not a destination in this sense: =--mirror-back= pushes to it whatever its visibility is, and gitctl does not check it.
 
@@ -432,6 +432,20 @@ The source forge signs in to the remote with this password, for =mirror add= as 
 2. the =token= or =token_file= of the remote host's own entry under =forges.<name>.hosts=
 3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=, only if the remote host is that forge's =default_host= (or its =ssh_host=)
 4. none, with a note if the variable is set
+
+A token of 2. or 3. is given to the URL only if the URL is the server that the config knows the host as:
+
+| URL                               | The token is the password if                                   |
+|-----------------------------------+----------------------------------------------------------------|
+| =https://HOST/=, also with =:443= | always                                                         |
+| =https://HOST:PORT/=              | the =api_url= of the host is on =HOST= and that port           |
+| =http://HOST/=, also with =:80=   | the =api_url= of the host is =http= on =HOST=, on any port     |
+| =http://HOST:PORT/=               | the =api_url= of the host is =http= on =HOST= and on that port |
+| =ssh://=, =git@HOST:=             | always, but git does not use it                                |
+
+The =api_url= of a host is the one of its own entry, the one of the forge if the host is its =default_host=, or else =https= on the host itself. The =api_url= of another host does not count. If the token is not for the URL, or the URL has a backslash in it, the mirror is added without a password, as for a host without a token. A note on stderr says why: another port may be another server, and =http= sends the password in clear text. A token on the command line is sent to any URL; after =--mirror-back=, which takes none, use =mirror add --token=.
+
+The token is looked up by the name of the host only. An entry =HOST:PORT= under =hosts= is not one for a mirror URL with that port; give =HOST= an =api_url= with the port instead.
 
 So a remote on any other host, such as =codeberg.org= beside your own Forgejo, needs its own =token= or =token_file= in the config, or =--token=. If a host's =token_file= is missing, unreadable or empty, or the token has whitespace or a control character inside it, the command stops with exit status 1 before it sends anything. It also stops if the destination's repository is to be created and its entry has a token but no =api_url= while the forge has one: set =api_url= on that entry.
 

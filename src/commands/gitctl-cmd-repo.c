@@ -790,7 +790,8 @@ repo_check_mirror_hosts(
 			gctl_app_get_config(app), host);
 		if (!gctl_cmd_check_host_token(app, forge_type, host) ||
 		    (get_token_for_forge(forge_type) == NULL &&
-		     !gctl_cmd_check_host_password(app, forge_type, host)))
+		     !gctl_cmd_check_mirror_password(app, forge_type, host,
+		                                     urls[i])))
 			return FALSE;
 	}
 
@@ -946,6 +947,7 @@ setup_mirror_to(
 	GctlForgeType dest_forge_type;
 	GctlForge *dest_forge;
 	g_autofree gchar *token = NULL;
+	g_autofree gchar *instead = NULL;
 
 	config = gctl_app_get_config(app);
 	shown_url = gctl_url_for_message(mirror_url);
@@ -1008,9 +1010,11 @@ setup_mirror_to(
 	 * This matches the behavior of gitctl mirror add.
 	 */
 	token = g_strdup(get_token_for_forge(dest_forge_type));
+	instead = g_strdup_printf("give it with --token-%s",
+		gctl_forge_type_to_string(dest_forge_type));
 	if (token == NULL &&
-	    !gctl_cmd_choose_host_token(app, dest_forge_type, dest_host,
-	                                TRUE, &token))
+	    !gctl_cmd_choose_mirror_password(app, dest_forge_type, dest_host,
+	                                     mirror_url, instead, &token))
 	{
 		g_printerr("warning: skipping mirror to %s\n", shown_url);
 		return TRUE;
@@ -2256,7 +2260,7 @@ cmd_repo_mass_migrate(
 	/* The source host's token, as in cmd_repo_migrate() */
 	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
 	    !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
-	                                TRUE, &host_token))
+	                                &host_token))
 		return 1;
 
 	/*
@@ -2592,6 +2596,7 @@ cmd_repo_migrate(
 	const gchar *source_url;
 	g_autofree gchar *shown_source = NULL;
 	g_autofree gchar *source_token = NULL;
+	g_autofree gchar *back_token = NULL;
 	const gchar *dest_owner;
 	const gchar *dest_host;
 	g_autofree gchar *repo_name = NULL;
@@ -2862,14 +2867,18 @@ cmd_repo_migrate(
 
 	/*
 	 * The SOURCE host's token: a forge that migrates natively reads
-	 * issues, PRs, etc. from the source with it, and --mirror-back
-	 * signs in to the source with it.  --token replaces it for the
-	 * first only.
+	 * issues, PRs, etc. from the source with it, unless --token gives
+	 * another.  --mirror-back signs in to the source with the host's,
+	 * if that is for the URL.
 	 */
-	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
-	    !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
-	                                opt_migrate_mirror_back,
-	                                &source_token))
+	if ((opt_migrate_token_src == NULL &&
+	     !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
+	                                 &source_token)) ||
+	    (opt_migrate_mirror_back &&
+	     !gctl_cmd_choose_mirror_password(app, source_forge_type,
+	         source_host, source_url,
+	         "add the mirror with 'mirror add --token' and not with "
+	         "--mirror-back", &back_token)))
 	{
 		ret = 1;
 		goto cleanup;
@@ -2989,13 +2998,13 @@ cmd_repo_migrate(
 
 		/*
 		 * --mirror-back: the source exists already, so only the
-		 * push mirror on the new repository is added.  User name
-		 * and token are the source's.
+		 * push mirror on the new repository is added, with the
+		 * source's user name.
 		 */
 		if (opt_migrate_mirror_back)
 			repo_add_push_mirror(app, created, source_url,
 			                     source_owner,
-			                     source_token,
+			                     back_token,
 			                     opt_migrate_sync_on_commit,
 			                     mirror_branch_filter);
 

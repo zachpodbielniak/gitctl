@@ -969,21 +969,56 @@ gctl_cmd_check_host_token(
 );
 
 /**
- * gctl_cmd_check_host_password:
+ * gctl_cmd_check_mirror_password:
  * @app: the #GctlApp instance
  * @forge_type: forge of @host
- * @host: the host the credential is for
+ * @host: the host of @url
+ * @url: the URL of a push mirror
  *
- * Whether gctl_cmd_choose_host_token() will succeed for @host, to be
- * asked before the first request.  Prints the error but no notes.
+ * Whether gctl_cmd_choose_mirror_password() will succeed, to be asked
+ * before the first request.  Prints the error but no notes.
  *
- * Returns: %FALSE if the token that belongs to @host cannot be used
+ * Returns: %FALSE if the token is for @url and cannot be used
  */
 gboolean
-gctl_cmd_check_host_password(
+gctl_cmd_check_mirror_password(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
-	const gchar    *host
+	const gchar    *host,
+	const gchar    *url
+);
+
+/**
+ * gctl_cmd_choose_mirror_password:
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: the host of @url
+ * @url: the URL of a push mirror, which gctl_cmd_parse_mirror_url() took
+ * @instead: how the user can give a token, to follow "To send one all
+ *     the same, "
+ * @out_token: (out) (transfer full) (nullable): the token, or %NULL for
+ *     none
+ *
+ * Picks the password the source forge gets for @url.  It is the `token`
+ * or `token_file` of @host's own `hosts` entry, else the forge's
+ * environment variable if @host is the forge's default_host (or its
+ * ssh_host), else none.  Command-line token options are the caller's.
+ *
+ * It is none as well, with a note that says why, if @url is not the
+ * server the config knows @host as: another port than that of its API,
+ * or http where the API is not (VENTURE #953).
+ *
+ * Returns: %FALSE after printing the error if the token is for @url and
+ *     cannot be used
+ */
+gboolean
+gctl_cmd_choose_mirror_password(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *url,
+	const gchar    *instead,
+	gchar         **out_token
 );
 
 /**
@@ -991,16 +1026,12 @@ gctl_cmd_check_host_password(
  * @app: the #GctlApp instance
  * @forge_type: forge of @host
  * @host: the host the credential is for
- * @say_withheld: print a note when the forge's variable is set but does
- *     not belong to @host
  * @out_token: (out) (transfer full) (nullable): the token, or %NULL for
  *     none
  *
- * Picks the credential a command hands to a forge for @host, as the
- * password of a push mirror or for a migration's source.  It is the
- * `token` or `token_file` of @host's own `hosts` entry, else the forge's
- * environment variable if @host is the forge's default_host (or its
- * ssh_host), else none.  Command-line token options are the caller's.
+ * Picks the credential of a migration's source.  It is the one
+ * gctl_cmd_choose_mirror_password() has for @host, but whatever the URL
+ * of the source is.  Do not use it for the password of a mirror.
  *
  * Returns: %FALSE after printing the error if the token that belongs to
  *     @host cannot be used
@@ -1010,7 +1041,6 @@ gctl_cmd_choose_host_token(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
 	const gchar    *host,
-	gboolean        say_withheld,
 	gchar         **out_token
 );
 

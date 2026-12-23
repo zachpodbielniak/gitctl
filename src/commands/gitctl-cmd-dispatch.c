@@ -299,6 +299,30 @@ default_port(GUri *uri)
 }
 
 /*
+ * api_uri_of_host:
+ * @app: the #GctlApp instance
+ * @forge_type: the forge of @host
+ * @host: the host of a URL
+ *
+ * Returns: (transfer full) (nullable): the address that
+ *     gctl_api_make_request() would use for @host
+ */
+static GUri *
+api_uri_of_host(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	g_autofree gchar *base = NULL;
+
+	base = g_strdup(gctl_config_get_api_url_for_host(
+		gctl_app_get_config(app), forge_type, host));
+	if (base == NULL)
+		base = gctl_api_default_base(forge_type, host);
+	return base != NULL ? g_uri_parse(base, G_URI_FLAGS_NONE, NULL) : NULL;
+}
+
+/*
  * check_url_port:
  * @app: the #GctlApp instance
  * @forge_type: the forge of @host
@@ -322,24 +346,18 @@ check_url_port(
 ){
 	g_autoptr(GUri) uri = NULL;
 	g_autoptr(GUri) api = NULL;
-	g_autofree gchar *base = NULL;
 	gint port;
 
 	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-	/* the scp form is no URI */
-	if (uri == NULL || g_uri_get_port(uri) <= 0 ||
+	/* the scp form is no URI; -1 is no port, and 0 is one */
+	if (uri == NULL || g_uri_get_port(uri) < 0 ||
 	    g_ascii_strcasecmp(g_uri_get_scheme(uri), "ssh") == 0)
 		return NULL;
 	port = g_uri_get_port(uri);
 	if (port == default_port(uri))
 		return NULL;
 
-	/* the address gctl_api_make_request() would use */
-	base = g_strdup(gctl_config_get_api_url_for_host(
-		gctl_app_get_config(app), forge_type, host));
-	if (base == NULL)
-		base = gctl_api_default_base(forge_type, host);
-	api = g_uri_parse(base, G_URI_FLAGS_NONE, NULL);
+	api = api_uri_of_host(app, forge_type, host);
 	if (api != NULL && gctl_same_host(g_uri_get_host(api), host) &&
 	    (g_uri_get_port(api) > 0 ? g_uri_get_port(api)
 	                             : default_port(api)) == port)
@@ -348,6 +366,68 @@ check_url_port(
 	return g_strdup_printf("the URL has port %d, but the API address of "
 		"that host is on another host or port, so it may be another "
 		"server's", port);
+}
+
+/*
+ * check_password_url:
+ * @app: the #GctlApp instance
+ * @forge_type: the forge of @host
+ * @url: the URL of a push mirror that gctl_cmd_parse_mirror_url() took
+ * @host: its host
+ *
+ * The config has the token of a host, and says with its API address
+ * which server that is.  The source forge sends the token to @url, so a
+ * token that gitctl chose itself is given to it only if @url is that
+ * server: https without a port of its own, or else on the port of the
+ * API.  Over http anybody on the way can read it, so there the API has to
+ * be http on the same host as well: then the token goes that way already
+ * (VENTURE #953).  The ssh URLs do not use it.
+ *
+ * Returns: (transfer full) (nullable): why the token is not for @url, or
+ *     %NULL if it is
+ */
+static gchar *
+check_password_url(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *host
+){
+	g_autoptr(GUri) uri = NULL;
+	g_autoptr(GUri) api = NULL;
+	gboolean has_address;
+
+	/* the scp form of ssh */
+	if (strstr(url, "://") == NULL)
+		return NULL;
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (uri == NULL)
+		return g_strdup("the URL cannot be read");
+	if (g_ascii_strcasecmp(g_uri_get_scheme(uri), "ssh") == 0)
+		return NULL;
+	/* a web browser's parser ends the host there, others do not */
+	if (strchr(url, '\\') != NULL)
+		return g_strdup("the URL has a backslash, which some programs "
+			"take for the end of the host");
+
+	has_address = gctl_cmd_host_has_address(
+		gctl_app_get_config(app), forge_type, host);
+	if (g_ascii_strcasecmp(g_uri_get_scheme(uri), "https") != 0) {
+		api = api_uri_of_host(app, forge_type, host);
+		if (!has_address || api == NULL ||
+		    g_ascii_strcasecmp(g_uri_get_scheme(api), "http") != 0 ||
+		    !gctl_same_host(g_uri_get_host(api), host))
+			return g_strdup("the URL is http, which sends a "
+				"password in clear text, and the config has "
+				"no http API address on that host");
+	} else if (!has_address && g_uri_get_port(uri) >= 0 &&
+	           g_uri_get_port(uri) != default_port(uri)) {
+		return g_strdup_printf("the URL has port %d, and the config "
+			"has no API address for that host, so it may be "
+			"another server's", g_uri_get_port(uri));
+	}
+
+	return check_url_port(app, forge_type, url, host);
 }
 
 /* ── Repository visibility ───────────────────────────────────────────── */
@@ -852,9 +932,10 @@ gctl_cmd_check_host_token(
  * @out_token: (out) (transfer full) (nullable): the token
  * @out_env_name: (out) (nullable): the forge's variable, if @out_token
  *     is from it or it was withheld
+ * @error: return location for a #GError, or %NULL
  *
- * Returns: %FALSE after printing the error if the token that belongs to
- *     @host cannot be used
+ * Returns: %FALSE with @error set if the token that belongs to @host
+ *     cannot be used
  */
 static gboolean
 choose_host_token(
@@ -862,9 +943,10 @@ choose_host_token(
 	GctlForgeType   forge_type,
 	const gchar    *host,
 	gchar         **out_token,
-	const gchar   **out_env_name
+	const gchar   **out_env_name,
+	GError        **error
 ){
-	g_autoptr(GError) error = NULL;
+	g_autoptr(GError) token_error = NULL;
 	g_autofree gchar *env_token = NULL;
 	GctlConfig *config;
 	const gchar *env_name;
@@ -875,9 +957,10 @@ choose_host_token(
 
 	/* the host's own token, usable or not, rules out every other */
 	*out_token = g_strdup(gctl_config_get_host_token(
-		config, forge_type, host, &error));
-	if (error != NULL) {
-		g_printerr("error: %s\n", error->message);
+		config, forge_type, host, &token_error));
+	if (token_error != NULL) {
+		g_propagate_error(error,
+			(GError *)g_steal_pointer(&token_error));
 		return FALSE;
 	}
 	if (*out_token != NULL)
@@ -887,16 +970,17 @@ choose_host_token(
 	env_name = forge_env_token_name(forge_type);
 	if (env_name == NULL)
 		return TRUE;
-	env_token = gctl_api_clean_token(g_getenv(env_name), &error);
-	if (env_token == NULL && error == NULL)
+	env_token = gctl_api_clean_token(g_getenv(env_name), &token_error);
+	if (env_token == NULL && token_error == NULL)
 		return TRUE;
 
 	*out_env_name = env_name;
 	if (!gctl_config_host_takes_forge_token(config, forge_type, host))
 		return TRUE;
-	if (error != NULL) {
-		g_printerr("error: cannot use the token in %s for %s: %s\n",
-		           env_name, host, error->message);
+	if (token_error != NULL) {
+		g_propagate_prefixed_error(error,
+			(GError *)g_steal_pointer(&token_error),
+			"cannot use the token in %s for %s: ", env_name, host);
 		return FALSE;
 	}
 
@@ -904,16 +988,102 @@ choose_host_token(
 	return TRUE;
 }
 
+/*
+ * say_token_used:
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: the host the token is for
+ * @env_name: (nullable): the variable it is from, or %NULL for the config
+ *
+ * With --verbose, says where the token is from.
+ */
+static void
+say_token_used(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *host,
+	const gchar   *env_name
+){
+	if (!gctl_app_get_verbose(app))
+		return;
+	if (env_name != NULL)
+		g_printerr("note: using %s for %s\n", env_name, host);
+	else
+		g_printerr("note: using the token of the forges.%s."
+		           "hosts entry for %s\n",
+		           gctl_forge_type_to_string(forge_type), host);
+}
+
 gboolean
-gctl_cmd_check_host_password(
+gctl_cmd_check_mirror_password(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
-	const gchar    *host
+	const gchar    *host,
+	const gchar    *url
 ){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *problem = NULL;
 	g_autofree gchar *token = NULL;
 	const gchar *env_name;
 
-	return choose_host_token(app, forge_type, host, &token, &env_name);
+	if (choose_host_token(app, forge_type, host, &token, &env_name,
+	                      &error))
+		return TRUE;
+
+	/* nobody asks for the token of a URL that gets none */
+	problem = check_password_url(app, forge_type, url, host);
+	if (problem != NULL)
+		return TRUE;
+
+	g_printerr("error: %s\n", error->message);
+	return FALSE;
+}
+
+gboolean
+gctl_cmd_choose_mirror_password(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *url,
+	const gchar    *instead,
+	gchar         **out_token
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *problem = NULL;
+	g_autofree gchar *token = NULL;
+	const gchar *forge_name;
+	const gchar *env_name;
+
+	*out_token = NULL;
+	choose_host_token(app, forge_type, host, &token, &env_name, &error);
+	/* there is no token, and nothing to say about it */
+	if (token == NULL && env_name == NULL && error == NULL)
+		return TRUE;
+
+	problem = check_password_url(app, forge_type, url, host);
+	if (problem != NULL) {
+		g_printerr("note: using no token for the mirror to %s: %s. "
+		           "To send one all the same, %s.\n",
+		           host, problem, instead);
+		return TRUE;
+	}
+	if (error != NULL) {
+		g_printerr("error: %s\n", error->message);
+		return FALSE;
+	}
+
+	if (token != NULL) {
+		say_token_used(app, forge_type, host, env_name);
+	} else {
+		forge_name = gctl_forge_type_to_string(forge_type);
+		g_printerr("note: using no token for %s: %s belongs to the "
+		           "default_host of forges.%s. To authenticate, set "
+		           "token or token_file on the forges.%s.hosts entry "
+		           "of this host ({ host: %s, token_file: PATH }).\n",
+		           host, env_name, forge_name, forge_name, host);
+	}
+	*out_token = (gchar *)g_steal_pointer(&token);
+	return TRUE;
 }
 
 gboolean
@@ -921,32 +1091,18 @@ gctl_cmd_choose_host_token(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
 	const gchar    *host,
-	gboolean        say_withheld,
 	gchar         **out_token
 ){
-	const gchar *forge_name;
+	g_autoptr(GError) error = NULL;
 	const gchar *env_name;
 
-	if (!choose_host_token(app, forge_type, host, out_token, &env_name))
+	if (!choose_host_token(app, forge_type, host, out_token, &env_name,
+	                       &error)) {
+		g_printerr("error: %s\n", error->message);
 		return FALSE;
-
-	forge_name = gctl_forge_type_to_string(forge_type);
-	if (*out_token != NULL) {
-		if (!gctl_app_get_verbose(app))
-			return TRUE;
-		if (env_name != NULL)
-			g_printerr("note: using %s for %s\n", env_name, host);
-		else
-			g_printerr("note: using the token of the forges.%s."
-			           "hosts entry for %s\n", forge_name, host);
-	} else if (env_name != NULL && say_withheld) {
-		g_printerr("note: using no token for %s: %s belongs to the "
-		           "default_host of forges.%s. To authenticate, set "
-		           "token or token_file on the forges.%s.hosts entry "
-		           "of this host ({ host: %s, token_file: PATH }).\n",
-		           host, env_name, forge_name, forge_name, host);
 	}
-
+	if (*out_token != NULL)
+		say_token_used(app, forge_type, host, env_name);
 	return TRUE;
 }
 

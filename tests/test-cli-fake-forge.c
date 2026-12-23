@@ -5695,6 +5695,418 @@ add_secret_tests(void)
 	}
 }
 
+/* ── which mirror URL gets the host's token (VENTURE #953) ───────────────── */
+
+typedef enum {
+	PW_SENT,
+	PW_PORT,	/* not sent: another port */
+	PW_CLEAR	/* not sent: http */
+} PwResult;
+
+/*
+ * A push mirror to @url, whose host is @host.  The host's token, its own
+ * or the forge's variable, is the password only if the config has that
+ * server for @host.  @PORT@ is the fake forge's port.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *host;
+	const gchar *api;		/* the host's own api_url, or NULL */
+	const gchar *forge_api;		/* another host is the default_host,
+					   and this is the api_url of that */
+	const gchar *url;
+	PwResult want;
+} PwUrl;
+
+#define TWO "two.fake.test"
+#define TWO_AT(scheme, port) scheme "://" TWO port "/dst/copy.git"
+
+/* nothing is asked of these hosts */
+static const PwUrl pw_urls[] = {
+	/* https on its own port: as ever */
+	{ "https", TWO, NULL, NULL, TWO_AT("https", ""), PW_SENT },
+	{ "https-443", TWO, NULL, NULL, TWO_AT("https", ":443"), PW_SENT },
+	{ "https-api-elsewhere", TWO, "https://api.fake.test/v4", NULL,
+	  TWO_AT("https", ""), PW_SENT },
+	{ "https-no-address", TWO, NULL, "https://one.fake.test/api",
+	  TWO_AT("https", ""), PW_SENT },
+
+	/* https on another port: only that of the API */
+	{ "https-port", TWO, NULL, NULL, TWO_AT("https", ":8443"), PW_PORT },
+	{ "https-port-0", TWO, NULL, NULL, TWO_AT("https", ":0"), PW_PORT },
+	{ "https-port-of-api", TWO, "https://" TWO ":8443/api", NULL,
+	  TWO_AT("https", ":8443"), PW_SENT },
+	{ "https-port-of-http-api", TWO, "http://" TWO ":8443/api", NULL,
+	  TWO_AT("https", ":8443"), PW_SENT },
+	{ "https-port-not-of-api", TWO, "https://" TWO ":9443/api", NULL,
+	  TWO_AT("https", ":8443"), PW_PORT },
+	{ "https-port-of-other-host", TWO, "https://api.fake.test:8443/", NULL,
+	  TWO_AT("https", ":8443"), PW_PORT },
+	{ "https-port-no-address", TWO, NULL, "https://" TWO ":8443/api",
+	  TWO_AT("https", ":8443"), PW_PORT },
+
+	/* http: only if the API is http on that host */
+	{ "http", TWO, NULL, NULL, TWO_AT("http", ""), PW_CLEAR },
+	{ "http-case", TWO, NULL, NULL, TWO_AT("HTTP", ""), PW_CLEAR },
+	{ "http-https-api", TWO, "https://" TWO "/api", NULL,
+	  TWO_AT("http", ""), PW_CLEAR },
+	{ "http-port-of-https-api", TWO, "https://" TWO ":3000/api", NULL,
+	  TWO_AT("http", ":3000"), PW_CLEAR },
+	{ "http-api", TWO, "http://" TWO "/api", NULL, TWO_AT("http", ""),
+	  PW_SENT },
+	{ "http-80-api", TWO, "http://" TWO "/api", NULL,
+	  TWO_AT("http", ":80"), PW_SENT },
+	/* without a port the config says where the API is, as in #959 */
+	{ "http-api-port", TWO, "http://" TWO ":3000/api", NULL,
+	  TWO_AT("http", ""), PW_SENT },
+	{ "http-port-of-api", TWO, "http://" TWO ":3000/api", NULL,
+	  TWO_AT("http", ":3000"), PW_SENT },
+	{ "http-port-not-of-api", TWO, "http://" TWO ":3000/api", NULL,
+	  TWO_AT("http", ":3001"), PW_PORT },
+	{ "http-api-of-other-host", TWO, "http://api.fake.test/", NULL,
+	  TWO_AT("http", ""), PW_CLEAR },
+	{ "http-no-address", TWO, NULL, "http://" TWO "/api",
+	  TWO_AT("http", ""), PW_CLEAR },
+
+	/* no password goes over ssh */
+	{ "ssh", TWO, NULL, NULL, "ssh://git@" TWO "/dst/copy.git", PW_SENT },
+	{ "ssh-port", TWO, NULL, NULL, "ssh://git@" TWO ":2222/dst/copy.git",
+	  PW_SENT },
+	{ "scp", TWO, NULL, NULL, "git@" TWO ":dst/copy.git", PW_SENT }
+};
+
+/* the repository is created first, so the API is the fake forge */
+static const PwUrl pw_created_urls[] = {
+	{ "https", "127.0.0.1", "@API@", NULL,
+	  "https://127.0.0.1/dst/copy.git", PW_SENT },
+	{ "https-port-of-api", "127.0.0.1", "@API@", NULL,
+	  "https://127.0.0.1:@PORT@/dst/copy.git", PW_SENT },
+	{ "http", "127.0.0.1", "@API@", NULL,
+	  "http://127.0.0.1/dst/copy.git", PW_SENT },
+	{ "http-port-of-api", "127.0.0.1", "@API@", NULL,
+	  "http://127.0.0.1:@PORT@/dst/copy.git", PW_SENT },
+	{ "http-api-of-other-host", "localhost", "@API@", NULL,
+	  "http://localhost/dst/copy.git", PW_CLEAR },
+	{ "https-api-of-other-host", "localhost", "@API@", NULL,
+	  "https://localhost/dst/copy.git", PW_SENT },
+	{ "ssh-port", "localhost", "@API@", NULL,
+	  "ssh://git@localhost:2222/dst/copy.git", PW_SENT }
+};
+
+/* one way to a push mirror; its URL is the last argument, or @back */
+typedef struct {
+	const gchar *name;
+	const gchar *args[8];
+	gboolean back;			/* the URL is the first one */
+	const gchar *option;		/* the option with a token, or NULL */
+	const gchar *instead;		/* what the note names */
+	gboolean asks;			/* the token is for requests too */
+} PwWay;
+
+#define OPTION_TOKEN "option-token"
+
+static const PwWay pw_ways[] = {
+	{ "add-no-create", { "mirror", "add", "--no-create-repo", "--url",
+	  NULL }, FALSE, "--token=" OPTION_TOKEN, "give it with --token.\n",
+	  FALSE },
+	{ "mirror-back", { "repo", "migrate", "--to=forgejo",
+	  "--owner=acme", "--mirror-back", NULL }, TRUE, NULL,
+	  "'mirror add --token'", TRUE }
+};
+
+static const PwWay pw_created_ways[] = {
+	{ "add", { "mirror", "add", "--public", "--url", NULL }, FALSE,
+	  "--token=" OPTION_TOKEN, "give it with --token.\n", TRUE },
+	{ "create", { "repo", "create", "acme/tools", "--mirror-to", NULL },
+	  FALSE, "--token-gitlab=" OPTION_TOKEN,
+	  "give it with --token-gitlab.\n", TRUE },
+	{ "migrate", { "repo", "migrate", "https://git.fake.test/src/tools",
+	  "--to=forgejo", "--owner=acme", "--mirror-to", NULL }, FALSE,
+	  "--token-gitlab=" OPTION_TOKEN, "give it with --token-gitlab.\n",
+	  TRUE }
+};
+
+/* where the token is from */
+typedef enum {
+	PW_FROM_ENTRY,
+	PW_FROM_VARIABLE,
+	PW_FROM_BAD_FILE,
+	PW_FROM_OPTION,
+	PW_N_FROM
+} PwFrom;
+
+typedef struct {
+	const PwUrl *url;
+	const PwWay *way;
+	PwFrom from;
+} PwCase;
+
+static gchar *
+pw_text(Fixture *fx, const gchar *text)
+{
+	g_autoptr(GString) out = NULL;
+	g_autofree gchar *origin = NULL;
+	g_autofree gchar *known = NULL;
+
+	origin = credential_text(fx, "@GW@");
+	known = credential_text(fx, text);
+	out = g_string_new(known);
+	g_string_replace(out, "@PORT@", strrchr(origin, ':') + 1, 0);
+	return g_strdup(out->str);
+}
+
+static void
+pw_setup(Fixture *fx, gconstpointer data)
+{
+	const PwCase *c = data;
+	static const gchar *entry_token[PW_N_FROM] = {
+		", token: " OWN, "", ", token_file: \"@DIR@/missing\"",
+		", token: " OWN
+	};
+	static const gchar *env[] = { "GITLAB_TOKEN=" SHARED, NULL };
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *path = NULL;
+	g_autoptr(GString) entry = NULL;
+
+	fixture_setup(fx, NULL);
+	fx->create_reply = "{\"full_name\":\"acme/tools\"}";
+	if (c->from == PW_FROM_VARIABLE)
+		fx->env = env;
+
+	entry = g_string_new(NULL);
+	if (c->url->forge_api != NULL)
+		g_string_append(entry, "      - one.fake.test\n");
+	g_string_append_printf(entry, "      - { host: %s%s", c->url->host,
+		entry_token[c->from]);
+	if (c->url->api != NULL)
+		g_string_append_printf(entry, ", api_url: \"%s\"",
+			c->url->api);
+	g_string_append(entry, " }\n");
+	if (c->url->forge_api != NULL)
+		g_string_append_printf(entry, "    api_url: \"%s\"\n",
+			c->url->forge_api);
+
+	yaml = g_strdup_printf(SECRET_CONFIG "  gitlab:\n    hosts:\n%s",
+		entry->str);
+	text = pw_text(fx, yaml);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+	run_git(fx->git_dir, "remote", "set-url", "origin", GIT_REMOTE);
+}
+
+static void
+test_pw_case(Fixture *fx, gconstpointer data)
+{
+	const PwCase *c = data;
+	g_autoptr(GPtrArray) args = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *address = NULL;
+	const gchar *token;
+	gboolean sent;
+	guint i;
+
+	url = pw_text(fx, c->url->url);
+	args = g_ptr_array_new();
+	for (i = 0; c->way->args[i] != NULL; i++) {
+		g_ptr_array_add(args, (gpointer)c->way->args[i]);
+		if (i == 1 && c->way->back)
+			g_ptr_array_add(args, url);
+	}
+	if (!c->way->back)
+		g_ptr_array_add(args, url);
+	if (c->from == PW_FROM_OPTION)
+		g_ptr_array_add(args, (gpointer)c->way->option);
+	g_ptr_array_add(args, NULL);
+
+	run_gitctl_without_token(fx, (const gchar * const *)args->pdata);
+
+	g_assert_null(strstr(fx->err, OWN));
+	g_assert_null(strstr(fx->err, SHARED));
+	g_assert_null(strstr(fx->err, OPTION_TOKEN));
+	g_assert_null(strstr(fx->err, "CRITICAL"));
+
+	/* a token that is needed and cannot be read stops it all */
+	if (c->from == PW_FROM_BAD_FILE &&
+	    (c->url->want == PW_SENT || c->way->asks)) {
+		g_assert_cmpint(fx->status, ==, 1);
+		g_assert_cmpstr(fx->requests->str, ==, "");
+		vis_assert_err(fx, "/missing");
+		return;
+	}
+
+	/* what the source forge received */
+	sent = c->url->want == PW_SENT || c->from == PW_FROM_OPTION;
+	token = c->from == PW_FROM_OPTION ? PASSWORD(OPTION_TOKEN)
+		: c->from == PW_FROM_VARIABLE ? PASSWORD(SHARED)
+		: PASSWORD(OWN);
+	address = g_strdup_printf("\"remote_address\":\"%s\"", url);
+	if (strstr(fx->seen_body != NULL ? fx->seen_body : "", address) == NULL)
+		g_error("no mirror was added:\n%s\n%s", fx->raw->str, fx->err);
+	if ((strstr(fx->seen_body, token) != NULL) != sent)
+		g_error("the password was %s sent:\n%s\n%s",
+			sent ? "not" : "", fx->seen_body, fx->err);
+	if (!sent && (strstr(fx->seen_body, OWN) != NULL ||
+	              strstr(fx->seen_body, SHARED) != NULL))
+		g_error("a token was sent: %s", fx->seen_body);
+
+	/* the note, and only then */
+	if (sent) {
+		g_assert_null(strstr(fx->err, "using no token"));
+	} else {
+		vis_assert_err(fx, "note: using no token for the mirror to ");
+		vis_assert_err(fx, c->url->want == PW_PORT
+			? "the URL has port " : "clear text");
+		vis_assert_err(fx, c->way->instead);
+	}
+	g_assert_cmpint(fx->status, ==, 0);
+}
+
+static void
+add_pw_case(const PwUrl *url, const PwWay *way, PwFrom from)
+{
+	static const gchar *names[PW_N_FROM] = {
+		"own", "variable", "bad-file", "option"
+	};
+	static PwCase cases[PW_N_FROM *
+		(G_N_ELEMENTS(pw_ways) * G_N_ELEMENTS(pw_urls) +
+		 G_N_ELEMENTS(pw_created_ways) *
+		 G_N_ELEMENTS(pw_created_urls))];
+	static guint n_cases = 0;
+	g_autofree gchar *path = NULL;
+	PwCase *c;
+
+	/* the variable is the default host's only */
+	if (from == PW_FROM_VARIABLE && url->forge_api != NULL)
+		return;
+	if (from == PW_FROM_OPTION && way->option == NULL)
+		return;
+
+	/* they have to last until the tests run */
+	g_assert_cmpuint(n_cases, <, G_N_ELEMENTS(cases));
+	c = &cases[n_cases++];
+	c->url = url;
+	c->way = way;
+	c->from = from;
+	path = g_strdup_printf("/cli/mirror-password/%s/%s/%s", way->name,
+		url->name, names[from]);
+	g_test_add_vtable(path, sizeof(Fixture), c,
+		(GTestFixtureFunc)pw_setup, (GTestFixtureFunc)test_pw_case,
+		(GTestFixtureFunc)fixture_teardown);
+}
+
+/*
+ * URLs that look like the default host's and are not, or that git and
+ * gitctl could read differently: whatever becomes of them, no token.
+ */
+static const gchar *crafted_urls[] = {
+	" https://evil.test/@github.com:o/r.git",
+	"https://evil.test/@github.com:o/r.git",
+	"https://evil.test/@github.com/o/r.git",
+	"https://evil.test?@github.com/o/r.git",
+	"https://evil.test#@github.com/o/r.git",
+	"https://evil.test\\@github.com/o/r.git",
+	"https://github.com@evil.test/o/r.git",
+	"https://github.com:443@evil.test/o/r.git",
+	"https://[evil.test]@github.com/o/r.git",
+	"https://github.com%2F@evil.test/o/r.git",
+	"https://github.com%2Fo%2Fr@evil.test/o/r.git",
+	"https:/github.com/o/r.git",
+	"https:///github.com/o/r.git",
+	"\nhttps://github.com/o/r.git",
+	"https://github.com\n.evil.test/o/r.git",
+	"https://github.com.evil.test/o/r.git",
+	"ext::https://github.com/o/r.git",
+	"evil.test::https://github.com/o/r.git",
+	"git@evil.test:https://github.com/o/r.git",
+	"git@[evil.test]:x@github.com:o/r.git",
+	"[evil.test]@github.com:o/r.git",
+	"git@github.com:o/x@[evil.test]:r.git",
+	"ssh://git@github.com/o/a@[evil.test]/b/r.git",
+	"file:///srv/@github.com:o/r.git",
+	"git://github.com/o/r.git",
+	"http://github.com/o/r.git",
+	"https://github.com:8443/o/r.git"
+};
+
+static void
+test_crafted_mirror_urls(Fixture *fx, gconstpointer data)
+{
+	static const gchar *env[] = { "GITHUB_TOKEN=" SHARED, NULL };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(crafted_urls); i++) {
+		const gchar *add[] = {
+			"mirror", "add", "--no-create-repo", "--url",
+			crafted_urls[i], NULL
+		};
+		const gchar *back[] = {
+			"repo", "migrate", crafted_urls[i], "--to=forgejo",
+			"--owner=acme", "--mirror-back", NULL
+		};
+		const gchar *create[] = {
+			"repo", "create", "acme/tools", "--mirror-to",
+			crafted_urls[i], NULL
+		};
+		const gchar * const *ways[] = { add, back, create };
+		guint w;
+
+		/* the last creates at the host, which has no server here */
+		for (w = 0; w < G_N_ELEMENTS(ways); w++) {
+			g_string_truncate(fx->raw, 0);
+			g_clear_pointer(&fx->out, g_free);
+			g_clear_pointer(&fx->err, g_free);
+			vis_run_env(fx, ways[w], env);
+			if (strstr(fx->raw->str, SHARED) != NULL)
+				g_error("%s, way %u: a token was sent:\n%s",
+					crafted_urls[i], w, fx->raw->str);
+		}
+	}
+}
+
+/* the counter-example: github.com itself does get it */
+static void
+test_crafted_mirror_plain(Fixture *fx, gconstpointer data)
+{
+	static const gchar *env[] = { "GITHUB_TOKEN=" SHARED, NULL };
+	const gchar *args[] = {
+		"mirror", "add", "--no-create-repo", "--url",
+		"https://github.com/o/r.git", NULL
+	};
+
+	vis_run_env(fx, args, env);
+	g_assert_nonnull(strstr(fx->raw->str, PASSWORD(SHARED)));
+}
+
+static void
+add_pw_tests(void)
+{
+	static const SecretCase forgejo_only = {
+		"crafted", NULL, { NULL }, NULL, { NULL }, { NULL }, NULL,
+		NULL, NULL, 0
+	};
+	gsize u;
+	gsize w;
+	guint from;
+
+	for (from = 0; from < PW_N_FROM; from++) {
+		for (w = 0; w < G_N_ELEMENTS(pw_ways); w++)
+			for (u = 0; u < G_N_ELEMENTS(pw_urls); u++)
+				add_pw_case(&pw_urls[u], &pw_ways[w],
+					(PwFrom)from);
+		for (w = 0; w < G_N_ELEMENTS(pw_created_ways); w++)
+			for (u = 0; u < G_N_ELEMENTS(pw_created_urls); u++)
+				add_pw_case(&pw_created_urls[u],
+					&pw_created_ways[w], (PwFrom)from);
+	}
+	g_test_add("/cli/mirror-password/crafted", Fixture, &forgejo_only,
+		secret_setup, test_crafted_mirror_urls, fixture_teardown);
+	g_test_add("/cli/mirror-password/crafted-plain", Fixture,
+		&forgejo_only, secret_setup, test_crafted_mirror_plain,
+		fixture_teardown);
+}
+
 int
 main(
 	int     argc,
@@ -5769,8 +6181,8 @@ main(
 	add_redirect_tests();
 	add_close_tests();
 	add_visibility_tests();
-
 	add_secret_tests();
+	add_pw_tests();
 
 	return g_test_run();
 }
