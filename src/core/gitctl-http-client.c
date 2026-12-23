@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-http-redirect-private.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -380,6 +381,451 @@ apply_auth(
 	}
 }
 
+/*
+ * effective_port:
+ * @uri: an http or https address
+ *
+ * Returns: the port of @uri, also if it is the scheme's own
+ */
+static gint
+effective_port(GUri *uri)
+{
+	gint port;
+
+	port = g_uri_get_port(uri);
+	if (port > 0)
+		return port;
+	return g_strcmp0(g_uri_get_scheme(uri), "http") == 0 ? 80 : 443;
+}
+
+/*
+ * gctl_http_uri_origin:
+ * @uri: an http or https address
+ *
+ * The part of an address that is safe to print: a redirect target can
+ * have a password in the user info or a signature in the query.
+ *
+ * Returns: (transfer full): "scheme://host:port"
+ */
+gchar *
+gctl_http_uri_origin(GUri *uri)
+{
+	const gchar *host;
+	gboolean ipv6;
+
+	host = g_uri_get_host(uri);
+	ipv6 = strchr(host, ':') != NULL;
+	return g_strdup_printf("%s://%s%s%s:%d",
+		g_uri_get_scheme(uri),
+		ipv6 ? "[" : "", host, ipv6 ? "]" : "",
+		effective_port(uri));
+}
+
+/*
+ * same_origin:
+ * @a: an http or https address
+ * @b: an http or https address
+ *
+ * Returns: %TRUE if both have the same scheme, host and port
+ */
+static gboolean
+same_origin(
+	GUri *a,
+	GUri *b
+){
+	return g_strcmp0(g_uri_get_scheme(a), g_uri_get_scheme(b)) == 0 &&
+	       g_ascii_strcasecmp(g_uri_get_host(a), g_uri_get_host(b)) == 0 &&
+	       effective_port(a) == effective_port(b);
+}
+
+/*
+ * parse_target:
+ * @current: the address that answered with the redirect
+ * @location: its Location header, absolute or relative
+ *
+ * The host ends up in messages, and GUri has already decoded it, so
+ * nothing is accepted that cannot stand in a hostname or IP address.
+ *
+ * Returns: (transfer full) (nullable): the target, or %NULL if it is
+ *     not a usable http or https address
+ */
+static GUri *
+parse_target(
+	GUri        *current,
+	const gchar *location
+){
+	g_autoptr(GUri) target = NULL;
+	const gchar *host;
+	const gchar *scheme;
+	const gchar *c;
+
+	target = g_uri_parse_relative(
+		current, location, SOUP_HTTP_URI_FLAGS, NULL);
+	if (target == NULL)
+		return NULL;
+
+	scheme = g_uri_get_scheme(target);
+	if (g_strcmp0(scheme, "http") != 0 && g_strcmp0(scheme, "https") != 0)
+		return NULL;
+
+	host = g_uri_get_host(target);
+	if (host == NULL || host[0] == '\0')
+		return NULL;
+	for (c = host; *c != '\0'; c++) {
+		if (!g_ascii_isalnum(*c) && strchr("-._:", *c) == NULL)
+			return NULL;
+	}
+
+	return (GUri *)g_steal_pointer(&target);
+}
+
+/*
+ * gctl_http_redirect_next:
+ * @current: the address that was asked
+ * @method: the method it was asked with
+ * @has_body: whether that request had a body
+ * @status: the status of the answer
+ * @location: (nullable): the Location header of the answer
+ * @hop: (out): the next request; its @uri belongs to the caller
+ * @error: (nullable): return location for a #GError
+ *
+ * Decides what follows the answer @status.  On the same origin this is
+ * what libsoup (3.6) does by itself:
+ *
+ * - 303, 302 to a method that is not safe, and 301 to a POST: a GET (a
+ *   HEAD stays one) without the body
+ * - 301, 302, 307 and 308 to a safe method: the same request, with its
+ *   body if it has one
+ * - 301, 307 and 308 to any other method: not followed, the answer is
+ *   the final one
+ *
+ * Two things are errors instead: a step from https to http, and any
+ * request but a GET or HEAD without a body that is sent to another
+ * origin.  No error has more of the target than its origin.
+ *
+ * Returns: %FALSE with @error set if the request must stop here
+ */
+gboolean
+gctl_http_redirect_next(
+	GUri         *current,
+	const gchar  *method,
+	gboolean      has_body,
+	guint         status,
+	const gchar  *location,
+	GctlHttpHop  *hop,
+	GError      **error
+){
+	g_autoptr(GUri) target = NULL;
+	g_autofree gchar *from = NULL;
+	g_autofree gchar *to = NULL;
+	gboolean is_get;
+	gboolean is_head;
+	gboolean is_safe;
+	gboolean as_get;
+
+	hop->uri = NULL;
+	hop->method = NULL;
+	hop->keep_body = FALSE;
+	hop->same_origin = FALSE;
+
+	if (status != SOUP_STATUS_MOVED_PERMANENTLY &&
+	    status != SOUP_STATUS_FOUND &&
+	    status != SOUP_STATUS_SEE_OTHER &&
+	    status != SOUP_STATUS_TEMPORARY_REDIRECT &&
+	    status != SOUP_STATUS_PERMANENT_REDIRECT)
+		return TRUE;
+	if (location == NULL || location[0] == '\0')
+		return TRUE;
+
+	from = gctl_http_uri_origin(current);
+	target = parse_target(current, location);
+	if (target == NULL) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"%s redirects (HTTP %u) to something that is not a "
+			"usable http or https address", from, status);
+		return FALSE;
+	}
+	to = gctl_http_uri_origin(target);
+
+	if (g_strcmp0(g_uri_get_scheme(current), "https") == 0 &&
+	    g_strcmp0(g_uri_get_scheme(target), "https") != 0) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"%s redirects (HTTP %u) to %s, which is not https: "
+			"not followed", from, status, to);
+		return FALSE;
+	}
+
+	is_get = g_strcmp0(method, "GET") == 0;
+	is_head = g_strcmp0(method, "HEAD") == 0;
+	hop->same_origin = same_origin(current, target);
+	if (!hop->same_origin && (has_body || (!is_get && !is_head))) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"%s redirects (HTTP %u) the %s request to another "
+			"server, %s: not followed, only a GET without a body "
+			"is", from, status, method, to);
+		return FALSE;
+	}
+
+	is_safe = is_get || is_head ||
+		g_strcmp0(method, "OPTIONS") == 0 ||
+		g_strcmp0(method, "PROPFIND") == 0 ||
+		g_strcmp0(method, "TRACE") == 0;
+	as_get = status == SOUP_STATUS_SEE_OTHER ||
+		(status == SOUP_STATUS_FOUND && !is_safe) ||
+		(status == SOUP_STATUS_MOVED_PERMANENTLY &&
+		 g_strcmp0(method, "POST") == 0);
+	if (!as_get && !is_safe)
+		return TRUE;
+
+	hop->method = (as_get && !is_head) ? "GET" : method;
+	hop->keep_body = has_body && !as_get;
+	hop->uri = (GUri *)g_steal_pointer(&target);
+	return TRUE;
+}
+
+/*
+ * has_dot_segment:
+ * @path: an encoded path
+ *
+ * Returns: %TRUE if @path has a "." or ".." component, encoded or not,
+ *     so that a server may read it as another path than it looks like
+ */
+static gboolean
+has_dot_segment(const gchar *path)
+{
+	g_autofree gchar *decoded = NULL;
+	g_auto(GStrv) parts = NULL;
+	guint i;
+
+	decoded = g_uri_unescape_string(path, NULL);
+	if (decoded == NULL)
+		return TRUE;
+
+	parts = g_strsplit(decoded, "/", -1);
+	for (i = 0; parts[i] != NULL; i++) {
+		if (g_strcmp0(parts[i], ".") == 0 ||
+		    g_strcmp0(parts[i], "..") == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * gctl_http_client_hop_takes_token:
+ * @self: a #GctlHttpClient
+ * @forge_type: forge that owns the request
+ * @host: (nullable): the forge host the original request was for
+ * @uri: the target of a redirect
+ * @token: the token of the original request
+ *
+ * Asks lookup_token(), as for a request of its own, which token @uri
+ * gets.  Only the very same one counts: a redirect must not choose
+ * another credential.  The path is compared as text there, so a target
+ * that could mean another path than it says gets none.
+ *
+ * Returns: %TRUE if @token may be sent to @uri
+ */
+gboolean
+gctl_http_client_hop_takes_token(
+	GctlHttpClient *self,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	GUri           *uri,
+	const gchar    *token
+){
+	g_auto(TokenChoice) choice = { NULL, NULL, FALSE, FALSE };
+	g_autofree gchar *url = NULL;
+
+	if (has_dot_segment(g_uri_get_path(uri)))
+		return FALSE;
+
+	/* a token that cannot be used is no reason to stop: none is sent */
+	url = g_uri_to_string(uri);
+	return lookup_token(self, forge_type, host, url, &choice, NULL) &&
+	       g_strcmp0(choice.token, token) == 0;
+}
+
+/*
+ * without_foreign_user_info:
+ * @uri: the target of a redirect
+ * @origin: the address of the original request
+ * @keeps: whether the target may have the original request's credentials
+ *
+ * User info is a credential as well, libsoup answers a 401 with it.  So
+ * the target only keeps what the original request had, which is what a
+ * relative Location inherits.
+ *
+ * Returns: (transfer full): the address to send the request to
+ */
+static GUri *
+without_foreign_user_info(
+	GUri     *uri,
+	GUri     *origin,
+	gboolean  keeps
+){
+	if (g_uri_get_userinfo(uri) == NULL ||
+	    (keeps && same_origin(uri, origin) &&
+	     g_strcmp0(g_uri_get_userinfo(uri),
+	               g_uri_get_userinfo(origin)) == 0))
+		return g_uri_ref(uri);
+
+	return g_uri_build(g_uri_get_flags(uri), g_uri_get_scheme(uri),
+		NULL, g_uri_get_host(uri), g_uri_get_port(uri),
+		g_uri_get_path(uri), g_uri_get_query(uri), NULL);
+}
+
+/*
+ * new_message:
+ * @uri: the address
+ * @method: the HTTP method
+ * @body: (nullable): the JSON body
+ *
+ * Returns: (transfer full): a message without a token, whose redirects
+ *     libsoup leaves to gctl_http_client_send()
+ */
+static SoupMessage *
+new_message(
+	GUri        *uri,
+	const gchar *method,
+	const gchar *body
+){
+	g_autoptr(SoupMessage) msg = NULL;
+
+	msg = soup_message_new_from_uri(method, uri);
+	soup_message_add_flags(msg, SOUP_MESSAGE_NO_REDIRECT);
+	soup_message_headers_replace(
+		soup_message_get_request_headers(msg),
+		"Accept",
+		"application/json");
+
+	if (body != NULL && body[0] != '\0') {
+		g_autoptr(GBytes) bytes = NULL;
+
+		bytes = g_bytes_new(body, strlen(body));
+		soup_message_set_request_body_from_bytes(
+			msg, "application/json", bytes);
+	}
+
+	return (SoupMessage *)g_steal_pointer(&msg);
+}
+
+/*
+ * send_following:
+ * @self: a #GctlHttpClient
+ * @request: the request
+ * @forge_type: forge that owns the request
+ * @token: (nullable): the token of @request
+ * @out_status: (out): the status of the last answer
+ * @out_without_token: (out) (transfer full): the origin of the last
+ *     address if a redirect led to where @request's credentials do not
+ *     belong, else %NULL
+ * @error: (nullable): return location for a #GError
+ *
+ * Sends @request and follows the redirects.  Each hop is a new message,
+ * so it has only the headers put on it here.  Once a hop did not take
+ * the token, no later one gets it, also not the first server.
+ *
+ * Returns: (transfer full) (nullable): the body of the last answer
+ */
+static GBytes *
+send_following(
+	GctlHttpClient         *self,
+	const GctlHttpRequest  *request,
+	GctlForgeType           forge_type,
+	const gchar            *token,
+	SoupStatus             *out_status,
+	gchar                 **out_without_token,
+	GError                **error
+){
+	g_autoptr(GUri) first = NULL;
+	g_autoptr(GUri) current = NULL;
+	const gchar *method;
+	const gchar *body;
+	gboolean keeps;
+	guint n_redirects;
+
+	method = gctl_http_request_get_method(request);
+	body = gctl_http_request_get_body(request);
+	keeps = TRUE;
+	*out_without_token = NULL;
+
+	first = g_uri_parse(gctl_http_request_get_url(request),
+		SOUP_HTTP_URI_FLAGS, NULL);
+	if (first == NULL || g_uri_get_host(first) == NULL) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"Invalid HTTP request URL: %s",
+			gctl_http_request_get_url(request));
+		return NULL;
+	}
+	current = g_uri_ref(first);
+
+	for (n_redirects = 0; ; n_redirects++) {
+		g_autoptr(SoupMessage) msg = NULL;
+		g_autoptr(GBytes) response = NULL;
+		g_autoptr(GError) send_error = NULL;
+		g_autoptr(GUri) target = NULL;
+		g_autofree gchar *origin = NULL;
+		GctlHttpHop hop;
+
+		msg = new_message(current, method, body);
+		if (keeps)
+			apply_auth(msg, forge_type, token);
+		else
+			soup_message_add_flags(
+				msg, SOUP_MESSAGE_DO_NOT_USE_AUTH_CACHE);
+
+		response = soup_session_send_and_read(
+			self->session, msg, NULL, &send_error);
+		if (response == NULL) {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"HTTP request failed: %s",
+				send_error != NULL
+					? send_error->message : "unknown error");
+			return NULL;
+		}
+
+		*out_status = soup_message_get_status(msg);
+		if (!gctl_http_redirect_next(current, method,
+		        body != NULL && body[0] != '\0', *out_status,
+		        soup_message_headers_get_one(
+		            soup_message_get_response_headers(msg), "Location"),
+		        &hop, error))
+			return NULL;
+		target = hop.uri;
+		if (target == NULL) {
+			if (!keeps)
+				*out_without_token =
+					gctl_http_uri_origin(current);
+			return (GBytes *)g_steal_pointer(&response);
+		}
+
+		origin = gctl_http_uri_origin(target);
+		if (n_redirects >= GCTL_HTTP_MAX_REDIRECTS) {
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"too many redirects (more than %d), the last "
+				"one to %s", GCTL_HTTP_MAX_REDIRECTS, origin);
+			return NULL;
+		}
+
+		/* without a token there may still be user info */
+		keeps = keeps && (token != NULL
+			? gctl_http_client_hop_takes_token(self, forge_type,
+				gctl_http_request_get_host(request),
+				target, token)
+			: hop.same_origin);
+		method = hop.method;
+		if (!hop.keep_body)
+			body = NULL;
+		g_uri_unref(current);
+		current = without_foreign_user_info(target, first, keeps);
+
+		if (self->verbose)
+			g_printerr("[http] redirect (HTTP %u): %s %s, auth: %s\n",
+				*out_status, method, origin,
+				(keeps && token != NULL) ? "same token" : "none");
+	}
+}
+
 static void
 gctl_http_client_get_property(
 	GObject    *object,
@@ -531,6 +977,12 @@ gctl_http_client_new(GctlConfig *config)
  * read or has no API address to go to, and any token, also a forge-level
  * one, with whitespace or a control character inside it.
  *
+ * Redirects are followed, up to 20.  The token goes along only to an
+ * address that it belongs to, and does not come back after one that it
+ * does not.  A redirect from https to http, and one that leads any other
+ * request than a GET or HEAD without a body to another scheme, host or
+ * port, is %GCTL_ERROR_HTTP.
+ *
  * Returns: (transfer full) (nullable): a #GctlCommandResult
  */
 GctlCommandResult *
@@ -540,10 +992,9 @@ gctl_http_client_send(
 	GctlForgeType            forge_type,
 	GError                 **error
 ){
-	g_autoptr(SoupMessage) msg = NULL;
 	g_autoptr(GBytes) response = NULL;
 	g_autoptr(GTimer) timer = NULL;
-	g_autoptr(GError) local_error = NULL;
+	g_autofree gchar *without_token = NULL;
 	SoupStatus status;
 	const gchar *method;
 	const gchar *url;
@@ -596,50 +1047,32 @@ gctl_http_client_send(
 			0, "", "", (const gchar * const *)argv, 0.0);
 	}
 
-	msg = soup_message_new(method, url);
-	if (msg == NULL) {
-		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
-			"Invalid HTTP request URL: %s", url);
-		return NULL;
-	}
-
-	soup_message_headers_replace(
-		soup_message_get_request_headers(msg),
-		"Accept",
-		"application/json");
-
-	if (body != NULL && body[0] != '\0') {
-		GBytes *bytes;
-
-		bytes = g_bytes_new(body, strlen(body));
-		soup_message_set_request_body_from_bytes(
-			msg, "application/json", bytes);
-		g_bytes_unref(bytes);
-	}
-
 	if (choice.withheld)
 		note_withheld(forge_type, request);
-	apply_auth(msg, forge_type, choice.token);
 
 	timer = g_timer_new();
-	response = soup_session_send_and_read(
-		self->session, msg, NULL, &local_error);
+	response = send_following(self, request, forge_type, choice.token,
+		&status, &without_token, error);
 	g_timer_stop(timer);
-
-	if (response == NULL) {
-		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
-			"HTTP request failed: %s",
-			local_error != NULL ? local_error->message : "unknown error");
+	if (response == NULL)
 		return NULL;
-	}
 
-	status = soup_message_get_status(msg);
 	data = g_bytes_get_data(response, &len);
 	stdout_text = (data != NULL && len > 0)
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
 
-	if (choice.token == NULL && !choice.withheld &&
+	if (without_token != NULL &&
+	    (status == SOUP_STATUS_UNAUTHORIZED ||
+	     status == SOUP_STATUS_FORBIDDEN ||
+	     status == SOUP_STATUS_NOT_FOUND)) {
+		/* another setting of the token would not have helped */
+		exit_code = 1;
+		stderr_text = g_strdup_printf(
+			"%s\nnote: a redirect led to %s, and gitctl sends no "
+			"token there.",
+			stdout_text, without_token);
+	} else if (choice.token == NULL && !choice.withheld &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||
 	     status == SOUP_STATUS_FORBIDDEN ||
 	     status == SOUP_STATUS_NOT_FOUND)) {

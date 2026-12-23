@@ -37,6 +37,7 @@ typedef struct {
 	const gchar *refuse;		/* path suffix answered with a 403 */
 	GString *raw;			/* all requests: line, headers, body */
 	const gchar * const *env;	/* "NAME=value" for gitctl, or NULL */
+	gconstpointer redirect;		/* the RedirectRun of a redirect test */
 	gchar *out;
 	gchar *err;
 	gint status;
@@ -3159,6 +3160,388 @@ add_repo_list_tests(void)
 		fixture_teardown);
 }
 
+/* ── redirects (VENTURE #952) ─────────────────────────────────────── */
+
+/*
+ * The fake forge listens on two ports, which makes three servers:
+ *   @MAIN@   http://127.0.0.1:PORT, the forge that has the token
+ *   @OTHER@  http://127.0.0.1:PORT2, another port
+ *   @NAMED@  http://localhost:PORT, another host
+ * A request is logged as "SERVER METHOD PATH CREDENTIAL BODY", with the
+ * token header's value as CREDENTIAL and "-" for what is not there.
+ */
+typedef struct {
+	const gchar *at;		/* "SERVER PATH" that redirects */
+	guint status;
+	const gchar *location;
+} RedirectStep;
+
+typedef struct {
+	const gchar *name;
+	const gchar *args[10];
+	RedirectStep steps[3];
+	const gchar *requests;		/* TOKEN is the forge's own header */
+	gint status;
+	const gchar *err[3];		/* parts of stderr, with @OTHER@ */
+	guint end_status;		/* answer at .../end, 0 is a 200 */
+} RedirectCase;
+
+typedef struct {
+	const gchar *forge;
+	const gchar *env;
+	const gchar *header;		/* the header with the token */
+	const gchar *value;
+} RedirectForge;
+
+typedef struct {
+	const RedirectForge *forge;
+	const RedirectCase *c;
+} RedirectRun;
+
+/* in the target's user info and query, and in a request body */
+#define TARGET_SECRET "hunter2"
+#define BODY_SECRET "bodysecret"
+#define SECRET_BODY "{\"remote_password\":\"" BODY_SECRET "\"}"
+#define SECRET_TARGET(server) \
+	"http://bob:" TARGET_SECRET "@" server "/api/v1/end?sig=" TARGET_SECRET
+
+#define GET_START { "api", "GET", "/start", NULL }
+#define SEND_BODY(method) \
+	{ "--verbose", "api", method, "/start", "--body", SECRET_BODY, NULL }
+#define FROM_START(status, location) \
+	{ { "main /api/v1/start", status, location } }
+#define NOT_REPEATED(method) \
+	"main " method " /api/v1/start TOKEN " SECRET_BODY "\n", 1, \
+	{ "error: ", "to another server, @OTHER@: not followed", NULL }, 0
+
+static const RedirectForge redirect_forges[] = {
+	{ "github", "GITHUB_TOKEN=" SHARED, "Authorization",
+	  "Bearer " SHARED },
+	{ "gitlab", "GITLAB_TOKEN=" SHARED, "PRIVATE-TOKEN", SHARED },
+	{ "forgejo", "FORGEJO_TOKEN=" SHARED, "Authorization",
+	  "token " SHARED },
+	{ "gitea", "GITEA_TOKEN=" SHARED, "Authorization", "token " SHARED }
+};
+
+/* which hop gets the token; for each forge */
+static const RedirectCase redirect_token_cases[] = {
+	{ "other-port", GET_START, FROM_START(302, "@OTHER@/api/v1/end"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "other GET /api/v1/end - -\n", 0, { NULL }, 0 },
+	{ "other-host", GET_START, FROM_START(302, "@NAMED@/api/v1/end"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "named GET /api/v1/end - -\n", 0, { NULL }, 0 },
+	/* a renamed repository: the token goes along */
+	{ "same-address", GET_START, FROM_START(301, "@MAIN@/api/v1/end"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+	{ "same-address-relative", GET_START,
+	  FROM_START(307, "/api/v1/end?page=2"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+	/* one gateway, two forges */
+	{ "other-api-path", GET_START, FROM_START(302, "/b/api/v1/end"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /b/api/v1/end - -\n", 0, { NULL }, 0 },
+	/* below the API path as text only: libsoup resolves the dots */
+	{ "other-api-path-encoded-dots", GET_START,
+	  FROM_START(302, "/api/v1/%2e%2e/%2e%2e/b/end"),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /b/end - -\n", 0, { NULL }, 0 },
+	/* once gone, the token does not come back */
+	{ "chain-back", GET_START,
+	  { { "main /api/v1/start", 302, "@OTHER@/api/v1/middle" },
+	    { "other /api/v1/middle", 302, "@MAIN@/api/v1/end" } },
+	  "main GET /api/v1/start TOKEN -\n"
+	  "other GET /api/v1/middle - -\n"
+	  "main GET /api/v1/end - -\n", 0, { NULL }, 0 },
+	{ "chain-back-same-origin", GET_START,
+	  { { "main /api/v1/start", 302, "/b/middle" },
+	    { "main /b/middle", 302, "/api/v1/end" } },
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /b/middle - -\n"
+	  "main GET /api/v1/end - -\n", 0, { NULL }, 0 }
+};
+
+/* the rest does not depend on the forge */
+static const RedirectCase redirect_cases[] = {
+	/* a request with a body, or a write, stays with its server */
+	{ "post-307", SEND_BODY("POST"),
+	  FROM_START(307, "@OTHER@/api/v1/end"), NOT_REPEATED("POST") },
+	{ "post-308", SEND_BODY("POST"),
+	  FROM_START(308, "@OTHER@/api/v1/end"), NOT_REPEATED("POST") },
+	{ "post-302", SEND_BODY("POST"),
+	  FROM_START(302, "@OTHER@/api/v1/end"), NOT_REPEATED("POST") },
+	{ "post-303", SEND_BODY("POST"),
+	  FROM_START(303, "@OTHER@/api/v1/end"), NOT_REPEATED("POST") },
+	{ "put-307", SEND_BODY("PUT"),
+	  FROM_START(307, "@OTHER@/api/v1/end"), NOT_REPEATED("PUT") },
+	{ "get-with-body-302", SEND_BODY("GET"),
+	  FROM_START(302, "@OTHER@/api/v1/end"), NOT_REPEATED("GET") },
+	{ "get-with-body-307", SEND_BODY("GET"),
+	  FROM_START(307, "@OTHER@/api/v1/end"), NOT_REPEATED("GET") },
+	{ "delete-307", { "api", "DELETE", "/start", NULL },
+	  FROM_START(307, "@OTHER@/api/v1/end"),
+	  "main DELETE /api/v1/start TOKEN -\n", 1,
+	  { "error: ", "@OTHER@: not followed", NULL }, 0 },
+	{ "webhook-307",
+	  { "--verbose", "webhook", "create", "--url", "https://x.test/hook",
+	    "--secret", BODY_SECRET, NULL },
+	  { { "main /api/v1/repos/lightsite/journeys/hooks", 307,
+	      "@OTHER@/api/v1/end" } },
+	  NULL, 1, { "@OTHER@: not followed", NULL }, 0 },
+	/* on its own server a POST still becomes a GET */
+	{ "post-303-same-address", SEND_BODY("POST"),
+	  FROM_START(303, "/api/v1/end"),
+	  "main POST /api/v1/start TOKEN " SECRET_BODY "\n"
+	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+
+	/* 20 redirects, and then an error */
+	{ "loop", GET_START, FROM_START(302, "/api/v1/start?s=" TARGET_SECRET),
+	  NULL, 1, { "oo many redirects", NULL }, 0 },
+	{ "loop-two-servers", GET_START,
+	  { { "main /api/v1/start", 302, "@OTHER@/api/v1/start" },
+	    { "other /api/v1/start", 302, "@MAIN@/api/v1/start" } },
+	  NULL, 1, { "oo many redirects", NULL }, 0 },
+
+	/* nothing of the target but its origin is printed */
+	{ "target-secrets", { "--verbose", "api", "GET", "/start", NULL },
+	  FROM_START(302, SECRET_TARGET("@OTHERHOST@")),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "other GET /api/v1/end - -\n", 0,
+	  { "[http] redirect (HTTP 302): GET @OTHER@, auth: none\n", NULL },
+	  0 },
+	/* and the user info is not used as another credential */
+	{ "target-secrets-401", { "--verbose", "api", "GET", "/start", NULL },
+	  FROM_START(302, SECRET_TARGET("@OTHERHOST@")),
+	  "main GET /api/v1/start TOKEN -\n"
+	  "other GET /api/v1/end - -\n", 1,
+	  { "note: a redirect led to @OTHER@, and gitctl sends no token there",
+	    NULL }, 401 },
+	{ "target-secrets-post", SEND_BODY("POST"),
+	  FROM_START(307, SECRET_TARGET("@OTHERHOST@")),
+	  NOT_REPEATED("POST") },
+	{ "target-secrets-no-server",
+	  { "--verbose", "api", "GET", "/start", NULL },
+	  FROM_START(302, SECRET_TARGET("127.0.0.1:1")),
+	  "main GET /api/v1/start TOKEN -\n", 1,
+	  { "HTTP request failed: ", NULL }, 0 },
+	{ "target-other-scheme", GET_START,
+	  FROM_START(302, "ftp://bob:" TARGET_SECRET "@ftp.test/?s="
+	             TARGET_SECRET),
+	  "main GET /api/v1/start TOKEN -\n", 1,
+	  { "@MAIN@ redirects (HTTP 302) to something that is not a usable",
+	    NULL }, 0 },
+	{ "target-bad-port", GET_START,
+	  FROM_START(302, "http://bob:" TARGET_SECRET "@127.0.0.1:x/"),
+	  "main GET /api/v1/start TOKEN -\n", 1,
+	  { "to something that is not a usable", NULL }, 0 },
+	{ "target-host-escape", GET_START,
+	  FROM_START(302, "http://a%1b]0;" TARGET_SECRET "/"),
+	  "main GET /api/v1/start TOKEN -\n", 1,
+	  { "to something that is not a usable", NULL }, 0 }
+};
+
+static RedirectRun token_runs[G_N_ELEMENTS(redirect_forges)]
+                             [G_N_ELEMENTS(redirect_token_cases)];
+static RedirectRun redirect_runs[G_N_ELEMENTS(redirect_cases)];
+
+/* @text with the servers of @fx, and the token as @forge sends it */
+static gchar *
+redirect_text(Fixture *fx, const RedirectForge *forge, const gchar *text)
+{
+	g_autoptr(GString) out = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *at_main = NULL;
+	g_autofree gchar *at_other = NULL;
+	g_autofree gchar *at_named = NULL;
+
+	other = g_strdup_printf("127.0.0.1:%u", fx->list_ports[LIST_OTHER]);
+	at_main = g_strdup_printf("http://127.0.0.1:%u",
+		fx->list_ports[LIST_MAIN]);
+	at_other = g_strconcat("http://", other, NULL);
+	at_named = g_strdup_printf("http://localhost:%u",
+		fx->list_ports[LIST_MAIN]);
+
+	out = g_string_new(text);
+	g_string_replace(out, "@MAIN@", at_main, 0);
+	g_string_replace(out, "@OTHER@", at_other, 0);
+	g_string_replace(out, "@OTHERHOST@", other, 0);
+	g_string_replace(out, "@NAMED@", at_named, 0);
+	g_string_replace(out, "TOKEN", forge->value, 0);
+	return g_string_free((GString *)g_steal_pointer(&out), FALSE);
+}
+
+static void
+redirect_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *raw_path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	Fixture *fx = user_data;
+	const RedirectRun *run = fx->redirect;
+	SoupMessageHeaders *headers;
+	SoupMessageBody *body;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *at = NULL;
+	const gchar *host;
+	const gchar *name;
+	const gchar *token;
+	guint status;
+	gsize i;
+
+	path = g_uri_unescape_string(raw_path, NULL);
+	headers = soup_server_message_get_request_headers(msg);
+	host = soup_message_headers_get_one(headers, "Host");
+	other = g_strdup_printf("127.0.0.1:%u", fx->list_ports[LIST_OTHER]);
+	name = g_str_has_prefix(host, "localhost:") ? "named"
+	     : g_strcmp0(host, other) == 0 ? "other" : "main";
+
+	/* neither header may carry anything the case does not expect */
+	token = soup_message_headers_get_one(headers, run->forge->header);
+	if (token == NULL)
+		token = soup_message_headers_get_one(headers, "Authorization");
+	if (token == NULL)
+		token = soup_message_headers_get_one(headers, "PRIVATE-TOKEN");
+	body = soup_server_message_get_request_body(msg);
+	g_string_append_printf(fx->requests, "%s %s %s %s %.*s\n", name,
+		soup_server_message_get_method(msg), path,
+		token != NULL ? token : "-",
+		body->length > 0 ? (int)body->length : 1,
+		body->length > 0 ? body->data : "-");
+
+	status = SOUP_STATUS_OK;
+	if (g_str_has_suffix(path, "/end") && run->c->end_status != 0)
+		status = run->c->end_status;
+	if (status == SOUP_STATUS_UNAUTHORIZED)
+		soup_message_headers_replace(
+			soup_server_message_get_response_headers(msg),
+			"WWW-Authenticate", "Basic realm=\"fake\"");
+
+	at = g_strconcat(name, " ", path, NULL);
+	for (i = 0; i < G_N_ELEMENTS(run->c->steps); i++) {
+		g_autofree gchar *location = NULL;
+
+		if (g_strcmp0(run->c->steps[i].at, at) != 0)
+			continue;
+		status = run->c->steps[i].status;
+		location = redirect_text(fx, run->forge,
+			run->c->steps[i].location);
+		soup_message_headers_replace(
+			soup_server_message_get_response_headers(msg),
+			"Location", location);
+	}
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_STATIC, "[]", 2);
+}
+
+static void
+redirect_setup(Fixture *fx, gconstpointer data)
+{
+	const RedirectRun *run = data;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) err = NULL;
+
+	fixture_setup(fx, run->forge->forge);
+	fx->redirect = run;
+	fx->list_ports[LIST_MAIN] = add_list_port(fx);
+	fx->list_ports[LIST_OTHER] = add_list_port(fx);
+	soup_server_remove_handler(fx->server, NULL);
+	soup_server_add_handler(fx->server, NULL, redirect_handle, fx, NULL);
+
+	yaml = g_strdup_printf(
+		"forges:\n  %s:\n    hosts: [git.fake.test]\n"
+		"    ssh_host: fake-ssh-alias\n"
+		"    api_url: http://127.0.0.1:%u/api/v1\n",
+		run->forge->forge, fx->list_ports[LIST_MAIN]);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, &err));
+	g_assert_no_error(err);
+}
+
+static void
+test_redirect(Fixture *fx, gconstpointer data)
+{
+	const RedirectRun *run = data;
+	const gchar *env[] = { run->forge->env, NULL };
+	const gchar *secrets[] = { SHARED, TARGET_SECRET, BODY_SECRET, NULL };
+	guint i;
+
+	fx->env = env;
+	run_gitctl_without_token(fx, run->c->args);
+	fx->env = NULL;
+
+	if (run->c->requests != NULL) {
+		g_autofree gchar *want = NULL;
+
+		want = redirect_text(fx, run->forge, run->c->requests);
+		g_assert_cmpstr(fx->requests->str, ==, want);
+	} else {
+		g_auto(GStrv) lines = NULL;
+
+		/* a loop: the first request and 20 redirects; else only one */
+		lines = g_strsplit(fx->requests->str, "\n", -1);
+		g_assert_cmpuint(g_strv_length(lines) - 1, ==,
+			g_str_has_prefix(run->c->name, "loop") ? 21 : 1);
+	}
+	g_assert_cmpint(fx->status, ==, run->c->status);
+
+	for (i = 0; run->c->err[i] != NULL; i++) {
+		g_autofree gchar *part = NULL;
+
+		part = redirect_text(fx, run->forge, run->c->err[i]);
+		if (strstr(fx->err, part) == NULL)
+			g_error("not in stderr: %s\n%s", part, fx->err);
+	}
+	for (i = 0; secrets[i] != NULL; i++) {
+		if (strstr(fx->err, secrets[i]) != NULL ||
+		    strstr(fx->out, secrets[i]) != NULL)
+			g_error("%s was printed:\n%s\n%s", secrets[i],
+				fx->out, fx->err);
+	}
+}
+
+static void
+add_redirect_tests(void)
+{
+	gsize f;
+	gsize i;
+
+	for (f = 0; f < G_N_ELEMENTS(redirect_forges); f++) {
+		for (i = 0; i < G_N_ELEMENTS(redirect_token_cases); i++) {
+			g_autofree gchar *path = NULL;
+
+			token_runs[f][i].forge = &redirect_forges[f];
+			token_runs[f][i].c = &redirect_token_cases[i];
+			path = g_strconcat("/cli/redirect/",
+				redirect_forges[f].forge, "/",
+				redirect_token_cases[i].name, NULL);
+			g_test_add(path, Fixture, &token_runs[f][i],
+				redirect_setup, test_redirect,
+				fixture_teardown);
+		}
+	}
+	/* GitLab: its header is the one that libsoup does not know */
+	for (i = 0; i < G_N_ELEMENTS(redirect_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		redirect_runs[i].forge = &redirect_forges[
+			g_strcmp0(redirect_cases[i].name, "webhook-307") == 0
+			? 2 : 1];
+		redirect_runs[i].c = &redirect_cases[i];
+		path = g_strconcat("/cli/redirect/",
+			redirect_cases[i].name, NULL);
+		g_test_add(path, Fixture, &redirect_runs[i],
+			redirect_setup, test_redirect, fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -3230,6 +3613,7 @@ main(
 	add_namespace_tests("/cli/repo-migrate/", repo_migrate_cases,
 		G_N_ELEMENTS(repo_migrate_cases));
 	add_repo_list_tests();
+	add_redirect_tests();
 
 	return g_test_run();
 }

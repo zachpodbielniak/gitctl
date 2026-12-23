@@ -173,6 +173,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - =--dry-run= and =--verbose= print an =auth:= line naming where the token came from (=host entry token=, =forge config token=, an environment variable name, or =none=). The value is never printed.
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
+- Redirects are followed one by one, up to 20, and the token is chosen again for each; see "Redirects" under "API credentials".
 - HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
 
 * Executor
@@ -374,6 +375,47 @@ host's own entry, else the forge's variable (=GITHUB_TOKEN=,
 =token= / =token_file= and the =GITCTL_*_TOKEN= variables are not used
 there.  The tokens of all hosts involved are checked before the first
 request.
+
+*** Redirects
+A redirect does not take a credential to another server.  Every hop is
+asked the question above again, with its own address: it gets the token
+of the original request if that token belongs there, else none, and never
+a different one.  Once a hop got none, no later hop gets it either, also
+not one back on the first server.  User info in a redirect target is not
+used.
+
+| Redirect to                                          | What happens              |
+|------------------------------------------------------+---------------------------|
+| an address of the token (a renamed repository)       | followed with the token   |
+| the same server outside the API path                 | followed without a token  |
+| another server: a GET without a body                 | followed without a token  |
+| another server: anything else                        | error, nothing sent there |
+| http, from https                                     | error, nothing sent there |
+
+"Another server" is another scheme, host or port.  "Anything else" is a
+request with a body, which may hold a secret such
+as the password of a mirror or the secret of a webhook, and every POST,
+PUT, PATCH and DELETE.  If a forge has moved, set =api_url= to the new
+address.  A step from http to https on the same host is another scheme:
+write =https= in the =api_url=.  A GET that is redirected there gets the
+token only if the https address is one of the token's own, for example
+the one derived from the =default_host=.
+
+An error, and the =[http] redirect= line of =--verbose=, names the scheme,
+host and port of the target only.  User info, path and query are not
+printed, since a storage host's address carries a signature there.  After
+20 redirects the request ends with an error.
+
+#+begin_example
+error: failed to execute API command: https://git.example.com:443 redirects (HTTP 307) the POST request to another server, https://git.other.example:443: not followed, only a GET without a body is
+#+end_example
+
+gitctl follows redirects itself (=SOUP_MESSAGE_NO_REDIRECT=).  libsoup
+removes =Authorization= when the scheme, host or port changes, but not
+=PRIVATE-TOKEN=, and it knows nothing of the API path.  Which method
+follows on the same server is as in libsoup: 303, 302 after a write and
+301 after a POST become a GET without the body; 307, 308 and other 301
+answers to a write are not followed.
 
 *** Withheld tokens
 When a forge-level token exists but the request does not take it, the
