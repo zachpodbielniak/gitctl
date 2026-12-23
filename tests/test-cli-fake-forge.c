@@ -6363,9 +6363,18 @@ test_big_answer(Fixture *fx, gconstpointer data)
 	const BigCase *c = data;
 	const gchar *args[] = { "api", "GET", "/big", NULL };
 	g_autoptr(GString) body = NULL;
+	gsize size;
+
+	/*
+	 * g_convert_with_fallback() is slow at every character, not slower
+	 * with each: 8 MB take it 55 s, too near to the limit to tell.
+	 */
+	size = BIG_SIZE;
+	if (g_str_has_prefix(c->name, "ascii/"))
+		size *= 4;
 
 	body = g_string_new(c->head);
-	while (body->len < BIG_SIZE)
+	while (body->len < size)
 		g_string_append(body, c->unit);
 	fx->refuse = "/big";
 	fx->refuse_status = c->status;
