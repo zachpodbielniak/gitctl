@@ -236,8 +236,9 @@ compare without regard to case.
 A forge's =ssh_host= identifies that forge as well, so it does not have
 to be repeated under =hosts=.  A host listed under =hosts= wins over an
 =ssh_host= of another forge.  An ssh alias is never an HTTPS endpoint:
-when the remote host is the forge's =ssh_host=, with or without
-=--forge=, requests go to =default_host= (its =api_url= and token).
+when the remote host is the forge's =ssh_host= (in any letter case), with
+or without =--forge=, requests go to =default_host= (its =api_url= and
+token).
 This is the usual self-hosted layout:
 
 #+begin_src yaml
@@ -285,8 +286,9 @@ The token of a request is chosen in this order:
    for, under the forge that is used.  =token= wins over =token_file=,
    as at forge level.  It is sent to the entry's =api_url=, or without
    one to the address derived from its =host=; for the configured
-   =default_host= and its =ssh_host= also to the forge-level =api_url=.
-   The =ssh_host= uses the entry of the configured =default_host=.
+   =default_host= also to the forge-level =api_url=.  The =ssh_host= uses
+   the entry of the configured =default_host=, unless its own entry has a
+   token: then it is another host, and its token is its own.
    Another entry's token is never used, even one with the same address.
 2. The forge-level credential: =forges.<name>.token=, then
    =token_file=, then the forge's environment variables
@@ -325,7 +327,8 @@ the contents, and no request is sent.  =--dry-run= reports the same
 error.
 
 The same happens when the entry has no =api_url= while the forge has
-one, unless it is the configured =default_host= or its =ssh_host=.  The
+one, unless it is the configured =default_host=.  An =ssh_host= entry with
+a token of its own is no exception.  The
 forge-level =api_url= is the =default_host='s server, and requests for
 the other hosts without an =api_url= go there too, so the host's own
 token would reach the wrong server.  Set =api_url= on that entry:

@@ -1090,6 +1090,11 @@ static const PrCheckoutCase pr_checkout_cases[] = {
 	{ "other-repo-no-remote", NULL, NULL,
 	  { "-n", "-f", "forgejo", "-R", "x/y", "pr", "checkout", "5", NULL },
 	  "'https://git.fake.test/x/y.git' 'pull/5/head:pr-5'" },
+	/* hostnames have no case: this is still the ssh_host */
+	{ "same-repo-host-case", NULL,
+	  "git@Fake-SSH-Alias:lightsite/journeys.git",
+	  { "-n", "-R", "lightsite/journeys", "pr", "checkout", "5", NULL },
+	  "'origin' 'pull/5/head:pr-5'" },
 	/* the same repository: keep the remote, with its port and user */
 	{ "same-repo", NULL, ALIAS_REMOTE,
 	  { "-n", "-R", "lightsite/journeys", "pr", "checkout", "5", NULL },
@@ -1958,6 +1963,11 @@ static const CredentialCase shared_token_cases[] = {
 	  "forges:\n  github:\n    hosts: [ghe.fake.test, github.com]\n",
 	  { "GITHUB_TOKEN=" SHARED, NULL },
 	  DRY_SENT("https://ghe.fake.test/acme/tools.git", "GITHUB_TOKEN") },
+	{ "github-host-case",
+	  "forges:\n  github:\n    hosts: [ghe.fake.test, github.com]\n",
+	  { "GITHUB_TOKEN=" SHARED, NULL },
+	  "https://GitHub.com/acme/tools.git", DRY, "", { NULL }, FALSE,
+	  { "[dry-run] GET https://api.github.com/version", NULL }, 0 },
 	{ "gitlab-second-host",
 	  "forges:\n  gitlab:\n    hosts: [one.fake.test, gitlab.com]\n",
 	  GITLAB_ENV, DRY_WITHHELD("https://gitlab.com/acme/tools.git") },
@@ -2202,6 +2212,17 @@ static const CredentialCase mirror_token_cases[] = {
 #define SENT_SHARED \
 	"GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL }, \
 	TRUE, { NULL }, 0
+/* git.fake.test is the default host, and git-ssh its ssh_host */
+#define ALIAS_ENTRY(entry) \
+	"forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n" \
+	"      - { host: git-ssh, " entry " }\n" \
+	"    default_host: git.fake.test\n    ssh_host: git-ssh\n" \
+	"    api_url: \"@API@\"\n"
+#define ALIAS_REFUSED \
+	NOTHING_SENT("error: ", "Set api_url on the entry of 'git-ssh'")
+#define CREATE_TO_ALIAS(host) \
+	GIT_REMOTE, { "repo", "create", "acme/tools", \
+	"--mirror-to=https://" host "/dst/copy.git", NULL }
 #define ALSO_GITEA(host) "  gitea:\n    hosts: [" host "]\n"
 
 /* one record per forge and host, and what may leave it */
@@ -2267,6 +2288,57 @@ static const CredentialCase host_record_cases[] = {
 	{ "no-token-no-api-url",
 	  TWO_HOSTS "    api_url: \"@API@\"\n", FORGEJO_ENV,
 	  SECOND_REMOTE, GET_VERSION, SENT_SHARED },
+
+	/*
+	 * An ssh_host with a token of its own is another host.  A remote
+	 * on it still means the default host, in any letter case.
+	 */
+	{ "alias-own-token-remote", ALIAS_ENTRY("token: " OWN), FORGEJO_ENV,
+	  "git@git-ssh:acme/tools.git", GET_VERSION, SENT_SHARED },
+	{ "alias-own-token-remote-case", ALIAS_ENTRY("token: " OWN),
+	  FORGEJO_ENV, "git@Git-SSH:acme/tools.git", GET_VERSION,
+	  SENT_SHARED },
+	{ "alias-own-token-forced-remote-case", ALIAS_ENTRY("token: " OWN),
+	  FORGEJO_ENV, "git@Git-SSH:acme/tools.git", FORCED_VERSION,
+	  SENT_SHARED },
+	{ "alias-own-token-remote-case-dry-run",
+	  ALIAS_ENTRY("token: " OWN), FORGEJO_ENV,
+	  "git@Git-SSH:acme/tools.git",
+	  { "-n", "--verbose", "repo", "get", NULL }, "", { NULL }, FALSE,
+	  { "/api/v1/repos/acme/tools", "auth: FORGEJO_TOKEN", NULL }, 0 },
+	{ "alias-own-token-mirror-to", ALIAS_ENTRY("token: " OWN),
+	  FORGEJO_ENV, CREATE_TO_ALIAS("git-ssh"), ALIAS_REFUSED },
+	{ "alias-own-token-mirror-to-case", ALIAS_ENTRY("token: " OWN),
+	  FORGEJO_ENV, CREATE_TO_ALIAS("Git-SSH"), ALIAS_REFUSED },
+	{ "alias-own-token-file-mirror-to",
+	  ALIAS_ENTRY("token_file: \"@DIR@/good\""), FORGEJO_ENV,
+	  CREATE_TO_ALIAS("git-ssh"), ALIAS_REFUSED },
+	{ "alias-own-token-override", ALIAS_ENTRY("token: " OWN),
+	  { "GITCTL_HOST_FORGEJO=git-ssh", NULL },
+	  "git@git-ssh:acme/tools.git", GET_VERSION, ALIAS_REFUSED },
+	{ "alias-own-api-url",
+	  ALIAS_ENTRY("api_url: \"@GW@/b/api/v1\", token: " OWN), { NULL },
+	  CREATE_TO_ALIAS("git-ssh"),
+	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /b/api/v1/orgs/dst/repos\n"
+	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
+	  { "Authorization: token " OWN "\n", PASSWORD(OWN), NULL }, FALSE,
+	  { NULL }, 0 },
+	{ "alias-is-default-host",
+	  DEFAULT_ENTRY("token: " OWN)
+	  "    default_host: git.fake.test\n    ssh_host: Git.fake.test\n",
+	  FORGEJO_ENV, "git@git.fake.test:acme/tools.git", GET_VERSION,
+	  SENT_OWN("/api/v1", "") },
+	/* neither name is listed under hosts */
+	{ "unlisted-alias-case",
+	  "forges:\n  forgejo:\n    default_host: git.fake.test\n"
+	  "    ssh_host: git-ssh\n    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  "git@Git-SSH:acme/tools.git", GET_VERSION, SENT_SHARED },
+	{ "unlisted-default-host-case",
+	  "forges:\n  forgejo:\n    default_host: git.fake.test\n"
+	  "    ssh_host: git-ssh\n    api_url: \"@API@\"\n", FORGEJO_ENV,
+	  "https://Git.fake.test/acme/tools.git", FORCED_VERSION,
+	  SENT_SHARED },
 
 	/* two hosts behind one gateway, and at the very same address */
 	{ "gateway-other-token",

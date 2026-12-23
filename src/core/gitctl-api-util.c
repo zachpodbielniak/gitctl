@@ -763,7 +763,7 @@ gctl_api_default_base(
 	switch (forge_type) {
 	case GCTL_FORGE_TYPE_GITHUB:
 		if (host == NULL || host[0] == '\0' ||
-		    g_strcmp0(host, "github.com") == 0)
+		    g_ascii_strcasecmp(host, "github.com") == 0)
 			return g_strdup("https://api.github.com");
 		return g_strdup_printf("https://%s/api/v3", host);
 

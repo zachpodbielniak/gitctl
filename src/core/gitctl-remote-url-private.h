@@ -23,6 +23,23 @@
 #include "gitctl-error.h"
 
 /*
+ * gctl_same_host:
+ * @a: (nullable): a hostname
+ * @b: (nullable): a hostname
+ *
+ * Hostnames have no case.
+ *
+ * Returns: %TRUE if both are set and name the same host
+ */
+static inline gboolean
+gctl_same_host(
+	const gchar *a,
+	const gchar *b
+){
+	return a != NULL && b != NULL && g_ascii_strcasecmp(a, b) == 0;
+}
+
+/*
  * gctl_strip_git_suffix:
  * @name: (nullable): a repository name that may end in ".git"
  *

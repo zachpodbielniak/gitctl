@@ -535,8 +535,10 @@ gctl_context_resolver_resolve(
 					((host_forge == forge_type ||
 					  gctl_config_has_host(self->config,
 						forge_type, host)) &&
-					 g_strcmp0(host, gctl_config_get_ssh_host(
-						self->config, forge_type)) != 0);
+					 !gctl_same_host(host,
+						gctl_config_get_ssh_host(
+							self->config,
+							forge_type)));
 			}
 
 			default_host = gctl_config_get_default_host(
@@ -600,7 +602,7 @@ gctl_context_resolver_resolve(
 				default_host = gctl_config_get_default_host(
 					self->config, forge_type);
 				if (default_host != NULL &&
-				    g_strcmp0(host, ssh_host) == 0)
+				    gctl_same_host(host, ssh_host))
 				{
 					g_free(host);
 					host = g_strdup(default_host);

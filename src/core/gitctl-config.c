@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-remote-url-private.h"
 
 #include <gio/gio.h>
 #include <string.h>
@@ -870,8 +871,8 @@ gctl_config_get_forge_for_host(
 	 */
 	for (i = 0; i < G_N_ELEMENTS(forge_types); i++) {
 		ft = forge_types[i];
-		if (g_strcmp0(hostname, (const gchar *)g_hash_table_lookup(
-		        self->ssh_hosts, forge_type_key(ft))) == 0)
+		if (gctl_same_host(hostname, (const gchar *)g_hash_table_lookup(
+		        self->ssh_hosts, forge_type_key(ft))))
 			return ft;
 	}
 
@@ -1012,8 +1013,9 @@ gctl_config_get_api_url_for_host(
 	    gctl_config_get_forge_for_host(self, host) == forge_type)
 		return forge_api_url;
 
-	if (g_strcmp0(host, gctl_config_get_default_host(self, forge_type)) == 0 ||
-	    g_strcmp0(host, gctl_config_get_ssh_host(self, forge_type)) == 0)
+	if (gctl_same_host(host,
+	        gctl_config_get_default_host(self, forge_type)) ||
+	    gctl_same_host(host, gctl_config_get_ssh_host(self, forge_type)))
 		return forge_api_url;
 
 	return NULL;
@@ -1385,11 +1387,13 @@ entry_token(
 /*
  * entry_is_configured_default:
  * @self: a #GctlConfig
- * @entry: a host entry
+ * @entry: a host entry with a token of its own
  *
  * Whether the forge-level `api_url` is @entry's own address too.  It is
- * the configured default_host's and its ssh_host alias's.  A
- * GITCTL_HOST_* override does not move it to another server.
+ * only the configured default_host's.  An ssh_host alias uses that
+ * host's entry (see credential_host()); one with a token of its own is
+ * another host.  A GITCTL_HOST_* override does not move the address to
+ * another server.
  *
  * Returns: %TRUE if so
  */
@@ -1398,19 +1402,9 @@ entry_is_configured_default(
 	GctlConfig      *self,
 	const HostEntry *entry
 ){
-	const gchar *key;
-	const gchar *default_host;
-	const gchar *alias;
-
-	key = forge_type_key(entry->forge);
-	default_host = (const gchar *)g_hash_table_lookup(
-		self->default_hosts, key);
-	alias = (const gchar *)g_hash_table_lookup(self->ssh_hosts, key);
-
-	return (default_host != NULL &&
-	        g_ascii_strcasecmp(entry->name, default_host) == 0) ||
-	       (alias != NULL &&
-	        g_ascii_strcasecmp(entry->name, alias) == 0);
+	return gctl_same_host(entry->name,
+		(const gchar *)g_hash_table_lookup(
+			self->default_hosts, forge_type_key(entry->forge)));
 }
 
 /*
@@ -1421,8 +1415,8 @@ entry_is_configured_default(
  *
  * Whether @entry's own token may go to @want: at or below its own
  * `api_url`, or without one the address of its name.  The configured
- * default host also has the forge-level `api_url` and its ssh_host
- * alias's address.
+ * default host also has the forge-level `api_url`, and the address of
+ * its ssh_host alias unless the alias has a token of its own.
  *
  * Returns: %TRUE if so
  */
@@ -1467,9 +1461,9 @@ entry_serves(
  * @error: (nullable): return location for a #GError
  *
  * Returns the `token` (or the contents of `token_file`) of the
- * `forges.<forge>.hosts` entry for @host.  An `ssh_host` uses the entry
- * of the configured `default_host`.  An entry for @host under another
- * forge does not count.
+ * `forges.<forge>.hosts` entry for @host.  An `ssh_host` whose own entry
+ * has no token uses the entry of the configured `default_host`.  An
+ * entry for @host under another forge does not count.
  *
  * %NULL without @error means that the host has no token of its own.
  * %NULL with @error means that it has one which cannot be used; no
@@ -1513,9 +1507,10 @@ gctl_config_get_host_token(
  * entry whose own address covers @url.
  *
  * The forge-level `api_url` is the address of the configured
- * `default_host` and its `ssh_host`.  Another host with a token of its
- * own, but no `api_url`, would have its token sent there, so that is an
- * error.
+ * `default_host`.  Another host with a token of its own, but no
+ * `api_url`, would have its token sent there, so that is an error.  The
+ * `ssh_host` is such a host if its own entry has a token; else it uses
+ * the entry of the `default_host`.
  *
  * %NULL without @error means that the host has no token for @url.
  * %NULL with @error means that it has one which cannot be used; the

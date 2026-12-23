@@ -458,8 +458,8 @@ remote_is_context_repo(
 		return FALSE;
 
 	if (g_ascii_strcasecmp(remote_host, host) != 0 &&
-	    (g_strcmp0(remote_host,
-	               gctl_config_get_ssh_host(config, ft)) != 0 ||
+	    (!gctl_same_host(remote_host,
+	                     gctl_config_get_ssh_host(config, ft)) ||
 	     g_strcmp0(host, gctl_config_get_default_host(config, ft)) != 0))
 		return FALSE;
 
