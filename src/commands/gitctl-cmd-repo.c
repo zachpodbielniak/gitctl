@@ -772,7 +772,7 @@ setup_mirror_to(
 
 	{
 		g_autofree gchar *body = NULL;
-		g_autofree gchar *endpoint = NULL;
+		g_autoptr(GHashTable) mirror_params = NULL;
 		g_autoptr(GError) mirror_err = NULL;
 		g_autoptr(GctlCommandResult) mirror_result = NULL;
 		const gchar *mirror_username;
@@ -824,40 +824,30 @@ setup_mirror_to(
 			return;
 		}
 
-		/* Build the push mirror API endpoint for the source repo */
+		if (gctl_forge_context_get_owner(source_context) == NULL ||
+		    gctl_forge_context_get_repo_name(source_context) == NULL)
 		{
-			const gchar *src_owner;
-			const gchar *src_repo;
-
-			src_owner = gctl_forge_context_get_owner(source_context);
-			src_repo = gctl_forge_context_get_repo_name(source_context);
-
-			/*
-			 * If owner is unknown (no git remote and no --repo),
-			 * try GITCTL_USER env var.
-			 */
-			if (src_owner == NULL || *src_owner == '\0')
-				src_owner = g_getenv("GITCTL_USER");
-
-			if (src_owner == NULL || *src_owner == '\0' ||
-			    src_repo == NULL || *src_repo == '\0')
-			{
-				g_printerr("warning: cannot determine owner/repo for "
-				           "push mirror. Set GITCTL_USER or use "
-				           "--repo owner/repo\n");
-				return;
-			}
-
-			endpoint = g_strdup_printf("/repos/%s/%s/push_mirrors",
-			                           src_owner, src_repo);
+			g_printerr("warning: cannot determine owner/repo for "
+			           "push mirror, skipping mirror to %s\n",
+			           mirror_url);
+			return;
 		}
 
 		if (verbose)
-			g_printerr("note: adding push mirror: POST %s\n", endpoint);
+			g_printerr("note: adding push mirror on %s/%s\n",
+			           gctl_forge_context_get_owner(source_context),
+			           gctl_forge_context_get_repo_name(
+			               source_context));
 
-		mirror_result = gctl_cmd_api_call(
+		/* the module knows its forge's endpoint; GitLab's differs */
+		mirror_params = g_hash_table_new_full(
+		    g_str_hash, g_str_equal, g_free, g_free);
+		g_hash_table_insert(mirror_params, g_strdup("body"),
+		                    g_strdup(body));
+		mirror_result = gctl_cmd_forge_call(
 		    app, source_forge, source_context,
-		    "POST", endpoint, body, &mirror_err);
+		    GCTL_RESOURCE_KIND_MIRROR, GCTL_VERB_CREATE,
+		    mirror_params, &mirror_err);
 
 		if (mirror_result == NULL)
 		{
@@ -886,17 +876,348 @@ setup_mirror_to(
 	}
 }
 
+/* ── repo create: where the repository is ────────────────────────────── */
+
+/* the owner a dry run shows when neither the user nor a response says */
+#define REPO_OWNER_PLACEHOLDER "OWNER"
+
+/*
+ * json_string_member:
+ * @obj: (nullable): a JSON object
+ * @member: member name
+ *
+ * Returns: (transfer none) (nullable): the member's value if it is a
+ *     non-empty string
+ */
+static const gchar *
+json_string_member(
+	JsonObject  *obj,
+	const gchar *member
+){
+	JsonNode *node;
+	const gchar *value;
+
+	node = (obj != NULL) ? json_object_get_member(obj, member) : NULL;
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING)
+		return NULL;
+
+	value = json_node_get_string(node);
+	return (value != NULL && *value != '\0') ? value : NULL;
+}
+
+/*
+ * json_object_member:
+ * @obj: a JSON object
+ * @member: member name
+ *
+ * Returns: (transfer none) (nullable): the member if it is an object
+ */
+static JsonObject *
+json_object_member(
+	JsonObject  *obj,
+	const gchar *member
+){
+	JsonNode *node;
+
+	node = json_object_get_member(obj, member);
+	return (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+		? json_node_get_object(node) : NULL;
+}
+
+/*
+ * repo_parse_created:
+ * @response: the forge's answer to the create request
+ * @out_owner: (out) (transfer full): owner or nested namespace
+ * @inout_repo: (inout) (transfer full): the name asked for, replaced by
+ *     the one the forge gave (GitHub and GitLab rewrite some names)
+ *
+ * Reads where the repository was created.  GitLab answers with
+ * path_with_namespace and namespace.full_path; GitHub, Forgejo and
+ * Gitea with full_name and owner.login.
+ *
+ * Returns: %TRUE if @response names the owner
+ */
+static gboolean
+repo_parse_created(
+	const gchar  *response,
+	gchar       **out_owner,
+	gchar       **inout_repo
+){
+	g_autoptr(JsonParser) parser = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	JsonNode *root;
+	JsonObject *obj;
+	const gchar *text;
+
+	parser = json_parser_new();
+	if (response == NULL ||
+	    !json_parser_load_from_data(parser, response, -1, NULL))
+		return FALSE;
+	root = json_parser_get_root(parser);
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+		return FALSE;
+	obj = json_node_get_object(root);
+
+	/* the whole path, when there is one */
+	text = json_string_member(obj, "path_with_namespace");
+	if (text == NULL)
+		text = json_string_member(obj, "full_name");
+	if (text != NULL && gctl_parse_repo_slug(text, &owner, &repo, NULL))
+	{
+		*out_owner = (gchar *)g_steal_pointer(&owner);
+		g_free(*inout_repo);
+		*inout_repo = (gchar *)g_steal_pointer(&repo);
+		return TRUE;
+	}
+
+	/* otherwise the owner alone */
+	text = json_string_member(
+		json_object_member(obj, "namespace"), "full_path");
+	if (text == NULL)
+		text = json_string_member(
+			json_object_member(obj, "owner"), "login");
+	if (text == NULL)
+		return FALSE;
+
+	*out_owner = g_strdup(text);
+	return TRUE;
+}
+
+/*
+ * repo_create_target:
+ * @app: the #GctlApp instance
+ * @arg: the NAME or OWNER/NAME argument
+ * @out_owner: (out) (transfer full) (nullable): the owner the user
+ *     named, or %NULL for the authenticated user
+ * @out_repo: (out) (transfer full): the repository name
+ *
+ * Splits the argument and reconciles it with -R by the rule of the
+ * other repo verbs: both must name the same repository.
+ *
+ * Returns: %TRUE on success, %FALSE after printing the error
+ */
+static gboolean
+repo_create_target(
+	GctlApp      *app,
+	const gchar  *arg,
+	gchar       **out_owner,
+	gchar       **out_repo
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	const gchar *forced_owner;
+	const gchar *forced_repo;
+
+	if (strchr(arg, '/') == NULL)
+	{
+		repo = g_strdup(arg);
+	}
+	else if (!gctl_parse_repo_slug(arg, &owner, &repo, &error))
+	{
+		g_printerr("error: %s\n", error->message);
+		return FALSE;
+	}
+
+	if (gctl_context_resolver_get_forced_repo(
+	        gctl_app_get_resolver(app), &forced_owner, &forced_repo))
+	{
+		if (g_strcmp0(repo, forced_repo) != 0 ||
+		    (owner != NULL && g_strcmp0(owner, forced_owner) != 0))
+		{
+			g_printerr("error: argument '%s' and --repo (or "
+			           "GITCTL_REPO) '%s/%s' name different "
+			           "repositories\n",
+			           arg, forced_owner, forced_repo);
+			return FALSE;
+		}
+		if (owner == NULL)
+			owner = g_strdup(forced_owner);
+	}
+
+	*out_owner = (gchar *)g_steal_pointer(&owner);
+	*out_repo = (gchar *)g_steal_pointer(&repo);
+	return TRUE;
+}
+
+/*
+ * repo_created_context:
+ * @app: the #GctlApp instance
+ * @context: the context the create request was sent with
+ * @result: the successful create result
+ * @asked_owner: (nullable): the owner the user named
+ * @sent_owner: whether the request itself was addressed to @asked_owner
+ * @repo: the repository name asked for
+ * @pending: (nullable): the steps still to do, for the error message
+ *
+ * The context of the repository that now exists.  Its owner is the one
+ * in the response and never the checkout's (VENTURE #942).  Without
+ * one in the response, only a request addressed to an owner tells;
+ * otherwise the caller must stop, because the next steps would change
+ * a guessed repository.
+ *
+ * A dry run has no response.  It shows the owner asked for, else
+ * GITCTL_USER, else a placeholder.
+ *
+ * Returns: (transfer full) (nullable): the context, or %NULL after
+ *     printing the error
+ */
+static GctlForgeContext *
+repo_created_context(
+	GctlApp                 *app,
+	GctlForgeContext        *context,
+	const GctlCommandResult *result,
+	const gchar             *asked_owner,
+	gboolean                 sent_owner,
+	const gchar             *repo,
+	const gchar             *pending
+){
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *name = NULL;
+	GctlForgeContext *created;
+
+	name = g_strdup(repo);
+
+	if (gctl_app_get_dry_run(app))
+	{
+		const gchar *user;
+
+		user = g_getenv("GITCTL_USER");
+		if (asked_owner != NULL)
+			owner = g_strdup(asked_owner);
+		else if (user != NULL && *user != '\0')
+			owner = g_strdup(user);
+		else
+		{
+			owner = g_strdup(REPO_OWNER_PLACEHOLDER);
+			g_printerr("note: %s stands for the account the forge "
+			           "creates the repository in; set GITCTL_USER "
+			           "to show it\n", owner);
+		}
+	}
+	else if (!repo_parse_created(
+	             gctl_command_result_get_stdout(result), &owner, &name))
+	{
+		if (!sent_owner)
+		{
+			g_printerr("error: repository '%s' WAS created, but the "
+			           "response does not say under which owner.%s%s\n",
+			           repo, pending != NULL ? " Not done: " : "",
+			           pending != NULL ? pending : "");
+			return NULL;
+		}
+		owner = g_strdup(asked_owner);
+	}
+	else if (asked_owner != NULL &&
+	         g_ascii_strcasecmp(owner, asked_owner) != 0)
+	{
+		g_printerr("error: the repository WAS created, but as '%s/%s' "
+		           "and not under '%s'.%s%s\n",
+		           owner, name, asked_owner,
+		           pending != NULL ? " Not done: " : "",
+		           pending != NULL ? pending : "");
+		return NULL;
+	}
+
+	created = gctl_forge_context_new(
+		gctl_forge_context_get_forge_type(context),
+		gctl_forge_context_get_remote_url(context),
+		owner, name,
+		gctl_forge_context_get_host(context));
+	gctl_forge_context_set_api_base(
+		created, gctl_forge_context_get_api_base(context));
+	return created;
+}
+
+/*
+ * repo_clone_created:
+ * @app: the #GctlApp instance
+ * @created: the context of the new repository
+ * @use_ssh: clone over SSH instead of HTTPS
+ * @branch: (nullable): the default branch
+ *
+ * Clones the new repository into the current directory.  An empty
+ * repository gets git's own init.defaultBranch, so HEAD is pointed at
+ * @branch for the first commit to land there.
+ */
+static void
+repo_clone_created(
+	GctlApp          *app,
+	GctlForgeContext *created,
+	gboolean          use_ssh,
+	const gchar      *branch
+){
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *ref = NULL;
+	g_autoptr(GSubprocess) clone_proc = NULL;
+	g_autoptr(GSubprocess) head_proc = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *repo;
+
+	repo = gctl_forge_context_get_repo_name(created);
+	if (gctl_forge_context_get_host(created) == NULL)
+	{
+		g_printerr("warning: could not determine clone URL: the forge "
+		           "has no default_host\n");
+		return;
+	}
+	url = gctl_cmd_build_clone_url(
+		gctl_app_get_config(app),
+		gctl_forge_context_get_forge_type(created),
+		gctl_forge_context_get_host(created),
+		gctl_forge_context_get_owner(created), repo, use_ssh);
+
+	if (gctl_app_get_dry_run(app))
+	{
+		g_print("[dry-run] 'git' 'clone' '%s'\n", url);
+		return;
+	}
+
+	g_printerr("Cloning %s...\n", url);
+	clone_proc = g_subprocess_new(
+		G_SUBPROCESS_FLAGS_NONE, &error, "git", "clone", url, NULL);
+	if (clone_proc == NULL)
+	{
+		g_printerr("warning: could not spawn git clone: %s\n",
+		           error->message);
+		return;
+	}
+
+	/*
+	 * Stop here on failure: ./REPO may be another repository that was
+	 * already there, or a directory of the current checkout, and its
+	 * HEAD is not ours to move.
+	 */
+	if (!g_subprocess_wait_check(clone_proc, NULL, NULL))
+	{
+		g_printerr("warning: clone failed\n");
+		return;
+	}
+
+	if (branch == NULL)
+		return;
+	ref = g_strdup_printf("refs/heads/%s", branch);
+	head_proc = g_subprocess_new(
+		G_SUBPROCESS_FLAGS_STDERR_SILENCE |
+		G_SUBPROCESS_FLAGS_STDOUT_SILENCE,
+		NULL, "git", "-C", repo, "symbolic-ref", "HEAD", ref, NULL);
+	if (head_proc != NULL)
+		g_subprocess_wait(head_proc, NULL, NULL);
+}
+
 /**
  * cmd_repo_create:
  * @app: the #GctlApp instance
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl repo create <name>".  Parses --private,
+ * Handles "gitctl repo create [owner/]<name>".  Parses --private,
  * --description, --clone, --mirror-to, and --token-* options.
  *
- * When --mirror-to is specified, after the primary repo creation
- * succeeds, a push mirror is set up to each destination URL.
+ * The steps after creation (default branch, visibility, push mirrors,
+ * clone) all act on the one context repo_created_context() returns.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -907,7 +1228,15 @@ cmd_repo_create(
 	gchar   **argv
 ){
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
+	g_autoptr(GctlForgeContext) context = NULL;
+	g_autoptr(GctlForgeContext) created = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GString) pending = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo_name = NULL;
+	GctlForge *forge = NULL;
+	const gchar *branch;
+	gboolean sent_owner;
 	gboolean is_private = FALSE;
 	gboolean is_public = FALSE;
 	gchar *description = NULL;
@@ -915,7 +1244,6 @@ cmd_repo_create(
 	gboolean clone_after = FALSE;
 	gboolean clone_ssh = FALSE;
 	gboolean sync_on_commit = FALSE;
-	const gchar *repo_name;
 	gint ret;
 
 	/* Reset mirror-to statics for safety */
@@ -961,7 +1289,7 @@ cmd_repo_create(
 	};
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
-	        "<name> - create a repository", entries))
+	        "[owner/]<name> - create a repository", entries))
 	{
 		return 1;
 	}
@@ -969,11 +1297,20 @@ cmd_repo_create(
 	if (argc < 2)
 	{
 		g_printerr("error: repository name required\n");
-		g_printerr("Usage: gitctl repo create <name> [options]\n");
+		g_printerr("Usage: gitctl repo create [owner/]<name> "
+		           "[options]\n");
 		return 1;
 	}
 
-	repo_name = argv[1];
+	if (argc > 2)
+	{
+		g_printerr("error: only one repository may be given, but found "
+		           "extra argument '%s'\n", argv[2]);
+		return 1;
+	}
+
+	if (!repo_create_target(app, argv[1], &owner, &repo_name))
+		return 1;
 
 	/* Collapse every --mirror-branches occurrence into one filter */
 	mirror_branch_filter = gctl_cmd_normalize_branch_filter(
@@ -996,420 +1333,113 @@ cmd_repo_create(
 	 * Default branch: --default-branch overrides config, which
 	 * overrides the forge's default (usually "main").
 	 */
+	branch = default_branch;
+	if (branch == NULL)
+		branch = gctl_config_get_default_branch(
+			gctl_app_get_config(app));
+
+	/*
+	 * An owner sends the request to that organization or group.  The
+	 * user's own account is not one: it is where a request without an
+	 * owner creates.  The request path takes the owner from the
+	 * context, so it goes on the resolver; left alone, that would be
+	 * the checkout's.
+	 */
+	sent_owner = owner != NULL &&
+		g_strcmp0(owner, g_getenv("GITCTL_USER")) != 0;
+	if (sent_owner)
 	{
-		const gchar *branch;
-
-		branch = default_branch;
-		if (branch == NULL) {
-			GctlConfig *cfg;
-
-			cfg = gctl_app_get_config(app);
-			if (cfg != NULL)
-				branch = gctl_config_get_default_branch(cfg);
-		}
-
-		if (branch != NULL)
-			g_hash_table_insert(params, g_strdup("default_branch"),
-			                    g_strdup(branch));
+		g_hash_table_insert(params, g_strdup("owner"),
+		                    g_strdup(owner));
+		gctl_context_resolver_set_forced_repo(
+			gctl_app_get_resolver(app), owner, repo_name);
 	}
 
-	ret = gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_REPO,
-	                            GCTL_VERB_CREATE, repo_name, params);
+	ret = 1;
+	context = gctl_cmd_resolve_context(app, &forge);
+	if (context == NULL)
+		goto out;
+
+	result = gctl_cmd_send_verb(app, forge, context,
+		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE, params);
+	if (result == NULL)
+	{
+		if (sent_owner)
+			g_printerr("note: '%s' was taken as an organization or "
+			           "group. For your own account leave the owner "
+			           "out, or set GITCTL_USER to it.\n", owner);
+		goto out;
+	}
+	g_print("%s", gctl_command_result_get_stdout(result));
+
+	/* the steps left; with none, only an owner asked for is checked */
+	pending = g_string_new(NULL);
+	if (branch != NULL)
+		g_string_append(pending, ", default branch");
+	if (is_public || is_private)
+		g_string_append(pending, ", visibility");
+	if (opt_mirror_to != NULL)
+		g_string_append(pending, ", push mirrors");
+	if (clone_after || clone_ssh)
+		g_string_append(pending, ", clone");
+	if (pending->len == 0 &&
+	    (owner == NULL || gctl_app_get_dry_run(app)))
+	{
+		ret = 0;
+		goto out;
+	}
+
+	created = repo_created_context(app, context, result, owner,
+	                               sent_owner, repo_name,
+	                               pending->len > 0 ? pending->str + 2
+	                                                : NULL);
+	if (created == NULL)
+		goto out;
+	ret = 0;
 
 	/*
-	 * Post-create: set default branch if specified.
-	 *
-	 * None of the forge CLIs (gh, glab, fj, tea) support
-	 * --default-branch at creation time, so we issue a separate
-	 * repo-edit call to set it after the repo exists.
+	 * No forge takes the default branch in the create request, so it
+	 * is a separate, best-effort edit once the repository exists.
 	 */
-	/*
-	 * Post-create: set default branch.  We use the forge module's
-	 * build_api_argv directly with the repo name we just created,
-	 * bypassing the context resolver (which would target whatever
-	 * the current directory's git remote points to).
-	 */
-	if (ret == 0) {
-		const gchar *branch;
+	if (branch != NULL)
+	{
+		g_autoptr(GHashTable) edit_params = NULL;
+		g_autoptr(GctlCommandResult) edit_result = NULL;
+		g_autoptr(GError) edit_error = NULL;
 
-		branch = (const gchar *)g_hash_table_lookup(
-		    params, "default_branch");
-		if (branch != NULL) {
-			GctlConfig *bcfg;
-			GctlContextResolver *res;
-			GctlModuleManager *bmm;
-			GctlForgeType ft;
-			GctlForge *forge;
-			const gchar *bhost;
-			g_autofree gchar *bowner = NULL;
-			g_autofree gchar *body = NULL;
-			g_autofree gchar *endpoint = NULL;
-			g_autoptr(GctlForgeContext) bctx = NULL;
-			g_autoptr(GError) br_err = NULL;
-			g_autoptr(GctlCommandResult) br_result = NULL;
-
-
-			bcfg = gctl_app_get_config(app);
-			res = gctl_app_get_resolver(app);
-			bmm = gctl_app_get_module_manager(app);
-			ft = gctl_context_resolver_get_forced_forge(res);
-			if (ft == GCTL_FORGE_TYPE_UNKNOWN)
-				ft = gctl_config_get_default_forge(bcfg);
-			bhost = gctl_config_get_default_host(bcfg, ft);
-			forge = gctl_module_manager_find_forge(bmm, ft);
-
-			/* Detect owner */
-			if (opt_mirror_to != NULL && opt_mirror_to[0] != NULL)
-			{
-				g_autofree gchar *mh = NULL;
-				g_autofree gchar *mo = NULL;
-				g_autofree gchar *mr = NULL;
-
-				if (repo_parse_mirror_url(opt_mirror_to[0],
-				    &mh, &mo, &mr) && mo != NULL)
-					bowner = g_strdup(mo);
-			}
-			if (bowner == NULL) {
-				const gchar *eu = g_getenv("GITCTL_USER");
-				if (eu != NULL)
-					bowner = g_strdup(eu);
-			}
-
-			if (forge != NULL && bowner != NULL)
-			{
-				bctx = gctl_forge_context_new(
-				    ft, NULL, bowner, repo_name, bhost);
-
-				{
-					g_autofree gchar *esc = NULL;
-
-					esc = gctl_api_json_escape(branch);
-					body = g_strdup_printf(
-					    "{\"default_branch\":\"%s\"}", esc);
-				}
-				endpoint = g_strdup_printf(
-				    "/repos/%s/%s", bowner, repo_name);
-
-				br_result = gctl_cmd_api_call(
-				    app, forge, bctx,
-				    "PATCH", endpoint, body, &br_err);
-			}
-		}
+		edit_params = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, g_free);
+		g_hash_table_insert(edit_params, g_strdup("default_branch"),
+		                    g_strdup(branch));
+		edit_result = gctl_cmd_forge_call(app, forge, created,
+			GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT,
+			edit_params, &edit_error);
 	}
 
 	/*
-	 * Post-create: ensure visibility matches --public/--private.
-	 * The CREATE verb only passes --private; --public relies on the
+	 * The create request only says "private"; --public relies on the
 	 * forge's default, which may still be private.
 	 */
-	if (ret == 0 && (is_public || is_private))
+	if (is_public || is_private)
+		gctl_cmd_ensure_repo_visibility(
+			forge, created, gctl_app_get_http_client(app),
+			gctl_forge_context_get_forge_type(created),
+			is_private, gctl_app_get_verbose(app));
+
+	if (opt_mirror_to != NULL)
 	{
-		GctlConfig *vcfg;
-		GctlContextResolver *vres;
-		GctlModuleManager *vmm;
-		GctlForgeType vft;
-		GctlForge *vforge;
-		const gchar *vhost;
-		g_autofree gchar *vowner = NULL;
-		const gchar *vrepo;
-
-		vcfg = gctl_app_get_config(app);
-		vres = gctl_app_get_resolver(app);
-		vmm = gctl_app_get_module_manager(app);
-		vft = gctl_context_resolver_get_forced_forge(vres);
-		if (vft == GCTL_FORGE_TYPE_UNKNOWN)
-			vft = gctl_config_get_default_forge(vcfg);
-		vhost = gctl_config_get_default_host(vcfg, vft);
-		vforge = gctl_module_manager_find_forge(vmm, vft);
-
-		/*
-		 * Detect owner and repo.  repo_name may be "owner/repo"
-		 * or just "repo".
-		 */
-		vrepo = repo_name;
-		{
-			const gchar *slash;
-			slash = strchr(repo_name, '/');
-			if (slash != NULL) {
-				vowner = g_strndup(repo_name,
-				    (gsize)(slash - repo_name));
-				vrepo = slash + 1;
-			}
-		}
-
-		/* Try resolver (-R flag), mirror-to URL, GITCTL_USER */
-		if (vowner == NULL)
-		{
-			g_autoptr(GctlForgeContext) tmp_ctx = NULL;
-			g_autoptr(GError) tmp_err = NULL;
-			const gchar *def_remote;
-
-			def_remote = gctl_config_get_default_remote(vcfg);
-			tmp_ctx = gctl_context_resolver_resolve(
-			    vres, def_remote, &tmp_err);
-			if (tmp_ctx != NULL) {
-				const gchar *ro;
-				ro = gctl_forge_context_get_owner(tmp_ctx);
-				if (ro != NULL && *ro != '\0')
-					vowner = g_strdup(ro);
-			}
-		}
-		if (vowner == NULL && opt_mirror_to != NULL &&
-		    opt_mirror_to[0] != NULL)
-		{
-			g_autofree gchar *mh = NULL;
-			g_autofree gchar *mo = NULL;
-			g_autofree gchar *mr = NULL;
-
-			if (repo_parse_mirror_url(opt_mirror_to[0],
-			    &mh, &mo, &mr) && mo != NULL)
-				vowner = g_strdup(mo);
-		}
-		if (vowner == NULL) {
-			const gchar *eu = g_getenv("GITCTL_USER");
-			if (eu != NULL)
-				vowner = g_strdup(eu);
-		}
-
-		if (vforge != NULL && vowner != NULL)
-		{
-			g_autoptr(GctlForgeContext) vctx = NULL;
-
-			vctx = gctl_forge_context_new(
-			    vft, NULL, vowner, vrepo, vhost);
-
-			gctl_cmd_ensure_repo_visibility(
-			    vforge, vctx, gctl_app_get_http_client(app),
-			    vft, is_private,
-			    gctl_app_get_verbose(app));
-		}
-	}
-
-	/* Post-create: set up push mirrors if --mirror-to was specified */
-	if (ret == 0 && opt_mirror_to != NULL)
-	{
-		GctlConfig *config;
-		g_autoptr(GctlForgeContext) source_context = NULL;
 		gint m;
 
-		config = gctl_app_get_config(app);
-
-		/*
-		 * Build the source context for mirror setup.  We need the
-		 * owner (who the repo was created under) and the repo name.
-		 *
-		 * Try these sources in order:
-		 * 1. -R owner/repo flag (resolver's forced_repo)
-		 * 2. Owner from the first --mirror-to URL (common case:
-		 *    same owner across forges)
-		 * 3. GITCTL_USER env var
-		 */
-		{
-			GctlContextResolver *res;
-			GctlForgeType ft;
-			const gchar *host;
-			g_autofree gchar *owner = NULL;
-
-			res = gctl_app_get_resolver(app);
-			ft = gctl_context_resolver_get_forced_forge(res);
-			if (ft == GCTL_FORGE_TYPE_UNKNOWN)
-				ft = gctl_config_get_default_forge(config);
-			host = gctl_config_get_default_host(config, ft);
-
-			/* Try -R flag first */
-			{
-				g_autoptr(GctlForgeContext) tmp_ctx = NULL;
-				g_autoptr(GError) tmp_err = NULL;
-				const gchar *def_remote;
-
-				def_remote = gctl_config_get_default_remote(config);
-				tmp_ctx = gctl_context_resolver_resolve(
-				    res, def_remote, &tmp_err);
-				if (tmp_ctx != NULL) {
-					const gchar *resolved_owner;
-					resolved_owner = gctl_forge_context_get_owner(
-					    tmp_ctx);
-					if (resolved_owner != NULL &&
-					    *resolved_owner != '\0')
-						owner = g_strdup(resolved_owner);
-				}
-			}
-
-			/* Try first --mirror-to URL owner */
-			if (owner == NULL && opt_mirror_to != NULL &&
-			    opt_mirror_to[0] != NULL)
-			{
-				g_autofree gchar *mhost = NULL;
-				g_autofree gchar *mowner = NULL;
-				g_autofree gchar *mrepo = NULL;
-
-				if (repo_parse_mirror_url(opt_mirror_to[0],
-				    &mhost, &mowner, &mrepo))
-				{
-					if (mowner != NULL && *mowner != '\0')
-						owner = g_strdup(mowner);
-				}
-			}
-
-			/* Try GITCTL_USER env var */
-			if (owner == NULL) {
-				const gchar *env_user;
-				env_user = g_getenv("GITCTL_USER");
-				if (env_user != NULL)
-					owner = g_strdup(env_user);
-			}
-
-			source_context = gctl_forge_context_new(
-			    ft, NULL, owner, repo_name, host);
-		}
-
 		for (m = 0; opt_mirror_to[m] != NULL; m++)
-		{
-			setup_mirror_to(app, opt_mirror_to[m], source_context,
-			               sync_on_commit, is_private, is_public,
-			               mirror_branch_filter);
-		}
+			setup_mirror_to(app, opt_mirror_to[m], created,
+			                sync_on_commit, is_private, is_public,
+			                mirror_branch_filter);
 	}
 
-	/*
-	 * Post-create: clone the repo into the current directory.
-	 * --clone (defaults to https) or --clone=ssh for SSH URL.
-	 */
-	if (ret == 0 && (clone_after || clone_ssh))
-	{
-		GctlConfig *cfg;
-		GctlContextResolver *res;
-		GctlForgeType ft;
-		const gchar *host;
-		g_autofree gchar *clone_owner = NULL;
-		g_autofree gchar *clone_url = NULL;
-		g_autoptr(GSubprocess) clone_proc = NULL;
-		g_autoptr(GError) clone_err = NULL;
+	if (clone_after || clone_ssh)
+		repo_clone_created(app, created, clone_ssh, branch);
 
-		cfg = gctl_app_get_config(app);
-		res = gctl_app_get_resolver(app);
-		ft = gctl_context_resolver_get_forced_forge(res);
-		if (ft == GCTL_FORGE_TYPE_UNKNOWN)
-			ft = gctl_config_get_default_forge(cfg);
-		host = gctl_config_get_default_host(cfg, ft);
-
-		/* Determine owner — same logic as mirror setup */
-		{
-			g_autoptr(GctlForgeContext) tmp_ctx = NULL;
-			g_autoptr(GError) tmp_err = NULL;
-			const gchar *def_remote;
-
-			def_remote = gctl_config_get_default_remote(cfg);
-			tmp_ctx = gctl_context_resolver_resolve(
-			    res, def_remote, &tmp_err);
-			if (tmp_ctx != NULL) {
-				const gchar *ro;
-				ro = gctl_forge_context_get_owner(tmp_ctx);
-				if (ro != NULL && *ro != '\0')
-					clone_owner = g_strdup(ro);
-			}
-		}
-		if (clone_owner == NULL && opt_mirror_to != NULL &&
-		    opt_mirror_to[0] != NULL)
-		{
-			g_autofree gchar *mh = NULL;
-			g_autofree gchar *mo = NULL;
-			g_autofree gchar *mr = NULL;
-
-			if (repo_parse_mirror_url(opt_mirror_to[0],
-			                          &mh, &mo, &mr))
-			{
-				if (mo != NULL && *mo != '\0')
-					clone_owner = g_strdup(mo);
-			}
-		}
-		if (clone_owner == NULL) {
-			const gchar *eu;
-			eu = g_getenv("GITCTL_USER");
-			if (eu != NULL)
-				clone_owner = g_strdup(eu);
-		}
-
-		if (host != NULL)
-			clone_url = gctl_cmd_build_clone_url(
-				cfg, ft, host, clone_owner, repo_name, clone_ssh);
-
-		if (clone_url != NULL)
-		{
-			if (gctl_executor_get_dry_run(
-			        gctl_app_get_executor(app)))
-			{
-				g_print("[dry-run] 'git' 'clone' '%s'\n",
-				        clone_url);
-			}
-			else
-			{
-				g_printerr("Cloning %s...\n", clone_url);
-				clone_proc = g_subprocess_new(
-				    G_SUBPROCESS_FLAGS_NONE,
-				    &clone_err,
-				    "git", "clone", clone_url, NULL);
-
-				if (clone_proc != NULL)
-				{
-					g_subprocess_wait(clone_proc, NULL,
-					                  &clone_err);
-					if (!g_subprocess_get_successful(clone_proc))
-						g_printerr("warning: clone failed\n");
-
-					/*
-					 * For empty repos, git uses the local
-					 * init.defaultBranch (usually "main").
-					 * Set HEAD to point to our branch so
-					 * the first commit lands on the right
-					 * branch name.
-					 */
-					{
-						const gchar *cb;
-
-						cb = default_branch;
-						if (cb == NULL) {
-							GctlConfig *bcfg;
-							bcfg = gctl_app_get_config(app);
-							if (bcfg != NULL)
-								cb = gctl_config_get_default_branch(bcfg);
-						}
-
-						if (cb != NULL)
-						{
-							g_autoptr(GSubprocess) br_proc = NULL;
-							g_autoptr(GError) br_err = NULL;
-							g_autofree gchar *ref = NULL;
-
-							ref = g_strdup_printf("refs/heads/%s", cb);
-							br_proc = g_subprocess_new(
-							    G_SUBPROCESS_FLAGS_STDERR_SILENCE |
-							    G_SUBPROCESS_FLAGS_STDOUT_SILENCE,
-							    &br_err,
-							    "git", "-C", repo_name,
-							    "symbolic-ref", "HEAD", ref,
-							    NULL);
-							if (br_proc != NULL)
-								g_subprocess_wait(br_proc, NULL, NULL);
-						}
-					}
-				}
-				else
-				{
-					g_printerr("warning: could not spawn "
-					           "git clone: %s\n",
-					           clone_err ? clone_err->message
-					                     : "unknown error");
-				}
-			}
-		}
-		else
-		{
-			g_printerr("warning: could not determine clone URL "
-			           "(set GITCTL_USER or use -R)\n");
-		}
-	}
-
+out:
 	g_free(description);
 	g_free(default_branch);
 	g_strfreev(opt_mirror_to);

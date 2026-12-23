@@ -722,6 +722,47 @@ gctl_cmd_build_clone_url(
 	gboolean        use_ssh
 );
 
+/**
+ * gctl_cmd_resolve_context:
+ * @app: the #GctlApp instance
+ * @out_forge: (out) (transfer none): the forge module of the context
+ *
+ * Resolves the forge, host and repository a verb acts on from the
+ * configured remote and the global options.  Prints the error on
+ * failure.
+ *
+ * Returns: (transfer full) (nullable): the context, or %NULL
+ */
+GctlForgeContext *
+gctl_cmd_resolve_context(
+	GctlApp    *app,
+	GctlForge **out_forge
+);
+
+/**
+ * gctl_cmd_send_verb:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the forge context
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): request parameters
+ *
+ * Sends one forge request.  A request that cannot be built or that the
+ * forge refuses is printed as an error.
+ *
+ * Returns: (transfer full) (nullable): the successful result, or %NULL
+ */
+GctlCommandResult *
+gctl_cmd_send_verb(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	GHashTable       *params
+);
+
 gint
 gctl_cmd_execute_verb(
 	GctlApp          *app,

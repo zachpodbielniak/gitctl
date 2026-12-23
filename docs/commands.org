@@ -156,18 +156,18 @@ Issue and PR comments, and the =--body= of =create= and =edit=, are sent to the 
 
 * repo -- Repositories
 ** Verbs
-| Verb                  | Description                         |
-|-----------------------+-------------------------------------|
-| =list=                | List repositories                   |
-| =get [owner/repo]=    | View repository details             |
-| =create <name>=       | Create a new repository             |
-| =edit [owner/repo]=   | Change repository settings          |
-| =fork <owner/repo>=   | Fork a repository                   |
-| =clone <owner/repo>=  | Clone a repository                  |
-| =delete <owner/repo>= | Delete a repository (needs =--yes=) |
-| =star [owner/repo]=   | Star a repository                   |
-| =unstar [owner/repo]= | Remove the star from a repository   |
-| =browse [owner/repo]= | Open repository in web browser      |
+| Verb                    | Description                         |
+|-------------------------+-------------------------------------|
+| =list=                  | List repositories                   |
+| =get [owner/repo]=      | View repository details             |
+| =create [owner/]<name>= | Create a new repository             |
+| =edit [owner/repo]=     | Change repository settings          |
+| =fork <owner/repo>=     | Fork a repository                   |
+| =clone <owner/repo>=    | Clone a repository                  |
+| =delete <owner/repo>=   | Delete a repository (needs =--yes=) |
+| =star [owner/repo]=     | Star a repository                   |
+| =unstar [owner/repo]=   | Remove the star from a repository   |
+| =browse [owner/repo]=   | Open repository in web browser      |
 
 ** Choosing the repository
 =get=, =edit=, =fork=, =clone=, =delete=, =star=, =unstar= and =browse= act on the repository named by their argument, whatever checkout they run in. Where the argument is optional and left out, they act on the =--repo= (=-R=) repository, or else on the current checkout's.
@@ -208,9 +208,19 @@ At least one is required. A refused option or value gives exit status 1 and no r
 | Option                   | Description                                             |
 |--------------------------+---------------------------------------------------------|
 | =--private=              | Create as private                                       |
+| =--public=               | Create as public                                        |
 | =--description TEXT=     | Repository description                                  |
+| =--default-branch NAME=  | Default branch (default: from the config)               |
+| =--clone=, =--clone-ssh= | Clone the new repository over HTTPS or SSH              |
 | =--mirror-to URL=        | Push mirror to this URL after creation (repeatable)     |
 | =--mirror-branches LIST= | Restrict those mirrors to these branches (see =mirror=) |
+
+** Create: owner
+Without an owner the repository is created in the authenticated user's account. =acme/tools=, or =--repo acme/tools= with the name =tools=, creates it in the organization or group =acme=; the two must agree. For your own account leave the owner out, or set =GITCTL_USER= to your account name so that gitctl can tell it from an organization.
+
+The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) act on the owner and name in the forge's response, on the forge and host the request went to. They never use the current checkout's owner. If the response names no owner, or another one than you asked for, gitctl stops with exit status 1; the message says that the repository was created and lists what was not done.
+
+=--dry-run= has no response. It shows the owner you gave, else =GITCTL_USER=, else the placeholder =OWNER=.
 
 ** List Options
 | Option             | Description                        |
@@ -223,6 +233,7 @@ At least one is required. A refused option or value gives exit status 1 and no r
 gitctl repo list                            # List your repositories
 gitctl repo get                             # View current repo details
 gitctl repo create myproject --private      # Create a private repo
+gitctl repo create acme/tools --clone       # Create in an organization, clone it
 gitctl repo fork user/project               # Fork a repository
 gitctl repo clone user/project              # Clone a repository
 gitctl repo get user/project                # View another repository

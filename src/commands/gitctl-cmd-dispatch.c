@@ -500,6 +500,84 @@ handle_local_verb(
 	return -1;
 }
 
+GctlForgeContext *
+gctl_cmd_resolve_context(
+	GctlApp    *app,
+	GctlForge **out_forge
+){
+	GctlContextResolver *resolver;
+	GctlModuleManager *module_manager;
+	GctlConfig *config;
+	g_autoptr(GctlForgeContext) context = NULL;
+	g_autoptr(GError) error = NULL;
+
+	resolver = gctl_app_get_resolver(app);
+	module_manager = gctl_app_get_module_manager(app);
+	config = gctl_app_get_config(app);
+
+	if (gctl_app_get_http_client(app) == NULL || resolver == NULL ||
+	    gctl_app_get_formatter(app) == NULL ||
+	    module_manager == NULL || config == NULL)
+	{
+		g_printerr("error: application not properly initialized\n");
+		return NULL;
+	}
+
+	context = gctl_context_resolver_resolve(
+		resolver, gctl_config_get_default_remote(config), &error);
+	if (context == NULL) {
+		g_printerr("error: failed to resolve forge context: %s\n",
+			error ? error->message : "unknown error");
+		return NULL;
+	}
+
+	*out_forge = gctl_module_manager_find_forge(
+		module_manager, gctl_forge_context_get_forge_type(context));
+	if (*out_forge == NULL) {
+		g_printerr("error: no forge module available for %s\n",
+			gctl_forge_type_to_string(
+				gctl_forge_context_get_forge_type(context)));
+		return NULL;
+	}
+
+	return (GctlForgeContext *)g_steal_pointer(&context);
+}
+
+GctlCommandResult *
+gctl_cmd_send_verb(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	GHashTable       *params
+){
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	result = gctl_cmd_forge_call(
+		app, forge, context, kind, verb, params, &error);
+	if (result == NULL) {
+		g_printerr("error: %s\n",
+			error ? error->message : "request failed");
+		return NULL;
+	}
+
+	if (gctl_command_result_get_exit_code(result) != 0) {
+		const gchar *stderr_text;
+
+		stderr_text = gctl_command_result_get_stderr(result);
+		if (stderr_text != NULL && stderr_text[0] != '\0')
+			g_printerr("error: %s\n", stderr_text);
+		else
+			g_printerr("error: request failed with status %d\n",
+				gctl_command_result_get_exit_code(result));
+		return NULL;
+	}
+
+	return (GctlCommandResult *)g_steal_pointer(&result);
+}
+
 /**
  * gctl_cmd_execute_verb:
  * @app: the #GctlApp instance
@@ -521,50 +599,20 @@ gctl_cmd_execute_verb(
 	const gchar      *id,
 	GHashTable       *params
 ){
-	GctlHttpClient *http;
-	GctlContextResolver *resolver;
 	GctlOutputFormatter *formatter;
-	GctlModuleManager *module_manager;
-	GctlConfig *config;
 	g_autoptr(GctlForgeContext) context = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
 	g_autoptr(GError) error = NULL;
 	GctlForge *forge;
-	const gchar *default_remote;
 	gint local_ret;
-
-	http = gctl_app_get_http_client(app);
-	resolver = gctl_app_get_resolver(app);
-	formatter = gctl_app_get_formatter(app);
-	module_manager = gctl_app_get_module_manager(app);
-	config = gctl_app_get_config(app);
-
-	if (http == NULL || resolver == NULL ||
-	    formatter == NULL || module_manager == NULL || config == NULL)
-	{
-		g_printerr("error: application not properly initialized\n");
-		return 1;
-	}
 
 	if (params != NULL && g_hash_table_lookup(params, "pager") != NULL)
 		gctl_cmd_setup_pager();
 
-	default_remote = gctl_config_get_default_remote(config);
-	context = gctl_context_resolver_resolve(resolver, default_remote, &error);
-	if (context == NULL) {
-		g_printerr("error: failed to resolve forge context: %s\n",
-			error ? error->message : "unknown error");
+	context = gctl_cmd_resolve_context(app, &forge);
+	if (context == NULL)
 		return 1;
-	}
-
-	forge = gctl_module_manager_find_forge(
-		module_manager, gctl_forge_context_get_forge_type(context));
-	if (forge == NULL) {
-		g_printerr("error: no forge module available for %s\n",
-			gctl_forge_type_to_string(
-				gctl_forge_context_get_forge_type(context)));
-		return 1;
-	}
+	formatter = gctl_app_get_formatter(app);
 
 	local_ret = handle_local_verb(app, kind, verb, context, id);
 	if (local_ret >= 0)
@@ -591,27 +639,11 @@ gctl_cmd_execute_verb(
 			g_hash_table_insert(params, g_strdup("tag"), g_strdup(id));
 	}
 
-	result = gctl_cmd_forge_call(
-		app, forge, context, kind, verb, params, &error);
-	if (result == NULL) {
-		g_printerr("error: %s\n",
-			error ? error->message : "request failed");
+	result = gctl_cmd_send_verb(app, forge, context, kind, verb, params);
+	if (result == NULL)
 		return 1;
-	}
 
-	if (gctl_command_result_get_exit_code(result) != 0) {
-		const gchar *stderr_text;
-
-		stderr_text = gctl_command_result_get_stderr(result);
-		if (stderr_text != NULL && stderr_text[0] != '\0')
-			g_printerr("error: %s\n", stderr_text);
-		else
-			g_printerr("error: request failed with status %d\n",
-				gctl_command_result_get_exit_code(result));
-		return 1;
-	}
-
-	if (gctl_http_client_get_dry_run(http))
+	if (gctl_http_client_get_dry_run(gctl_app_get_http_client(app)))
 		return 0;
 
 	if (verb == GCTL_VERB_LIST) {
