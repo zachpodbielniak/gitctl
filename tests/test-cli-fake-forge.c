@@ -5928,6 +5928,7 @@ typedef enum {
 	PW_FROM_VARIABLE,
 	PW_FROM_BAD_FILE,
 	PW_FROM_OPTION,
+	PW_FROM_NOWHERE,
 	PW_N_FROM
 } PwFrom;
 
@@ -5957,7 +5958,7 @@ pw_setup(Fixture *fx, gconstpointer data)
 	const PwCase *c = data;
 	static const gchar *entry_token[PW_N_FROM] = {
 		", token: " OWN, "", ", token_file: \"@DIR@/missing\"",
-		", token: " OWN
+		", token: " OWN, ""
 	};
 	static const gchar *env[] = { "GITLAB_TOKEN=" SHARED, NULL };
 	g_autofree gchar *yaml = NULL;
@@ -6033,7 +6034,8 @@ test_pw_case(Fixture *fx, gconstpointer data)
 	}
 
 	/* what the source forge received */
-	sent = c->url->want == PW_SENT || c->from == PW_FROM_OPTION;
+	sent = c->from != PW_FROM_NOWHERE &&
+		(c->url->want == PW_SENT || c->from == PW_FROM_OPTION);
 	token = c->from == PW_FROM_OPTION ? PASSWORD(OPTION_TOKEN)
 		: c->from == PW_FROM_VARIABLE ? PASSWORD(SHARED)
 		: PASSWORD(OWN);
@@ -6048,7 +6050,7 @@ test_pw_case(Fixture *fx, gconstpointer data)
 		g_error("a token was sent: %s", fx->seen_body);
 
 	/* the note, and only then */
-	if (sent) {
+	if (sent || c->from == PW_FROM_NOWHERE) {
 		g_assert_null(strstr(fx->err, "using no token"));
 	} else {
 		vis_assert_err(fx, "note: using no token for the mirror to ");
@@ -6063,7 +6065,7 @@ static void
 add_pw_case(const PwUrl *url, const PwWay *way, PwFrom from)
 {
 	static const gchar *names[PW_N_FROM] = {
-		"own", "variable", "bad-file", "option"
+		"own", "variable", "bad-file", "option", "none"
 	};
 	static PwCase cases[PW_N_FROM *
 		(G_N_ELEMENTS(pw_ways) * G_N_ELEMENTS(pw_urls) +
