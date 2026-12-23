@@ -863,12 +863,6 @@ test_repo_edit_visibility_private(Fixture *fx, gconstpointer data)
 	g_assert_cmpstr(fx->seen_body, ==, "{\"private\":true}");
 }
 
-/*
- * add_repo_target_tests:
- *
- * Registers one test per row of the tables above, so that a failure
- * names the verb or refusal it is about.
- */
 /* a setting the forge cannot take: exit 1 and the server hears nothing */
 static void
 test_repo_edit_refused_unsent(Fixture *fx, gconstpointer data)
@@ -888,6 +882,12 @@ test_repo_edit_refused_unsent(Fixture *fx, gconstpointer data)
 		"--homepage" : "unknown visibility"));
 }
 
+/*
+ * add_repo_target_tests:
+ *
+ * Registers one test per row of the tables above, so that a failure
+ * names the verb or refusal it is about.
+ */
 static void
 add_repo_target_tests(void)
 {
