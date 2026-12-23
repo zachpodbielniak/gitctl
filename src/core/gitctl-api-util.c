@@ -509,6 +509,45 @@ gctl_api_webhook_json(
 }
 
 /**
+ * gctl_api_rename_params: (skip)
+ * @params: (nullable): the source params
+ * @names: pairs of our param name, then the forge API's
+ * @n_names: the number of pairs
+ * @keys: (out caller-allocates): at least @n_names + 1 slots; filled with
+ *     the API names, %NULL-terminated, for
+ *     gctl_api_json_object_from_params()
+ *
+ * Copies the params listed in @names under the names a forge's API uses.
+ * The table borrows its strings from @params and @names, so it must not
+ * outlive either.
+ *
+ * Returns: (transfer full): the renamed params
+ */
+GHashTable *
+gctl_api_rename_params(
+	GHashTable            *params,
+	const gchar * const  (*names)[2],
+	guint                  n_names,
+	const gchar          **keys
+){
+	GHashTable *mapped;
+	const gchar *val;
+	guint i;
+
+	mapped = g_hash_table_new(g_str_hash, g_str_equal);
+	for (i = 0; i < n_names; i++) {
+		keys[i] = names[i][1];
+		val = gctl_api_param(params, names[i][0]);
+		if (val != NULL)
+			g_hash_table_insert(mapped, (gpointer)names[i][1],
+			                    (gpointer)val);
+	}
+	keys[i] = NULL;
+
+	return mapped;
+}
+
+/**
  * gctl_api_gitea_repo_edit_json:
  * @params: (nullable): the repo edit params: `description`,
  *     `default_branch`, `visibility` ("public" or "private"),
@@ -549,20 +588,11 @@ gctl_api_gitea_repo_edit_json(
 	const gchar *visibility;
 	const gchar *val;
 	gchar *body;
-	guint i;
 
 	g_return_val_if_fail(forge_name != NULL, NULL);
 
-	/* rename; the table borrows its strings from @params and @names */
-	mapped = g_hash_table_new(g_str_hash, g_str_equal);
-	for (i = 0; i < G_N_ELEMENTS(names); i++) {
-		keys[i] = names[i][1];
-		val = gctl_api_param(params, names[i][0]);
-		if (val != NULL)
-			g_hash_table_insert(mapped, (gpointer)names[i][1],
-			                    (gpointer)val);
-	}
-	keys[i] = NULL;
+	mapped = gctl_api_rename_params(params, names, G_N_ELEMENTS(names),
+	                                keys);
 
 	/* visibility becomes the "private" boolean */
 	visibility = gctl_api_param(params, "visibility");

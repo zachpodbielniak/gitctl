@@ -205,6 +205,8 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	const gchar * const *a;
 	static const gchar *token_vars[] = {
 		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN",
+		"GITCTL_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN",
 		"GITCTL_CONFIG", "GITCTL_FORGE", "GITCTL_REMOTE",
 		"GITCTL_OUTPUT", "GITCTL_REPO", NULL
 	};
@@ -867,6 +869,25 @@ test_repo_edit_visibility_private(Fixture *fx, gconstpointer data)
  * Registers one test per row of the tables above, so that a failure
  * names the verb or refusal it is about.
  */
+/* a setting the forge cannot take: exit 1 and the server hears nothing */
+static void
+test_repo_edit_refused_unsent(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = { "repo", "edit", "other/thing", NULL, NULL };
+
+	args[3] = g_strcmp0(data, "gitlab") == 0 ?
+		"--homepage=https://x.example/" : "--visibility=secret";
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	g_assert_null(fx->seen_method);
+	g_assert_null(fx->seen_path);
+	g_assert_nonnull(strstr(fx->err,
+		g_strcmp0(data, "gitlab") == 0 ?
+		"--homepage" : "unknown visibility"));
+}
+
 static void
 add_repo_target_tests(void)
 {
@@ -907,6 +928,12 @@ add_repo_target_tests(void)
 		fixture_teardown);
 	g_test_add("/cli/gitea/repo-edit-visibility-private", Fixture, "gitea",
 		fixture_setup, test_repo_edit_visibility_private,
+		fixture_teardown);
+	g_test_add("/cli/github/repo-edit-refused-unsent", Fixture, "github",
+		fixture_setup, test_repo_edit_refused_unsent,
+		fixture_teardown);
+	g_test_add("/cli/gitlab/repo-edit-refused-unsent", Fixture, "gitlab",
+		fixture_setup, test_repo_edit_refused_unsent,
 		fixture_teardown);
 	g_test_add("/cli/repo-target/gitlab-nested", Fixture, "gitlab",
 		fixture_setup, test_repo_get_nested_namespace,

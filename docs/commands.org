@@ -174,20 +174,22 @@ The argument is split like =--repo=: everything before the last slash is the own
 The forge comes from the current checkout's remote or =--forge=, never from the argument.
 
 ** Edit Options
-| Option                                     | Description                       | Forgejo / Gitea field |
-|--------------------------------------------+-----------------------------------+-----------------------|
-| =--description TEXT= (=-d=)                | Repository description            | =description=         |
-| =--visibility VIS=                         | =public=, =private= or =internal= | =private= (boolean)   |
-| =--default-branch BRANCH=                  | Default branch                    | =default_branch=      |
-| =--homepage URL=                           | Homepage                          | =website=             |
-| =--enable-issues= / =--disable-issues=     | Issue tracker on or off           | =has_issues=          |
-| =--enable-wiki= / =--disable-wiki=         | Wiki on or off                    | =has_wiki=            |
-| =--enable-projects= / =--disable-projects= | Projects on or off                | =has_projects=        |
-| =--archive= / =--unarchive=                | Archive or unarchive              | =archived=            |
+| Option                                     | Description                       | Forgejo / Gitea      | GitHub              | GitLab                          |
+|--------------------------------------------+-----------------------------------+----------------------+---------------------+---------------------------------|
+| =--description TEXT= (=-d=)                | Repository description            | =description=        | =description=       | =description=                   |
+| =--visibility VIS=                         | =public=, =private= or =internal= | =private= (boolean)  | =visibility=        | =visibility=                    |
+| =--default-branch BRANCH=                  | Default branch                    | =default_branch=     | =default_branch=    | =default_branch=                |
+| =--homepage URL=                           | Homepage                          | =website=            | =homepage=          | refused                         |
+| =--enable-issues= / =--disable-issues=     | Issue tracker on or off           | =has_issues=         | =has_issues=        | =issues_access_level=           |
+| =--enable-wiki= / =--disable-wiki=         | Wiki on or off                    | =has_wiki=           | =has_wiki=          | =wiki_access_level=             |
+| =--enable-projects= / =--disable-projects= | Projects on or off                | =has_projects=       | =has_projects=      | refused                         |
+| =--archive= / =--unarchive=                | Archive or unarchive              | =archived=           | =archived=          | =POST .../archive=, =unarchive= |
 
-At least one is required. Forgejo and Gitea have no internal visibility for a repository (it follows from the owner's), so =--visibility=internal=, like any value other than =public= or =private=, is refused there with exit status 1 and no request is sent.
+At least one is required. A refused option or value gives exit status 1 and no request is sent.
 
-GitHub and GitLab do not get every option yet: GitHub is sent =--description=, =--visibility=, =--default-branch= and =--homepage=; GitLab =--description=, =--visibility= and =--default-branch=. The others are ignored there.
+- *Forgejo, Gitea:* there is no internal visibility for a repository (it follows from the owner's), so only =public= and =private= are accepted.
+- *GitHub:* =public=, =private= and =internal= are sent; GitHub rejects =internal= where the account has no such visibility.
+- *GitLab:* =public=, =private= and =internal= are accepted. The issue and wiki switches send =enabled= (everyone with access) or =disabled=. =--homepage= and =--enable-projects= / =--disable-projects= have no equivalent. =--archive= and =--unarchive= are separate requests, so they cannot be combined with other options: run two edits.
 
 ** Clone URL
 =clone= builds the URL from the named repository. When the current checkout's remote uses SSH the URL is =git@HOST:OWNER/REPO.git=, where =HOST= is the configured =ssh_host= if the forge's =default_host= is meant; otherwise it is =https://HOST/OWNER/REPO.git=. A port or user name in the current remote is not carried over: put them in =~/.ssh/config= under the =ssh_host= alias.

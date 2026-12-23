@@ -850,6 +850,206 @@ test_gitea_style_repo_edit_refusals(gconstpointer data)
 		GCTL_ERROR_INVALID_ARGS, "no repository setting");
 }
 
+/*
+ * build_repo_edit:
+ * @type: GitHub or GitLab
+ * @pairs: %NULL-terminated key, value, key, value...
+ * @error: return location for a #GError
+ */
+static GctlHttpRequest *
+build_repo_edit(
+	GctlForgeType        type,
+	const gchar * const *pairs,
+	GError             **error
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	GctlForge *forge;
+	guint i;
+
+	forge = get_forge(type);
+	if (forge == NULL)
+		return NULL;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	for (i = 0; pairs[i] != NULL; i += 2)
+		g_hash_table_insert(params, g_strdup(pairs[i]),
+			g_strdup(pairs[i + 1]));
+
+	ctx = gctl_forge_context_new(type, NULL, "me", "tools", "x.example");
+	return gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_REPO,
+		GCTL_VERB_EDIT, ctx, params, error);
+}
+
+/* one param gives exactly this method, URL ending and body */
+static void
+check_edit_request(
+	GctlForgeType  type,
+	const gchar   *key,
+	const gchar   *value,
+	const gchar   *method,
+	const gchar   *suffix,
+	const gchar   *body
+){
+	const gchar *pairs[] = { key, value, NULL };
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!modules_available) {
+		g_test_skip("Module directory not available");
+		return;
+	}
+
+	req = build_repo_edit(type, pairs, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(req);
+	g_assert_cmpstr(gctl_http_request_get_method(req), ==, method);
+	g_assert_true(g_str_has_suffix(gctl_http_request_get_url(req),
+		suffix));
+	g_assert_cmpstr(gctl_http_request_get_body(req), ==, body);
+}
+
+/* the params give no request, this error code and this text */
+static void
+check_edit_error(
+	GctlForgeType        type,
+	const gchar * const *pairs,
+	gint                 code,
+	const gchar         *part
+){
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!modules_available) {
+		g_test_skip("Module directory not available");
+		return;
+	}
+
+	req = build_repo_edit(type, pairs, &error);
+	g_assert_null(req);
+	g_assert_error(error, GCTL_ERROR, code);
+	g_assert_nonnull(strstr(error->message, part));
+}
+
+static void
+test_github_repo_edit_keys(void)
+{
+	static const gchar * const cases[][3] = {
+		{ "description", "text", "{\"description\":\"text\"}" },
+		{ "default_branch", "main", "{\"default_branch\":\"main\"}" },
+		{ "homepage", "https://x.example/",
+		  "{\"homepage\":\"https://x.example/\"}" },
+		{ "private", "true", "{\"private\":true}" },
+		{ "private", "false", "{\"private\":false}" },
+		{ "visibility", "public", "{\"visibility\":\"public\"}" },
+		{ "visibility", "private", "{\"visibility\":\"private\"}" },
+		{ "visibility", "internal", "{\"visibility\":\"internal\"}" },
+		{ "archive", "true", "{\"archived\":true}" },
+		{ "archive", "false", "{\"archived\":false}" },
+		{ "enable_issues", "true", "{\"has_issues\":true}" },
+		{ "enable_issues", "false", "{\"has_issues\":false}" },
+		{ "enable_wiki", "true", "{\"has_wiki\":true}" },
+		{ "enable_wiki", "false", "{\"has_wiki\":false}" },
+		{ "enable_projects", "true", "{\"has_projects\":true}" },
+		{ "enable_projects", "false", "{\"has_projects\":false}" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+		check_edit_request(GCTL_FORGE_TYPE_GITHUB, cases[i][0],
+			cases[i][1], "PATCH", "/repos/me/tools", cases[i][2]);
+}
+
+static void
+test_github_repo_edit_refusals(void)
+{
+	static const gchar * const secret[] = { "visibility", "secret", NULL };
+	static const gchar * const blank[] = { "visibility", "", NULL };
+	static const gchar * const none[] = { NULL };
+
+	check_edit_error(GCTL_FORGE_TYPE_GITHUB, secret,
+		GCTL_ERROR_INVALID_ARGS, "public, private, internal");
+	check_edit_error(GCTL_FORGE_TYPE_GITHUB, blank,
+		GCTL_ERROR_INVALID_ARGS, "public, private, internal");
+	check_edit_error(GCTL_FORGE_TYPE_GITHUB, none,
+		GCTL_ERROR_INVALID_ARGS, "no repository setting");
+}
+
+static void
+test_gitlab_repo_edit_keys(void)
+{
+	static const gchar * const cases[][3] = {
+		{ "description", "text", "{\"description\":\"text\"}" },
+		{ "default_branch", "main", "{\"default_branch\":\"main\"}" },
+		{ "visibility", "public", "{\"visibility\":\"public\"}" },
+		{ "visibility", "private", "{\"visibility\":\"private\"}" },
+		{ "visibility", "internal", "{\"visibility\":\"internal\"}" },
+		{ "enable_issues", "true",
+		  "{\"issues_access_level\":\"enabled\"}" },
+		{ "enable_issues", "false",
+		  "{\"issues_access_level\":\"disabled\"}" },
+		{ "enable_wiki", "true",
+		  "{\"wiki_access_level\":\"enabled\"}" },
+		{ "enable_wiki", "false",
+		  "{\"wiki_access_level\":\"disabled\"}" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+		check_edit_request(GCTL_FORGE_TYPE_GITLAB, cases[i][0],
+			cases[i][1], "PUT", "/projects/me%2Ftools",
+			cases[i][2]);
+}
+
+static void
+test_gitlab_repo_edit_archive(void)
+{
+	check_edit_request(GCTL_FORGE_TYPE_GITLAB, "archive", "true",
+		"POST", "/projects/me%2Ftools/archive", NULL);
+	check_edit_request(GCTL_FORGE_TYPE_GITLAB, "archive", "false",
+		"POST", "/projects/me%2Ftools/unarchive", NULL);
+}
+
+static void
+test_gitlab_repo_edit_refusals(void)
+{
+	static const gchar * const homepage[] = {
+		"homepage", "https://x.example/", NULL
+	};
+	static const gchar * const projects_on[] = {
+		"enable_projects", "true", NULL
+	};
+	static const gchar * const projects_off[] = {
+		"enable_projects", "false", "description", "text", NULL
+	};
+	static const gchar * const secret[] = { "visibility", "secret", NULL };
+	static const gchar * const blank[] = { "visibility", "", NULL };
+	static const gchar * const mixed[] = {
+		"archive", "true", "description", "text", NULL
+	};
+	static const gchar * const mixed_level[] = {
+		"archive", "false", "enable_wiki", "false", NULL
+	};
+	static const gchar * const none[] = { NULL };
+
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, homepage,
+		GCTL_ERROR_FORGE_UNSUPPORTED, "--homepage");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, projects_on,
+		GCTL_ERROR_FORGE_UNSUPPORTED, "--enable-projects");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, projects_off,
+		GCTL_ERROR_FORGE_UNSUPPORTED, "--disable-projects");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, secret,
+		GCTL_ERROR_INVALID_ARGS, "public, private, internal");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, blank,
+		GCTL_ERROR_INVALID_ARGS, "public, private, internal");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, mixed,
+		GCTL_ERROR_INVALID_ARGS, "two separate edits");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, mixed_level,
+		GCTL_ERROR_INVALID_ARGS, "two separate edits");
+	check_edit_error(GCTL_FORGE_TYPE_GITLAB, none,
+		GCTL_ERROR_INVALID_ARGS, "no repository setting");
+}
+
 int
 main(
 	int     argc,
@@ -916,6 +1116,16 @@ main(
 	g_test_add_data_func("/forge-request/gitea/repo-edit-refusals",
 		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITEA),
 		test_gitea_style_repo_edit_refusals);
+	g_test_add_func("/forge-request/github/repo-edit-keys",
+		test_github_repo_edit_keys);
+	g_test_add_func("/forge-request/github/repo-edit-refusals",
+		test_github_repo_edit_refusals);
+	g_test_add_func("/forge-request/gitlab/repo-edit-keys",
+		test_gitlab_repo_edit_keys);
+	g_test_add_func("/forge-request/gitlab/repo-edit-archive",
+		test_gitlab_repo_edit_archive);
+	g_test_add_func("/forge-request/gitlab/repo-edit-refusals",
+		test_gitlab_repo_edit_refusals);
 	g_test_add_func("/forge-request/github/api-passthrough",
 		test_github_api_passthrough);
 	g_test_add_func("/forge-request/github/parse-pr-rest",

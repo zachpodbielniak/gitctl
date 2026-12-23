@@ -118,7 +118,6 @@ github_build_body(
 	static const gchar *issue_create[] = { "title", "body", NULL };
 	static const gchar *issue_edit[] = { "title", "body", NULL };
 	static const gchar *repo_create[] = { "name", "description", "private", "homepage", NULL };
-	static const gchar *repo_edit[] = { "description", "visibility", "homepage", "default_branch", "private", NULL };
 	static const gchar *release_create[] = { "tag_name", "name", "body", "draft", "prerelease", NULL };
 	static const gchar *label_create[] = { "name", "color", "description", NULL };
 	static const gchar *comment[] = { "body", NULL };
@@ -186,8 +185,6 @@ github_build_body(
 		return json_keys(params, issue_edit);
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE)
 		return json_keys(params, repo_create);
-	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_EDIT)
-		return json_keys(params, repo_edit);
 	if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
 		g_autoptr(GHashTable) mapped = NULL;
 		const gchar *tag;
@@ -233,6 +230,64 @@ github_build_body(
 	}
 
 	return json_keys(params, NULL);
+}
+
+/*
+ * github_repo_edit_json:
+ * @params: (nullable): the repo edit params, as the CLI names them
+ * @error: (nullable): return location for a #GError
+ *
+ * Builds the `PATCH /repos/{owner}/{repo}` body.  GitHub calls the
+ * archive and feature switches `archived`, `has_issues`, `has_wiki` and
+ * `has_projects`.  A visibility it does not have, and an edit that
+ * changes nothing, are errors, so no request is sent for them.
+ *
+ * Returns: (transfer full) (nullable): the body, or %NULL with @error set
+ */
+static gchar *
+github_repo_edit_json(
+	GHashTable  *params,
+	GError     **error
+){
+	/* our param name, then the API's */
+	static const gchar * const names[][2] = {
+		{ "description",     "description" },
+		{ "visibility",      "visibility" },
+		{ "default_branch",  "default_branch" },
+		{ "private",         "private" },
+		{ "homepage",        "homepage" },
+		{ "archive",         "archived" },
+		{ "enable_issues",   "has_issues" },
+		{ "enable_wiki",     "has_wiki" },
+		{ "enable_projects", "has_projects" }
+	};
+	const gchar *keys[G_N_ELEMENTS(names) + 1];
+	g_autoptr(GHashTable) mapped = NULL;
+	const gchar *visibility;
+	gchar *body;
+
+	/* "internal" exists on GitHub Enterprise; the server checks that */
+	visibility = gctl_api_param(params, "visibility");
+	if (visibility != NULL &&
+	    g_strcmp0(visibility, "public") != 0 &&
+	    g_strcmp0(visibility, "private") != 0 &&
+	    g_strcmp0(visibility, "internal") != 0)
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			"unknown visibility '%s' "
+			"(valid on GitHub: public, private, internal)",
+			visibility);
+		return NULL;
+	}
+
+	mapped = gctl_api_rename_params(params, names, G_N_ELEMENTS(names),
+	                                keys);
+	body = gctl_api_json_object_from_params(mapped, keys);
+	if (body == NULL)
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			"no repository setting that GitHub can change was given");
+
+	return body;
 }
 
 static GctlHttpRequest *
@@ -322,6 +377,10 @@ github_forge_build_request(
 				path = "/user/repos";
 			return req(context, "POST", path, params, body);
 		case GCTL_VERB_EDIT:
+			/* built here, not in github_build_body(): it can refuse */
+			body = github_repo_edit_json(params, error);
+			if (body == NULL)
+				return NULL;
 			return req(context, "PATCH", "/repos/{owner}/{repo}", params, body);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/repos/{owner}/{repo}", params, NULL);

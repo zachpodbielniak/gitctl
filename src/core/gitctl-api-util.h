@@ -81,6 +81,14 @@ gctl_api_webhook_json(
 	const gchar  *id_value
 );
 
+GHashTable *
+gctl_api_rename_params(
+	GHashTable            *params,
+	const gchar * const  (*names)[2],
+	guint                  n_names,
+	const gchar          **keys
+);
+
 gchar *
 gctl_api_gitea_repo_edit_json(
 	GHashTable   *params,

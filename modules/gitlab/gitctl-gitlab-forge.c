@@ -242,9 +242,15 @@ gitlab_build_body(
 	GctlVerb          verb,
 	GHashTable       *params
 ){
+	/* our param name, then the project attribute */
+	static const gchar * const access_levels[][2] = {
+		{ "enable_issues", "issues_access_level" },
+		{ "enable_wiki",   "wiki_access_level" }
+	};
 	const gchar *val;
 	GString *out;
 	gboolean first;
+	guint i;
 
 	if (kind == GCTL_RESOURCE_KIND_MIRROR) {
 		val = gctl_api_param(params, "body");
@@ -318,6 +324,26 @@ gitlab_build_body(
 		ADD_STR("description", "description");
 		ADD_STR("visibility", "visibility");
 		ADD_STR("default_branch", "default_branch");
+
+		/* the on/off switches are access levels, sent as strings */
+		for (i = 0; i < G_N_ELEMENTS(access_levels); i++) {
+			val = gctl_api_param(params, access_levels[i][0]);
+			if (val == NULL)
+				continue;
+			if (g_strcmp0(val, "true") == 0)
+				val = "enabled";
+			else if (g_strcmp0(val, "false") == 0)
+				val = "disabled";
+			if (!first) g_string_append_c(out, ',');
+			first = FALSE;
+			{
+				g_autofree gchar *esc = NULL;
+
+				esc = gctl_api_json_escape(val);
+				g_string_append_printf(out, "\"%s\":\"%s\"",
+					access_levels[i][1], esc);
+			}
+		}
 	} else if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
 		ADD_STR("tag_name", "tag");
 		ADD_STR("name", "title");
@@ -358,6 +384,85 @@ gitlab_build_body(
 
 	g_string_append_c(out, '}');
 	return g_string_free(out, FALSE);
+}
+
+/*
+ * gitlab_repo_edit_request:
+ * @context: the target project
+ * @params: (nullable): the repo edit params, as the CLI names them
+ * @body: (nullable): the `PUT /projects/{project}` body built from @params
+ * @error: (nullable): return location for a #GError
+ *
+ * Picks the one request a `repo edit` maps to.  Archiving is not a
+ * project attribute but its own POST, so it cannot be combined with
+ * other settings.  Settings GitLab has no equivalent for, a visibility
+ * it does not have and an edit that changes nothing are errors.
+ *
+ * Returns: (transfer full) (nullable): the request, or %NULL with @error set
+ */
+static GctlHttpRequest *
+gitlab_repo_edit_request(
+	GctlForgeContext  *context,
+	GHashTable        *params,
+	const gchar       *body,
+	GError           **error
+){
+	/* our param name, then the option the user typed */
+	static const gchar * const unsupported[][2] = {
+		{ "homepage",        "--homepage" },
+		{ "enable_projects", "--enable-projects/--disable-projects" }
+	};
+	const gchar *visibility;
+	const gchar *archive;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(unsupported); i++) {
+		if (gctl_api_param(params, unsupported[i][0]) == NULL)
+			continue;
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_UNSUPPORTED,
+			"GitLab has no project setting for %s",
+			unsupported[i][1]);
+		return NULL;
+	}
+
+	visibility = gctl_api_param(params, "visibility");
+	if (visibility != NULL &&
+	    g_strcmp0(visibility, "public") != 0 &&
+	    g_strcmp0(visibility, "private") != 0 &&
+	    g_strcmp0(visibility, "internal") != 0)
+	{
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			"unknown visibility '%s' "
+			"(valid on GitLab: public, private, internal)",
+			visibility);
+		return NULL;
+	}
+
+	/* a body means there is something other than archiving to set */
+	archive = gctl_api_param(params, "archive");
+	if (archive != NULL) {
+		if (body != NULL) {
+			g_set_error(error, GCTL_ERROR,
+				GCTL_ERROR_INVALID_ARGS,
+				"GitLab cannot archive or unarchive together "
+				"with other settings; run them as two "
+				"separate edits");
+			return NULL;
+		}
+		return req(context, "POST",
+			g_strcmp0(archive, "true") == 0 ?
+				"/projects/{project}/archive" :
+				"/projects/{project}/unarchive",
+			params, NULL);
+	}
+
+	if (body == NULL) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			"no repository setting that GitLab can change was given");
+		return NULL;
+	}
+
+	return req(context, "PUT", "/projects/{project}", params, body);
 }
 
 static GctlHttpRequest *
@@ -446,7 +551,8 @@ gitlab_forge_build_request(
 				return req(context, "POST", "/groups/{owner}/projects", params, body);
 			return req(context, "POST", "/projects", params, body);
 		case GCTL_VERB_EDIT:
-			return req(context, "PUT", "/projects/{project}", params, body);
+			return gitlab_repo_edit_request(context, params, body,
+			                                error);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/projects/{project}", params, NULL);
 		case GCTL_VERB_FORK:
