@@ -843,42 +843,6 @@ repo_build_push_mirror_body(
 	return json_str;
 }
 
-/* ── Destination context ─────────────────────────────────────────────── */
-
-/*
- * repo_context_new:
- * @app: the #GctlApp instance
- * @forge_type: the forge
- * @remote_url: (nullable): the remote URL, if there is one
- * @owner: (nullable): owner or nested namespace
- * @repo: (nullable): repository name
- * @host: (nullable): the forge's host
- *
- * A context for a repository that is not the resolver's.  Like the
- * resolver it takes the API address from the config (api_url), so that
- * the request reaches the server the config names for @host.
- *
- * Returns: (transfer full): the context
- */
-static GctlForgeContext *
-repo_context_new(
-	GctlApp       *app,
-	GctlForgeType  forge_type,
-	const gchar   *remote_url,
-	const gchar   *owner,
-	const gchar   *repo,
-	const gchar   *host
-){
-	GctlForgeContext *context;
-
-	context = gctl_forge_context_new(
-		forge_type, remote_url, owner, repo, host);
-	gctl_forge_context_set_api_base(context,
-		gctl_config_get_api_url_for_host(
-			gctl_app_get_config(app), forge_type, host));
-	return context;
-}
-
 /* ── Mirror setup helper ─────────────────────────────────────────────── */
 
 /**
@@ -975,7 +939,9 @@ repo_add_push_mirror(
 	const gchar *owner;
 	const gchar *repo;
 	const gchar *stderr_text;
+	g_autofree gchar *shown_url = NULL;
 
+	shown_url = gctl_cmd_url_for_message(url);
 	forge_type = gctl_forge_context_get_forge_type(context);
 	forge = gctl_module_manager_find_forge(
 		gctl_app_get_module_manager(app), forge_type);
@@ -994,7 +960,7 @@ repo_add_push_mirror(
 	{
 		g_printerr("warning: push mirrors not supported on %s, "
 		           "skipping mirror to %s\n",
-		           gctl_forge_type_to_string(forge_type), url);
+		           gctl_forge_type_to_string(forge_type), shown_url);
 		return;
 	}
 
@@ -1003,7 +969,7 @@ repo_add_push_mirror(
 	if (owner == NULL || repo == NULL)
 	{
 		g_printerr("warning: cannot determine owner/repo for "
-		           "push mirror, skipping mirror to %s\n", url);
+		           "push mirror, skipping mirror to %s\n", shown_url);
 		return;
 	}
 
@@ -1022,15 +988,16 @@ repo_add_push_mirror(
 	if (result == NULL)
 	{
 		g_printerr("warning: push mirror setup failed for %s: %s\n",
-		           url, error != NULL ? error->message
-		                              : "unknown error");
+		           shown_url, error != NULL ? error->message
+		                                    : "unknown error");
 		return;
 	}
 
 	if (gctl_command_result_get_exit_code(result) != 0)
 	{
 		stderr_text = gctl_command_result_get_stderr(result);
-		g_printerr("warning: push mirror setup failed for %s", url);
+		g_printerr("warning: push mirror setup failed for %s",
+		           shown_url);
 		if (stderr_text != NULL && stderr_text[0] != '\0')
 			g_printerr(": %s", stderr_text);
 		g_printerr("\n");
@@ -1039,7 +1006,7 @@ repo_add_push_mirror(
 
 	if (gctl_app_get_verbose(app) && !gctl_app_get_dry_run(app))
 		g_printerr("note: push mirror to %s configured successfully\n",
-		           url);
+		           shown_url);
 }
 
 /**
@@ -1048,7 +1015,7 @@ repo_add_push_mirror(
  * @mirror_url: the destination mirror URL
  * @source_context: the source forge context (the repo we just created)
  * @sync_on_commit: whether to sync on every push
- * @make_private: whether to create destination repos as private
+ * @make_private: whether the destination has to be private
  * @make_public: whether to create destination repos as public
  * @branch_filter: (nullable): comma-separated branch filter, e.g.
  *     "master,hotfix*"; %NULL mirrors every branch
@@ -1058,13 +1025,18 @@ repo_add_push_mirror(
  *
  * 1. Parsing the mirror URL to extract host, owner, and repo
  * 2. Looking up the destination forge type from config
- * 3. Creating a blank repo on the destination (ignoring errors)
- * 4. Ensuring the repo's visibility matches --public/--private
- * 5. Adding a push mirror on the source forge pointing to the dest
+ * 3. Creating the destination and seeing to its visibility, see
+ *    gctl_cmd_prepare_mirror_destination()
+ * 4. Adding a push mirror on the source forge pointing to the dest
  *
- * On any failure, a warning is printed and execution continues.
+ * With @make_private the mirror is added only to a repository that its
+ * forge confirms to be private; one that cannot be checked is an error
+ * too.  Any other failure prints a warning and execution continues.
+ *
+ * Returns: %FALSE after printing the error if @make_private and the
+ *     destination is not confirmed private
  */
-static void
+static gboolean
 setup_mirror_to(
 	GctlApp          *app,
 	const gchar      *mirror_url,
@@ -1075,28 +1047,26 @@ setup_mirror_to(
 	const gchar      *branch_filter
 ){
 	GctlConfig *config;
-	GctlModuleManager *mm;
+	g_autofree gchar *shown_url = NULL;
 	g_autofree gchar *dest_host = NULL;
 	g_autofree gchar *dest_owner = NULL;
 	g_autofree gchar *dest_repo = NULL;
 	GctlForgeType dest_forge_type;
 	GctlForge *dest_forge;
 	g_autofree gchar *token = NULL;
-	gboolean verbose;
 
 	config = gctl_app_get_config(app);
-	mm = gctl_app_get_module_manager(app);
-	verbose = gctl_app_get_verbose(app);
+	shown_url = gctl_cmd_url_for_message(mirror_url);
 
 	/* Step 1: Parse the mirror URL */
 	if (!repo_parse_mirror_url(mirror_url, &dest_host, &dest_owner, &dest_repo))
 	{
-		g_printerr("warning: could not parse mirror URL '%s', skipping\n",
-		           mirror_url);
-		return;
+		g_printerr("%s: could not parse mirror URL '%s', skipping\n",
+		           make_private ? "error" : "warning", shown_url);
+		return !make_private;
 	}
 
-	if (verbose)
+	if (gctl_app_get_verbose(app))
 		g_printerr("note: setting up mirror to %s/%s on %s\n",
 		           dest_owner, dest_repo, dest_host);
 
@@ -1104,88 +1074,42 @@ setup_mirror_to(
 	dest_forge_type = gctl_config_get_forge_for_host(config, dest_host);
 	if (dest_forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 	{
-		g_printerr("warning: unknown forge for host '%s', skipping mirror\n",
-		           dest_host);
-		return;
+		if (make_private)
+			g_printerr("error: cannot check that %s/%s on %s is "
+			           "private: unknown forge for host '%s'. Add "
+			           "the host to forges.<name>.hosts in the "
+			           "config, or add the mirror without a check "
+			           "with 'mirror add --no-create-repo'\n",
+			           dest_owner, dest_repo, dest_host, dest_host);
+		else
+			g_printerr("warning: unknown forge for host '%s', "
+			           "skipping mirror\n", dest_host);
+		return !make_private;
 	}
 
-	/* Step 3: Find the dest forge module */
-	dest_forge = gctl_module_manager_find_forge(mm, dest_forge_type);
+	dest_forge = gctl_module_manager_find_forge(
+		gctl_app_get_module_manager(app), dest_forge_type);
 	if (dest_forge == NULL)
 	{
-		g_printerr("warning: no module for %s, skipping mirror\n",
-		           gctl_forge_type_to_string(dest_forge_type));
-		return;
+		g_printerr("%s: no module for %s, skipping mirror to "
+		           "%s/%s on %s\n",
+		           make_private ? "error" : "warning",
+		           gctl_forge_type_to_string(dest_forge_type),
+		           dest_owner, dest_repo, dest_host);
+		return !make_private;
 	}
 
-	/* Step 4: Create the dest repo (ignore errors -- may already exist) */
-	{
-		g_autoptr(GctlForgeContext) dest_context = NULL;
-		g_autoptr(GHashTable) create_params = NULL;
-		g_autoptr(GError) create_error = NULL;
-		g_autoptr(GctlCommandResult) create_result = NULL;
-
-
-		dest_context = repo_context_new(
-		    app, dest_forge_type, mirror_url,
-		    dest_owner, dest_repo,
-		    dest_host);
-
-		create_params = g_hash_table_new_full(
-		    g_str_hash, g_str_equal, g_free, g_free);
-		g_hash_table_insert(create_params,
-		                    g_strdup("name"), g_strdup(dest_repo));
-		if (dest_owner != NULL)
-			g_hash_table_insert(create_params,
-			    g_strdup("owner"), g_strdup(dest_owner));
-		if (make_private)
-			g_hash_table_insert(create_params,
-			    g_strdup("private"), g_strdup("true"));
-		if (make_public)
-			g_hash_table_insert(create_params,
-			    g_strdup("public"), g_strdup("true"));
-
-		if (verbose)
-			g_printerr("note: creating destination repo %s/%s on %s\n",
-			           dest_owner, dest_repo,
-			           gctl_forge_type_to_string(dest_forge_type));
-
-		create_result = gctl_cmd_forge_call(
-		    app, dest_forge, dest_context,
-		    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE,
-		    create_params, &create_error);
-
-		if (create_result == NULL)
-		{
-			g_printerr("warning: repo creation on %s failed: %s\n",
-			           gctl_forge_type_to_string(dest_forge_type),
-			           create_error ? create_error->message : "unknown error");
-		}
-		else if (gctl_command_result_get_exit_code(create_result) != 0)
-		{
-			g_printerr("warning: repo creation on %s failed "
-			           "(may already exist), continuing\n",
-			           gctl_forge_type_to_string(dest_forge_type));
-		}
-	}
-
-	/* Step 4b: Ensure visibility matches --public/--private */
-	if ((make_private || make_public) && dest_forge != NULL)
-	{
-		g_autoptr(GctlForgeContext) vis_context = NULL;
-
-		vis_context = repo_context_new(
-		    app, dest_forge_type, mirror_url,
-		    dest_owner, dest_repo,
-		    dest_host);
-
-		gctl_cmd_ensure_repo_visibility(
-		    dest_forge, vis_context, gctl_app_get_http_client(app),
-		    dest_forge_type, make_private, verbose);
-	}
+	/* Step 3: Create the dest repo; private wins over public */
+	if (!gctl_cmd_prepare_mirror_destination(
+	        app, dest_forge, mirror_url,
+	        dest_host, dest_owner, dest_repo,
+	        make_private ? GCTL_DEST_VISIBILITY_PRIVATE
+	        : make_public ? GCTL_DEST_VISIBILITY_PUBLIC
+	        : GCTL_DEST_VISIBILITY_ANY))
+		return FALSE;
 
 	/*
-	 * Step 5: Add push mirror on the SOURCE forge.  Auto-detect the
+	 * Step 4: Add push mirror on the SOURCE forge.  Auto-detect the
 	 * username from the destination URL's owner and the token from the
 	 * per-forge flag, else from the destination host's credentials.
 	 * This matches the behavior of gitctl mirror add.
@@ -1195,12 +1119,120 @@ setup_mirror_to(
 	    !gctl_cmd_choose_host_token(app, dest_forge_type, dest_host,
 	                                TRUE, &token))
 	{
-		g_printerr("warning: skipping mirror to %s\n", mirror_url);
-		return;
+		g_printerr("warning: skipping mirror to %s\n", shown_url);
+		return TRUE;
 	}
 	repo_add_push_mirror(app, source_context, mirror_url,
 	                     dest_owner, token, sync_on_commit,
 	                     branch_filter);
+	return TRUE;
+}
+
+/*
+ * repo_setup_mirrors:
+ * @app: the #GctlApp instance
+ * @urls: (nullable): the --mirror-to URLs
+ * @created: the context of the new repository
+ * @sync_on_commit: whether to sync on every push
+ * @make_private: whether the destinations have to be private
+ * @make_public: whether to create destination repos as public
+ * @branch_filter: (nullable): comma-separated branch filter
+ *
+ * Runs setup_mirror_to() for every URL, also after one was refused.
+ *
+ * Returns: %FALSE after printing what was not done if one was refused
+ */
+static gboolean
+repo_setup_mirrors(
+	GctlApp           *app,
+	gchar            **urls,
+	GctlForgeContext  *created,
+	gboolean           sync_on_commit,
+	gboolean           make_private,
+	gboolean           make_public,
+	const gchar       *branch_filter
+){
+	g_autoptr(GString) refused = NULL;
+	gint i;
+
+	refused = g_string_new(NULL);
+	for (i = 0; urls != NULL && urls[i] != NULL; i++)
+	{
+		g_autofree gchar *shown_url = NULL;
+
+		if (setup_mirror_to(app, urls[i], created, sync_on_commit,
+		                    make_private, make_public, branch_filter))
+			continue;
+		shown_url = gctl_cmd_url_for_message(urls[i]);
+		g_string_append_printf(refused, "%spush mirror to %s",
+			refused->len > 0 ? ", " : "", shown_url);
+	}
+	if (refused->len == 0)
+		return TRUE;
+
+	/* in a dry run there is no repository */
+	if (gctl_app_get_dry_run(app))
+		g_printerr("error: would not be done: %s\n", refused->str);
+	else
+		g_printerr("error: repository '%s/%s' WAS created. "
+		           "Not done: %s\n",
+		           gctl_forge_context_get_owner(created),
+		           gctl_forge_context_get_repo_name(created),
+		           refused->str);
+	return FALSE;
+}
+
+/*
+ * repo_ensure_created_visibility:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @created: the context of the new repository
+ * @want_private: %TRUE for private, %FALSE for public
+ * @pending: (nullable): the steps after this one, for the error message
+ *
+ * The visibility of the repository that was just created.  One that has
+ * to be private and is not confirmed to be is an error, and the caller
+ * must stop: the next steps would bring code there.
+ *
+ * Returns: %FALSE after printing that error
+ */
+static gboolean
+repo_ensure_created_visibility(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *created,
+	gboolean          want_private,
+	const gchar      *pending
+){
+	g_autofree gchar *reason = NULL;
+	const gchar *owner;
+	const gchar *repo;
+	const gchar *host;
+
+	if (gctl_cmd_ensure_repo_visibility(
+	        app, forge, created, want_private, &reason))
+		return TRUE;
+
+	owner = gctl_forge_context_get_owner(created);
+	repo = gctl_forge_context_get_repo_name(created);
+	host = gctl_forge_context_get_host(created);
+	if (host == NULL)
+		host = gctl_forge_type_to_string(
+			gctl_forge_context_get_forge_type(created));
+
+	if (!want_private)
+	{
+		g_printerr("warning: %s/%s on %s is not confirmed public: "
+		           "%s\n", owner, repo, host, reason);
+		return TRUE;
+	}
+
+	g_printerr("error: repository '%s/%s' on %s WAS created, but is not "
+	           "confirmed private: %s.%s%s\n",
+	           owner, repo, host, reason,
+	           pending != NULL ? " Not done: " : "",
+	           pending != NULL ? pending : "");
+	return FALSE;
 }
 
 /* ── repo create: where the repository is ────────────────────────────── */
@@ -1593,6 +1625,7 @@ cmd_repo_create(
 	g_autoptr(GString) pending = NULL;
 	g_autofree gchar *owner = NULL;
 	g_autofree gchar *repo_name = NULL;
+	gsize after_visibility;
 	GctlForge *forge = NULL;
 	const gchar *branch;
 	gboolean sent_owner;
@@ -1737,6 +1770,7 @@ cmd_repo_create(
 		g_string_append(pending, ", default branch");
 	if (is_public || is_private)
 		g_string_append(pending, ", visibility");
+	after_visibility = pending->len;
 	if (opt_mirror_to != NULL)
 		g_string_append(pending, ", push mirrors");
 	if (clone_after || clone_ssh)
@@ -1779,21 +1813,19 @@ cmd_repo_create(
 	 * The create request only says "private"; --public relies on the
 	 * forge's default, which may still be private.
 	 */
-	if (is_public || is_private)
-		gctl_cmd_ensure_repo_visibility(
-			forge, created, gctl_app_get_http_client(app),
-			gctl_forge_context_get_forge_type(created),
-			is_private, gctl_app_get_verbose(app));
-
-	if (opt_mirror_to != NULL)
+	if ((is_public || is_private) &&
+	    !repo_ensure_created_visibility(
+	        app, forge, created, is_private,
+	        pending->len > after_visibility
+	            ? pending->str + after_visibility + 2 : NULL))
 	{
-		gint m;
-
-		for (m = 0; opt_mirror_to[m] != NULL; m++)
-			setup_mirror_to(app, opt_mirror_to[m], created,
-			                sync_on_commit, is_private, is_public,
-			                mirror_branch_filter);
+		ret = 1;
+		goto out;
 	}
+
+	if (!repo_setup_mirrors(app, opt_mirror_to, created, sync_on_commit,
+	                        is_private, is_public, mirror_branch_filter))
+		ret = 1;
 
 	if (clone_after || clone_ssh)
 		repo_clone_created(app, created, clone_ssh, branch);
@@ -2288,6 +2320,7 @@ cmd_repo_mass_migrate(
 	g_autoptr(GError) error = NULL;
 	gboolean is_dry_run;
 	guint total, succeeded, failed;
+	gboolean mirrors_refused;
 	guint i;
 
 	is_dry_run = gctl_executor_get_dry_run(executor);
@@ -2339,7 +2372,7 @@ cmd_repo_mass_migrate(
 		g_autoptr(GctlCommandResult) list_result = NULL;
 
 
-		src_context = repo_context_new(
+		src_context = gctl_cmd_repo_context_new(
 		    app, source_forge_type, NULL, source_owner, NULL,
 		    source_host);
 
@@ -2440,6 +2473,7 @@ cmd_repo_mass_migrate(
 	/* Step 3: Migrate each repo */
 	succeeded = 0;
 	failed = 0;
+	mirrors_refused = FALSE;
 
 	for (i = 0; i < total; i++)
 	{
@@ -2530,7 +2564,7 @@ cmd_repo_mass_migrate(
 		}
 
 		/* Build destination context for this repo */
-		dest_ctx = repo_context_new(
+		dest_ctx = gctl_cmd_repo_context_new(
 		    app, dest_forge_type, NULL, owner_on_dest, rname,
 		    dest_host);
 
@@ -2593,15 +2627,12 @@ cmd_repo_mass_migrate(
 				per_repo_url = g_strdup_printf("%s/%s",
 				    opt_migrate_mirror_to[m], rname);
 
-				if (verbose)
-					g_printerr("  mirror-to %s\n",
-					           per_repo_url);
-
-				setup_mirror_to(app, per_repo_url, dest_ctx,
-				               opt_migrate_sync_on_commit,
-				               opt_migrate_private,
-				               opt_migrate_public,
-				               mirror_branch_filter);
+				if (!setup_mirror_to(app, per_repo_url, dest_ctx,
+				                     opt_migrate_sync_on_commit,
+				                     opt_migrate_private,
+				                     opt_migrate_public,
+				                     mirror_branch_filter))
+					mirrors_refused = TRUE;
 			}
 		}
 	}
@@ -2613,7 +2644,7 @@ cmd_repo_mass_migrate(
 		g_printerr(", %u failed", failed);
 	g_printerr("\n");
 
-	return (failed > 0) ? 1 : 0;
+	return (failed > 0 || mirrors_refused) ? 1 : 0;
 }
 
 /**
@@ -2653,6 +2684,7 @@ cmd_repo_migrate(
 	GctlForgeType source_forge_type;
 	GctlForge *dest_forge;
 	const gchar *source_url;
+	g_autofree gchar *shown_source = NULL;
 	g_autofree gchar *source_token = NULL;
 	const gchar *dest_owner;
 	const gchar *dest_host;
@@ -2775,6 +2807,7 @@ cmd_repo_migrate(
 	}
 
 	source_url = argv[1];
+	shown_source = gctl_cmd_url_for_message(source_url);
 	config = gctl_app_get_config(app);
 	executor = gctl_app_get_executor(app);
 	mm = gctl_app_get_module_manager(app);
@@ -2806,7 +2839,7 @@ cmd_repo_migrate(
 	                           &source_owner, &source_repo))
 	{
 		g_printerr("error: could not parse source URL '%s'\n",
-		           source_url);
+		           shown_source);
 		ret = 1;
 		goto cleanup;
 	}
@@ -2876,7 +2909,7 @@ cmd_repo_migrate(
 	if (verbose)
 	{
 		g_printerr("note: migrating %s -> %s (repo: %s)\n",
-		           source_url,
+		           shown_source,
 		           gctl_forge_type_to_string(dest_forge_type),
 		           repo_name);
 		g_printerr("note: source forge: %s, service: %s\n",
@@ -2957,11 +2990,11 @@ cmd_repo_migrate(
 		g_autoptr(GctlCommandResult) create_result = NULL;
 		g_autoptr(GString) pending = NULL;
 		gboolean sent_owner;
-		gint m;
+		gsize after_visibility;
 
 		ret = 1;
 		sent_owner = repo_owner_is_org(dest_owner);
-		dest_context = repo_context_new(
+		dest_context = gctl_cmd_repo_context_new(
 		    app, dest_forge_type,
 		    NULL,           /* remote_url: not yet known */
 		    dest_owner,
@@ -3008,6 +3041,7 @@ cmd_repo_migrate(
 		pending = g_string_new(NULL);
 		if (opt_migrate_private || opt_migrate_public)
 			g_string_append(pending, "visibility, ");
+		after_visibility = pending->len;
 		if (opt_migrate_mirror_back)
 			g_string_append(pending, "mirror back, ");
 		if (opt_migrate_mirror_to != NULL)
@@ -3019,15 +3053,14 @@ cmd_repo_migrate(
 		                               pending->str);
 		if (created == NULL)
 			goto cleanup;
-		ret = 0;
 
 		/* Ensure visibility matches --public/--private. */
-		if (opt_migrate_private || opt_migrate_public)
-			gctl_cmd_ensure_repo_visibility(
-			    dest_forge, created,
-			    gctl_app_get_http_client(app),
-			    dest_forge_type, opt_migrate_private,
-			    verbose);
+		if ((opt_migrate_private || opt_migrate_public) &&
+		    !repo_ensure_created_visibility(
+		        app, dest_forge, created, opt_migrate_private,
+		        pending->str + after_visibility))
+			goto cleanup;
+		ret = 0;
 
 		/*
 		 * Now clone from source and push to destination.
@@ -3042,7 +3075,7 @@ cmd_repo_migrate(
 		           "complete migration, run:\n",
 		           gctl_forge_type_to_string(dest_forge_type));
 		g_printerr("  git clone --bare %s /tmp/%s.git\n",
-		           source_url, repo_name);
+		           shown_source, repo_name);
 		g_printerr("  cd /tmp/%s.git\n", repo_name);
 		g_printerr("  git push --mirror <dest-remote-url>\n");
 		g_printerr("  rm -rf /tmp/%s.git\n", repo_name);
@@ -3060,14 +3093,12 @@ cmd_repo_migrate(
 			                     mirror_branch_filter);
 
 		/* --mirror-to: push mirrors to additional destinations */
-		for (m = 0; opt_migrate_mirror_to != NULL &&
-		            opt_migrate_mirror_to[m] != NULL; m++)
-			setup_mirror_to(app, opt_migrate_mirror_to[m],
-			                created,
-			                opt_migrate_sync_on_commit,
-			                opt_migrate_private,
-			                opt_migrate_public,
-			                mirror_branch_filter);
+		if (!repo_setup_mirrors(app, opt_migrate_mirror_to, created,
+		                        opt_migrate_sync_on_commit,
+		                        opt_migrate_private,
+		                        opt_migrate_public,
+		                        mirror_branch_filter))
+			ret = 1;
 	}
 
 cleanup:

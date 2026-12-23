@@ -10,8 +10,8 @@
  * remove, sync, and get.
  *
  * The "add" verb constructs a JSON body for the forge API and
- * optionally creates the destination repository first via
- * --create-repo.
+ * creates the destination repository first, unless --no-create-repo is
+ * given.
  *
  * All verbs parse their options and delegate to gctl_cmd_execute_verb().
  */
@@ -312,6 +312,95 @@ cmd_mirror_list(
 
 /* ── mirror add ──────────────────────────────────────────────────────── */
 
+/*
+ * prepare_destination:
+ * @app: the #GctlApp instance
+ * @url: the --url
+ * @host: (nullable): its host, or %NULL if it could not be parsed
+ * @owner: (nullable): its owner or nested namespace
+ * @repo: (nullable): its repository name
+ * @visibility: what the repository has to be
+ * @is_explicit: whether --private was given
+ *
+ * Creates the destination of a mirror and sees to its visibility.
+ *
+ * A host that is in no forge's hosts cannot be asked.  That is an error
+ * with --private; if only the source is private it is a warning.  Where
+ * the forge is known, or the URL does not even say which host it is, a
+ * destination that has to be private and cannot be checked is an error.
+ *
+ * Returns: %FALSE after printing the error if there must be no mirror
+ */
+static gboolean
+prepare_destination(
+	GctlApp            *app,
+	const gchar        *url,
+	const gchar        *host,
+	const gchar        *owner,
+	const gchar        *repo,
+	GctlDestVisibility  visibility,
+	gboolean            is_explicit
+){
+	GctlForgeType forge_type;
+	GctlForge *forge;
+	gboolean needs_private;
+
+	needs_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+	if (host == NULL)
+	{
+		g_autofree gchar *shown_url = NULL;
+
+		if (!needs_private)
+			return TRUE;
+		shown_url = gctl_cmd_url_for_message(url);
+		g_printerr("error: cannot check that '%s' is private: the "
+		           "URL does not name a host, an owner and a "
+		           "repository. No mirror to it was added. Use "
+		           "--no-create-repo to add it without a check\n",
+		           shown_url);
+		return FALSE;
+	}
+
+	forge_type = gctl_config_get_forge_for_host(
+		gctl_app_get_config(app), host);
+	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+	{
+		if (!needs_private)
+			return TRUE;
+		if (!is_explicit)
+		{
+			g_printerr("warning: cannot check that %s/%s on %s is "
+			           "private, as the source may be: the host is "
+			           "in no forges.<name>.hosts of the config. "
+			           "Adding the mirror anyway\n",
+			           owner, repo, host);
+			return TRUE;
+		}
+		g_printerr("error: cannot check that %s/%s on %s is private: "
+		           "unknown forge. No mirror to it was added. Add the "
+		           "host to forges.<name>.hosts in the config, or use "
+		           "--no-create-repo to add it without a check\n",
+		           owner, repo, host);
+		return FALSE;
+	}
+
+	forge = gctl_module_manager_find_forge(
+		gctl_app_get_module_manager(app), forge_type);
+	if (forge == NULL)
+	{
+		if (!needs_private)
+			return TRUE;
+		g_printerr("error: cannot check that %s/%s on %s is private: "
+		           "no module for %s. No mirror to it was added\n",
+		           owner, repo, host,
+		           gctl_forge_type_to_string(forge_type));
+		return FALSE;
+	}
+
+	return gctl_cmd_prepare_mirror_destination(
+		app, forge, url, host, owner, repo, visibility);
+}
+
 /**
  * cmd_mirror_add:
  * @app: the #GctlApp instance
@@ -319,8 +408,9 @@ cmd_mirror_list(
  * @argv: remaining argument vector after verb
  *
  * Handles "gitctl mirror add --url <url> [options]".  Builds a JSON
- * request body and optionally creates the destination repository first
- * when --create-repo is specified.
+ * request body and creates the destination repository first, unless
+ * --no-create-repo is given.  A destination that has to be private gets
+ * the mirror only after its forge confirmed that it is.
  *
  * --branches restricts the mirror to a set of branch names and glob
  * patterns (Forgejo's branch filter), e.g. --branches 'master,hotfix*'.
@@ -353,6 +443,7 @@ cmd_mirror_add(
 	gboolean opt_private = FALSE;
 	gboolean opt_public = FALSE;
 	gboolean is_dry_run;
+	GctlDestVisibility visibility;
 	gint ret;
 	gint url_idx;
 
@@ -374,11 +465,11 @@ cmd_mirror_add(
 		{ "username", 0, 0, G_OPTION_ARG_STRING, &opt_username,
 		  "Username override for all destinations", "USER" },
 		{ "no-create-repo", 0, 0, G_OPTION_ARG_NONE, &skip_create_repo,
-		  "Skip creating the destination repo", NULL },
+		  "Do not create, change or check the destination repo", NULL },
 		{ "private", 'p', 0, G_OPTION_ARG_NONE, &opt_private,
-		  "Created repo is private (default: match source)", NULL },
+		  "Destination must be private (default: match source)", NULL },
 		{ "public", 0, 0, G_OPTION_ARG_NONE, &opt_public,
-		  "Created repo is public (default: match source)", NULL },
+		  "Destination is made public (default: match source)", NULL },
 		{ NULL }
 	};
 
@@ -477,85 +568,54 @@ cmd_mirror_add(
 		           "filter; --branches will be ignored\n");
 	}
 
+	/* Nothing below looks at a destination that is not created */
+	if (skip_create_repo && opt_private)
+		g_printerr("warning: with --no-create-repo gitctl does not "
+		           "check the destination: --private has no effect, "
+		           "and the repository may be public\n");
+
 	/*
-	 * Determine visibility for --create-repo.  Priority:
-	 * 1. Explicit --private or --public flag
-	 * 2. Query the source repo to match its visibility
-	 * 3. Default to private (safe fallback)
+	 * What the destination has to be, unless --no-create-repo leaves it
+	 * alone: private with --private (it wins over --public) and when the
+	 * source is not known to be public, else public.  Only --public may
+	 * change a repository that exists.
 	 */
-	if (!skip_create_repo && !opt_private && !opt_public)
+	visibility = GCTL_DEST_VISIBILITY_PRIVATE;
+	if (!skip_create_repo && !opt_private && opt_public)
 	{
+		visibility = GCTL_DEST_VISIBILITY_PUBLIC;
+	}
+	else if (!skip_create_repo && !opt_private)
+	{
+		g_autofree gchar *reason = NULL;
 		GctlForge *src_forge;
-		g_autoptr(GHashTable) get_params = NULL;
-		g_autoptr(GError) get_err = NULL;
 
 		src_forge = gctl_module_manager_find_forge(
 			module_manager, source_forge_type);
+		if (src_forge != NULL &&
+		    gctl_cmd_get_repo_visibility(
+		        app, src_forge, context, &reason) ==
+		    GCTL_REPO_VISIBILITY_PUBLIC)
+			visibility = GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW;
 
-		if (src_forge != NULL)
-		{
-			get_params = g_hash_table_new_full(
-				g_str_hash, g_str_equal, g_free, g_free);
-
-			{
-				g_autoptr(GctlCommandResult) get_result = NULL;
-
-				get_result = gctl_cmd_forge_call(
-					app, src_forge, context,
-					GCTL_RESOURCE_KIND_REPO, GCTL_VERB_GET,
-					get_params, &get_err);
-
-				if (get_result != NULL &&
-				    gctl_command_result_get_exit_code(get_result) == 0)
-				{
-					const gchar *out;
-					g_autoptr(GctlResource) src_res = NULL;
-
-					out = gctl_command_result_get_stdout(get_result);
-					if (out != NULL)
-					{
-						src_res = gctl_forge_parse_get_output(
-							src_forge, GCTL_RESOURCE_KIND_REPO,
-							out, &get_err);
-					}
-
-					if (src_res != NULL)
-					{
-						const gchar *vis;
-
-						vis = gctl_resource_get_state(src_res);
-						if (vis != NULL &&
-						    (g_ascii_strcasecmp(vis, "public") == 0 ||
-						     g_ascii_strcasecmp(vis, "PUBLIC") == 0))
-						{
-							opt_public = TRUE;
-						}
-						else
-						{
-							opt_private = TRUE;
-						}
-
-						if (gctl_app_get_verbose(app))
-							g_printerr("note: source repo is %s, "
-							           "mirrored repos will match\n",
-							           opt_public ? "public" : "private");
-					}
-				}
-			}
-
-			g_clear_error(&get_err);
-		}
-
-		/* Safe fallback if we couldn't determine visibility */
-		if (!opt_private && !opt_public)
-			opt_private = TRUE;
+		if (reason != NULL && !gctl_app_get_dry_run(app))
+			g_printerr("warning: could not read the visibility of "
+			           "the source (%s); the destination has to be "
+			           "private\n", reason);
+		else if (gctl_app_get_verbose(app))
+			g_printerr("note: source repo is %s, mirrored repos "
+			           "will match\n",
+			           visibility != GCTL_DEST_VISIBILITY_PRIVATE
+			               ? "public" : "not public");
 	}
 
 	/*
 	 * Process each --url.  For each URL:
 	 * 1. Auto-detect username + token from the destination
-	 * 2. Optionally create the destination repo (--create-repo)
+	 * 2. Create the destination repo and see to its visibility
+	 *    (not with --no-create-repo)
 	 * 3. Add the push mirror
+	 * A destination that is refused does not stop the ones after it.
 	 */
 	ret = 0;
 	for (url_idx = 0; mirror_urls[url_idx] != NULL; url_idx++)
@@ -595,67 +655,13 @@ cmd_mirror_add(
 		use_username = (opt_username != NULL) ? opt_username : auto_username;
 		use_token = (opt_token != NULL) ? opt_token : auto_token;
 
-		/*
-		 * Create the destination repo before adding the mirror.
-		 * This is the default — use --no-create-repo to skip.
-		 * Errors are ignored since the repo may already exist.
-		 */
-		if (!skip_create_repo && dest_host != NULL &&
-		    dest_owner != NULL && dest_repo != NULL)
+		/* the default; --no-create-repo skips it */
+		if (!skip_create_repo &&
+		    !prepare_destination(app, cur_url, dest_host, dest_owner,
+		                         dest_repo, visibility, opt_private))
 		{
-			GctlForgeType dest_forge_type;
-			GctlForge *dest_forge;
-
-			dest_forge_type = gctl_config_get_forge_for_host(
-				config, dest_host);
-
-			dest_forge = (dest_forge_type != GCTL_FORGE_TYPE_UNKNOWN)
-				? gctl_module_manager_find_forge(
-				      module_manager, dest_forge_type)
-				: NULL;
-
-			if (dest_forge != NULL)
-			{
-				g_autoptr(GctlForgeContext) dest_context = NULL;
-				g_autoptr(GHashTable) create_params = NULL;
-				g_autoptr(GError) create_error = NULL;
-				g_autoptr(GctlCommandResult) create_result = NULL;
-
-				dest_context = gctl_forge_context_new(
-				    dest_forge_type, cur_url,
-				    dest_owner, dest_repo,
-				    dest_host);
-				create_params = g_hash_table_new_full(
-				    g_str_hash, g_str_equal, g_free, g_free);
-				g_hash_table_insert(create_params,
-				    g_strdup("name"), g_strdup(dest_repo));
-				if (dest_owner != NULL)
-					g_hash_table_insert(create_params,
-					    g_strdup("owner"),
-					    g_strdup(dest_owner));
-				if (opt_private)
-					g_hash_table_insert(create_params,
-					    g_strdup("private"), g_strdup("true"));
-				if (opt_public)
-					g_hash_table_insert(create_params,
-					    g_strdup("public"), g_strdup("true"));
-
-				create_result = gctl_cmd_forge_call(
-				    app, dest_forge, dest_context,
-				    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE,
-				    create_params, &create_error);
-
-				/*
-				 * Ensure visibility matches --public/--private.
-				 * The repo may already exist with wrong visibility,
-				 * or the forge may default to private on create.
-				 */
-				if (opt_private || opt_public)
-					gctl_cmd_ensure_repo_visibility(
-					    dest_forge, dest_context, gctl_app_get_http_client(app),
-					    dest_forge_type, opt_private,
-					    gctl_app_get_verbose(app));
-			}
+			ret = 1;
+			continue;
 		}
 
 		/* Build the push mirror JSON body */

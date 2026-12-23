@@ -208,7 +208,7 @@ At least one is required. A refused option or value gives exit status 1 and no r
 ** Create Options
 | Option                   | Description                                             |
 |--------------------------+---------------------------------------------------------|
-| =--private=              | Create as private                                       |
+| =--private=              | Create as private; also any =--mirror-to= destination   |
 | =--public=               | Create as public                                        |
 | =--description TEXT=     | Repository description                                  |
 | =--default-branch NAME=  | Default branch (default: from the config)               |
@@ -225,6 +225,11 @@ The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) 
 
 *GitLab* takes the group of a new project only as a numeric id, so an owner costs one more request: =GET /namespaces/PATH= first, then =POST /projects= with that =namespace_id=. Nested groups work (=group/sub/tools=). If GitLab does not know the namespace, or its answer has no id, gitctl names the namespace, stops with exit status 1 and creates nothing. For the destination of a =--mirror-to= it is only a warning, because the repository may already exist. With =--dry-run= the id is not known: gitctl shows the lookup, then the create, and says that =NAMESPACE_ID= stands for the id.
 
+** Create: private
+With =--private= the forge has to confirm that the new repository is private before anything else happens to it. If it does not, gitctl stops with exit status 1: there are no push mirrors and no clone, and the message says that the repository was created, why it is not confirmed and what was not done. With =--public= a change that fails is only a warning.
+
+The destinations of =--mirror-to= have to be private as well. One that is not confirmed gets no mirror; the others are still handled, and the exit status is 1. The same goes for a destination whose host is in no =forges.<name>.hosts=, because it cannot be checked. "Visibility" under =mirror= says what counts as confirmed. Without =--private= the visibility of a destination is not looked at.
+
 ** Migrate
 =gitctl repo migrate SOURCE-URL --to FORGE= creates a blank repository on =FORGE= and prints the =git clone= and =git push= commands that copy the source into it.
 
@@ -239,7 +244,9 @@ The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) 
 
 The owner follows the rules of =create=. An owner is taken as an organization or group unless it equals =GITCTL_USER=, which also holds for the default from the source URL. On GitLab the namespace is looked up first, as for =create=. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, or none for your own account, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
 
-=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status.
+=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status, unless =--private= is given and the destination is not confirmed private.
+
+=--private= works as for =create= (see "Create: private"): if the new repository is not confirmed private, gitctl adds no mirrors, prints no =git push= commands and exits with status 1. The source is not a destination in this sense: =--mirror-back= pushes to it whatever its visibility is, and gitctl does not check it.
 
 ** List: owner or URL
 =repo list= without an argument lists your own repositories, and =repo list OWNER= those of a user, organization or group, both on the forge of the current checkout or =--forge=.
@@ -372,8 +379,30 @@ The =ID= differs by forge, because the APIs do:
 | =--branches LIST=        | Only mirror these branches (default: all)           |
 | =--token TOKEN=          | Auth token override for all destinations            |
 | =--username USER=        | Username override for all destinations              |
-| =--no-create-repo=       | Skip creating the destination repo                  |
-| =--private= / =--public= | Visibility of created repos (default: match source) |
+| =--no-create-repo=       | Do not create, change or check the destination repo |
+| =--private= / =--public= | Visibility of the destination (default: see below)  |
+
+** Visibility
+=mirror add= creates the destination repository if it does not exist. A create that fails is a warning with the reason, since the repository may be there already. The requests go to the =api_url= of the destination's host, like all others to that host.
+
+| Given       | Source                    | Destination                                                        |
+|-------------+---------------------------+--------------------------------------------------------------------|
+| =--private= | any                       | has to be private                                                  |
+| neither     | private, internal, unread | has to be private                                                  |
+| neither     | public                    | created as public; one that exists, or may exist, is left as it is |
+| =--public=  | any                       | is made public; if that fails it is a warning                      |
+
+=--private= wins if both are given.
+
+*Has to be private* means that the push mirror is added only after the destination's forge has confirmed it. gitctl asks the forge to make the repository private and reads the visibility in the answer; if that does not say private, or the request fails, it reads the repository once more with a =GET=. A status 200 alone is not a confirmation. Neither are "internal", an answer without a visibility, or an answer from another address that a redirect led to. GitHub and GitLab have to say =visibility: private=, Forgejo and Gitea =private: true=.
+
+If it is not confirmed there is no mirror for that =--url=. The error names the repository, its host and the reason. Other =--url= options are still handled, and the exit status is 1.
+
+A host that is in no =forges.<name>.hosts= of the config cannot be asked. With =--private= that is an error, and there is no mirror. If only the source is private it is a warning, and *the mirror is added without a check*. Add the host to the config to have it checked.
+
+*=--no-create-repo= turns all of this off.* The destination is not created, changed or checked, also if the source is private, so make sure yourself that it is not public. Together with =--private= gitctl prints a warning.
+
+=--dry-run= sends nothing and shows the requests as if every check succeeds. The source's visibility is not known then, so it shows what happens for a private one.
 
 ** Token
 The source forge signs in to the remote with this password, for =mirror add= as well as for =--mirror-to= and =--mirror-back= of =repo=:
@@ -414,6 +443,7 @@ gitctl -o yaml mirror list                           # Full mirror details
 gitctl mirror add --url https://codeberg.org/me/repo.git
 gitctl mirror add --url <url> --branches 'master,fix/*'
 gitctl mirror add --url <url> --interval 1h0m0s --sync-on-commit
+gitctl mirror add --url <url> --private               # Only to a private repository
 gitctl mirror sync                                   # Sync all mirrors
 gitctl mirror remove 7 --yes                         # Remove mirror 7
 gitctl --dry-run mirror add --url <url> --branches master

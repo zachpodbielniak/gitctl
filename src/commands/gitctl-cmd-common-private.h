@@ -32,6 +32,7 @@
 #include "core/gitctl-app.h"
 #include "core/gitctl-executor.h"
 #include "core/gitctl-http-client.h"
+#include "core/gitctl-http-redirect-private.h"
 #include "core/gitctl-context-resolver.h"
 #include "core/gitctl-config.h"
 #include "core/gitctl-api-util.h"
@@ -688,6 +689,33 @@ gctl_cmd_add_namespace_id(
 	GError           **error
 );
 
+/*
+ * gctl_cmd_forge_call_for_answer:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the forge context
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): request parameters
+ * @answer: (out caller-allocates) (nullable): what is known of the answer
+ * @error: (nullable): return location for a #GError
+ *
+ * Builds and sends one request; see gctl_http_client_send_for_answer().
+ *
+ * Returns: (transfer full) (nullable): the result, or %NULL
+ */
+GctlCommandResult *
+gctl_cmd_forge_call_for_answer(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GctlHttpAnswer    *answer,
+	GError           **error
+);
+
 static inline GctlCommandResult *
 gctl_cmd_forge_call(
 	GctlApp           *app,
@@ -698,38 +726,148 @@ gctl_cmd_forge_call(
 	GHashTable        *params,
 	GError           **error
 ){
-	g_autoptr(GctlHttpRequest) req = NULL;
-	GctlHttpClient *http;
-
-	http = gctl_app_get_http_client(app);
-	if (http == NULL) {
-		g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_GENERAL,
-			"application not properly initialized");
-		return NULL;
-	}
-
-	/* every repo create passes here; GitLab needs a lookup first */
-	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE &&
-	    !gctl_cmd_add_namespace_id(app, forge, context, params, error))
-		return NULL;
-
-	req = gctl_forge_build_request(
-		forge, kind, verb, context, params, error);
-	if (req == NULL)
-		return NULL;
-
-	return gctl_http_client_send(
-		http, req, gctl_forge_get_forge_type(forge), error);
+	return gctl_cmd_forge_call_for_answer(
+		app, forge, context, kind, verb, params, NULL, error);
 }
 
-void
+/*
+ * gctl_cmd_repo_context_new:
+ * @app: the #GctlApp instance
+ * @forge_type: the forge
+ * @remote_url: (nullable): the remote URL, if there is one
+ * @owner: (nullable): owner or nested namespace
+ * @repo: (nullable): repository name
+ * @host: (nullable): the forge's host
+ *
+ * A context for a repository that is not the resolver's.  Like the
+ * resolver it takes the API address from the config (api_url), so that
+ * the request reaches the server the config names for @host.
+ *
+ * Returns: (transfer full): the context
+ */
+GctlForgeContext *
+gctl_cmd_repo_context_new(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *remote_url,
+	const gchar   *owner,
+	const gchar   *repo,
+	const gchar   *host
+);
+
+/*
+ * gctl_cmd_url_for_message:
+ * @url: a repository URL from the command line
+ *
+ * A URL may hold a password.  Whatever is before the last '@' is left
+ * out, and so is a query or fragment.  A URL that does not parse is
+ * treated the same, so the '@' is not looked for in the host part only.
+ *
+ * Returns: (transfer full): the URL to print
+ */
+gchar *
+gctl_cmd_url_for_message(const gchar *url);
+
+/*
+ * GctlRepoVisibility:
+ *
+ * What a forge says about who can see a repository.  Unknown is an
+ * answer that does not say it.
+ */
+typedef enum {
+	GCTL_REPO_VISIBILITY_UNKNOWN,
+	GCTL_REPO_VISIBILITY_PUBLIC,
+	GCTL_REPO_VISIBILITY_INTERNAL,
+	GCTL_REPO_VISIBILITY_PRIVATE
+} GctlRepoVisibility;
+
+/*
+ * gctl_cmd_get_repo_visibility:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the repository
+ * @out_reason: (out) (transfer full) (nullable): why it is not known, or
+ *     %NULL if it is
+ *
+ * Asks the forge for the repository.  An answer from an address that a
+ * redirect led to and that is not known to be the forge's does not count.
+ *
+ * Returns: the visibility; unknown in a dry run
+ */
+GctlRepoVisibility
+gctl_cmd_get_repo_visibility(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	gchar            **out_reason
+);
+
+/*
+ * gctl_cmd_ensure_repo_visibility:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the repository
+ * @want_private: %TRUE for private, %FALSE for public
+ * @out_reason: (out) (transfer full) (nullable): why it is not confirmed
+ *
+ * Asks the forge to change the visibility.  Only the visibility in the
+ * forge's answer to that, or else to a GET after it, confirms it; a
+ * status 200 alone does not.
+ *
+ * Returns: %TRUE if the forge confirmed it, and in a dry run
+ */
+gboolean
 gctl_cmd_ensure_repo_visibility(
-	GctlForge        *forge,
-	GctlForgeContext *context,
-	GctlHttpClient   *http,
-	GctlForgeType     forge_type,
-	gboolean          want_private,
-	gboolean          verbose
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	gboolean           want_private,
+	gchar            **out_reason
+);
+
+/*
+ * GctlDestVisibility:
+ * @GCTL_DEST_VISIBILITY_ANY: whatever the forge makes of it
+ * @GCTL_DEST_VISIBILITY_PRIVATE: private, or there is no mirror
+ * @GCTL_DEST_VISIBILITY_PUBLIC: public, also if the repository exists
+ * @GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW: public if this creates it; a
+ *     repository that exists, or may exist, is left alone
+ *
+ * What the destination of a push mirror has to be.
+ */
+typedef enum {
+	GCTL_DEST_VISIBILITY_ANY,
+	GCTL_DEST_VISIBILITY_PRIVATE,
+	GCTL_DEST_VISIBILITY_PUBLIC,
+	GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW
+} GctlDestVisibility;
+
+/*
+ * gctl_cmd_prepare_mirror_destination:
+ * @app: the #GctlApp instance
+ * @forge: the destination's forge module
+ * @url: the destination URL
+ * @host: its host
+ * @owner: its owner or nested namespace
+ * @repo: its repository name
+ * @visibility: what the repository has to be
+ *
+ * Creates the destination of a push mirror and sees to its visibility.
+ * A create that fails is a warning, since the repository may exist.  A
+ * repository that has to be private and is not confirmed to be is an
+ * error; any other visibility that is not reached is a warning.
+ *
+ * Returns: %FALSE, after printing the error, if there must be no mirror
+ */
+gboolean
+gctl_cmd_prepare_mirror_destination(
+	GctlApp            *app,
+	GctlForge          *forge,
+	const gchar        *url,
+	const gchar        *host,
+	const gchar        *owner,
+	const gchar        *repo,
+	GctlDestVisibility  visibility
 );
 
 /**

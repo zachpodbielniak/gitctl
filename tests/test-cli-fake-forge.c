@@ -38,6 +38,7 @@ typedef struct {
 	GString *raw;			/* all requests: line, headers, body */
 	const gchar * const *env;	/* "NAME=value" for gitctl, or NULL */
 	gconstpointer redirect;		/* the RedirectRun of a redirect test */
+	gconstpointer visibility;	/* the VisCase of a visibility test */
 	gchar *out;
 	gchar *err;
 	gint status;
@@ -132,6 +133,11 @@ handle(
 	            g_strcmp0(path, "/api/v1/projects") == 0)) {
 		status = SOUP_STATUS_CREATED;
 		body = fx->create_reply;
+	} else if (fx->create_reply != NULL &&
+	           (g_strcmp0(method, "PATCH") == 0 ||
+	            g_strcmp0(method, "PUT") == 0)) {
+		/* the forge does what it is asked, and says so */
+		body = "{\"private\":true,\"visibility\":\"private\"}";
 	} else if (fx->create_reply != NULL && strstr(path, "tools") != NULL) {
 		/* whatever is done next to the created repository */
 		body = "{}";
@@ -4160,6 +4166,645 @@ add_close_tests(void)
 	}
 }
 
+/* ── the visibility of a mirror's destination (VENTURE #959, #951) ───── */
+
+/* what a forge answers for a repository, by its own field names */
+typedef struct {
+	const gchar *forge;
+	const gchar *is_public;
+	const gchar *is_internal;
+	const gchar *is_private;
+	const gchar *create;		/* requests that create dst/copy */
+	const gchar *change;		/* the one that changes it */
+	const gchar *get;
+	const gchar *want_private;	/* the body of the change */
+} VisForge;
+
+#define GITEA_LIKE(name) \
+	{ name, "{\"private\":false,\"internal\":false}", \
+	  "{\"private\":false,\"internal\":true}", \
+	  "{\"private\":true,\"internal\":false}", \
+	  "POST /dest/orgs/dst/repos\n", "PATCH /dest/repos/dst/copy\n", \
+	  "GET /dest/repos/dst/copy\n", \
+	  "{\"private\":true}" }
+
+static const VisForge vis_forges[] = {
+	GITEA_LIKE("forgejo"),
+	GITEA_LIKE("gitea"),
+	{ "github", "{\"private\":false,\"visibility\":\"public\"}",
+	  "{\"private\":true,\"visibility\":\"internal\"}",
+	  "{\"private\":true,\"visibility\":\"private\"}",
+	  "POST /dest/orgs/dst/repos\n", "PATCH /dest/repos/dst/copy\n",
+	  "GET /dest/repos/dst/copy\n",
+	  "{\"visibility\":\"private\"}" },
+	{ "gitlab", "{\"visibility\":\"public\"}",
+	  "{\"visibility\":\"internal\"}", "{\"visibility\":\"private\"}",
+	  "GET /dest/namespaces/dst\nPOST /dest/projects\n",
+	  "PUT /dest/projects/dst/copy\n", "GET /dest/projects/dst/copy\n",
+	  "{\"visibility\":\"private\"}" }
+};
+
+/*
+ * An answer: a status, and one of the bodies above or a text of its own.
+ * A status of 0 is a 200.  302 leads to another path of the forge, and
+ * FOREIGN is a 302 to another server, which says "private".
+ */
+typedef enum { V_NONE, V_PUBLIC, V_INTERNAL, V_PRIVATE } VisWord;
+
+typedef struct {
+	guint status;
+	VisWord word;
+	const gchar *text;
+} VisAnswer;
+
+#define FOREIGN (1302)
+
+/* where the mirror comes from */
+typedef enum { VIS_CREATE, VIS_ADD } VisCommand;
+
+/*
+ * One gitctl run.  The source forge is a Forgejo at /src, and the
+ * destination's host has its own api_url, /dest.
+ */
+typedef struct {
+	const gchar *name;
+	guint forge;			/* index in vis_forges */
+	const gchar *args[14];
+	VisAnswer source;		/* lightsite/journeys */
+	VisAnswer own;			/* the change of me/tools, and its GET */
+	VisAnswer create;		/* 0 is a 409: dst/copy exists */
+	VisAnswer change;		/* of dst/copy */
+	VisAnswer get;
+	const gchar *requests;		/* exactly, or NULL */
+	const gchar *err[4];
+	const gchar *not_err;
+	gint status;
+} VisCase;
+
+static const gchar *
+vis_body(const VisForge *forge, const VisAnswer *answer)
+{
+	if (answer->text != NULL)
+		return answer->text;
+	switch (answer->word) {
+	case V_PUBLIC:   return forge->is_public;
+	case V_INTERNAL: return forge->is_internal;
+	case V_PRIVATE:  return forge->is_private;
+	default:         return "{\"id\":1}";
+	}
+}
+
+static void
+vis_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *raw_path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	static const VisAnswer created = { 201, V_NONE, "{\"id\":1}" };
+	static const VisAnswer new_repo = {
+		201, V_NONE, "{\"full_name\":\"me/tools\"}"
+	};
+	static const VisAnswer name_space = {
+		200, V_NONE, "{\"id\":7,\"full_path\":\"dst\"}"
+	};
+	static const VisAnswer good = { 200, V_PRIVATE, NULL };
+	static const VisAnswer exists = { 409, V_NONE, NULL };
+	static const VisAnswer unknown = { 404, V_NONE, NULL };
+	Fixture *fx = user_data;
+	const VisCase *c = fx->visibility;
+	const VisForge *forge;
+	const VisAnswer *answer;
+	SoupMessageBody *request_body;
+	g_autofree gchar *path = NULL;
+	const gchar *method;
+	const gchar *body;
+	gboolean writes;
+	guint status;
+
+	path = g_uri_unescape_string(raw_path, NULL);
+	method = soup_server_message_get_method(msg);
+	request_body = soup_server_message_get_request_body(msg);
+	g_string_append_printf(fx->requests, "%s %s\n", method, path);
+	g_string_append_printf(fx->log, "%s %s\n%.*s\n", method, path,
+		(int)request_body->length, request_body->data);
+
+	forge = &vis_forges[0];
+	writes = g_strcmp0(method, "PATCH") == 0 ||
+	         g_strcmp0(method, "PUT") == 0;
+	if (g_str_has_prefix(path, "/dest/")) {
+		forge = &vis_forges[c->forge];
+		if (g_str_has_prefix(path, "/dest/namespaces/"))
+			answer = &name_space;
+		else if (g_strcmp0(method, "POST") == 0)
+			answer = c->create.status != 0 ? &c->create : &exists;
+		else if (g_str_has_suffix(path, "/dst/two"))
+			answer = &good;
+		else
+			answer = writes ? &c->change : &c->get;
+	} else if (g_strcmp0(path, "/foreign") == 0 ||
+	           g_strcmp0(path, "/dest/moved") == 0) {
+		forge = &vis_forges[c->forge];
+		answer = &good;
+	} else if (g_str_has_suffix(path, "/push_mirrors")) {
+		answer = &created;
+	} else if (g_strcmp0(method, "POST") == 0) {
+		answer = &new_repo;
+	} else if (g_str_has_suffix(path, "/me/tools")) {
+		answer = &c->own;
+	} else if (g_str_has_suffix(path, "/lightsite/journeys")) {
+		answer = &c->source;
+	} else {
+		answer = &unknown;
+	}
+
+	status = answer->status != 0 ? answer->status : SOUP_STATUS_OK;
+	body = vis_body(forge, answer);
+	if (status == FOREIGN || status == SOUP_STATUS_FOUND) {
+		g_autofree gchar *location = NULL;
+
+		/* the same server, but by a name that is another origin */
+		location = status == FOREIGN
+			? g_strdup_printf("http://localhost:%u/foreign",
+			                  fx->list_ports[0])
+			: g_strdup("/dest/moved");
+		soup_message_headers_replace(
+			soup_server_message_get_response_headers(msg),
+			"Location", location);
+		status = SOUP_STATUS_FOUND;
+	}
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+#define VIS_ENV { "FORGEJO_TOKEN=" SHARED, NULL }
+#define VIS_URL "https://dest.fake.test/dst/copy.git"
+/* a password, with an '@' in it */
+#define SECRET_URL \
+	"https://bob:" TARGET_SECRET "@x@dest.fake.test/dst/copy.git"
+
+static void
+vis_setup(Fixture *fx, gconstpointer data)
+{
+	const VisCase *c = data;
+	const gchar *forge;
+	g_autoptr(GString) yaml = NULL;
+	g_autofree gchar *path = NULL;
+	GSList *uris;
+	guint port;
+
+	fixture_setup(fx, NULL);
+	fx->visibility = c;
+	soup_server_remove_handler(fx->server, NULL);
+	soup_server_add_handler(fx->server, NULL, vis_handle, fx, NULL);
+	uris = soup_server_get_uris(fx->server);
+	port = (guint)g_uri_get_port((GUri *)uris->data);
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+	fx->list_ports[0] = port;
+
+	forge = vis_forges[c->forge].forge;
+	yaml = g_string_new("forges:\n");
+	if (g_strcmp0(forge, "forgejo") != 0)
+		g_string_append_printf(yaml, "  %s:\n    hosts:\n", forge);
+	else
+		g_string_append(yaml, "  forgejo:\n    hosts:\n"
+		                      "      - git.fake.test\n");
+	g_string_append_printf(yaml,
+		"      - { host: dest.fake.test, token: " OWN ",\n"
+		"          api_url: \"http://127.0.0.1:%u/dest\" }\n", port);
+	if (g_strcmp0(forge, "forgejo") != 0)
+		g_string_append(yaml, "  forgejo:\n"
+		                      "    hosts: [git.fake.test]\n");
+	g_string_append_printf(yaml,
+		"    default_host: git.fake.test\n"
+		"    ssh_host: fake-ssh-alias\n"
+		"    api_url: \"http://127.0.0.1:%u/src\"\n", port);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml->str, -1, NULL));
+}
+
+/* no message may hold a credential, and no test may stop on a warning */
+static void
+vis_run(Fixture *fx, const gchar * const *args)
+{
+	const gchar *env[] = VIS_ENV;
+
+	fx->env = env;
+	run_gitctl_without_token(fx, args);
+	fx->env = NULL;
+	g_assert_null(strstr(fx->err, SHARED));
+	g_assert_null(strstr(fx->err, OWN));
+	g_assert_null(strstr(fx->err, TARGET_SECRET));
+	g_assert_null(strstr(fx->err, "CRITICAL"));
+	g_assert_null(strstr(fx->err, "WARNING"));
+}
+
+static void
+vis_assert_err(Fixture *fx, const gchar *part)
+{
+	if (strstr(fx->err, part) == NULL)
+		g_error("not in stderr: %s\n%s", part, fx->err);
+}
+
+static void
+test_visibility_case(Fixture *fx, gconstpointer data)
+{
+	const VisCase *c = data;
+	guint i;
+
+	vis_run(fx, c->args);
+	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	for (i = 0; c->err[i] != NULL; i++)
+		vis_assert_err(fx, c->err[i]);
+	if (c->not_err != NULL)
+		g_assert_null(strstr(fx->err, c->not_err));
+	g_assert_cmpint(fx->status, ==, c->status);
+}
+
+/*
+ * Every way the change can fail, with everything a GET can say after it:
+ * the mirror is added only if that is "private".
+ */
+typedef struct {
+	VisCommand command;
+	VisCase c;
+	VisWord word;
+} VisGenerated;
+
+static void
+vis_generated_setup(Fixture *fx, gconstpointer data)
+{
+	const VisGenerated *g = data;
+
+	vis_setup(fx, &g->c);
+}
+
+static void
+test_visibility_generated(Fixture *fx, gconstpointer data)
+{
+	const VisGenerated *g = data;
+	const VisForge *forge = &vis_forges[g->c.forge];
+	g_autoptr(GString) want = NULL;
+	g_autofree gchar *change = NULL;
+	g_autofree gchar *reason = NULL;
+	static const gchar * const says[] = {
+		"its visibility could not be read (the answer does not say "
+		"the visibility)",
+		"the forge says that it is public",
+		"the forge says that it is internal",
+		NULL
+	};
+
+	vis_run(fx, g->c.args);
+
+	want = g_string_new(NULL);
+	if (g->command == VIS_CREATE)
+		g_string_append(want, "POST /src/user/repos\n"
+		                      "PATCH /src/repos/me/tools\n");
+	else if (g->c.source.word != V_NONE)
+		g_string_append(want, "GET /src/repos/lightsite/journeys\n");
+	g_string_append_printf(want, "%s%s%s",
+		forge->create, forge->change, forge->get);
+	if (g->word == V_PRIVATE)
+		g_string_append(want, g->command == VIS_CREATE
+			? "POST /src/repos/me/tools/push_mirrors\n"
+			: "POST /src/repos/lightsite/journeys/push_mirrors\n");
+	g_assert_cmpstr(fx->requests->str, ==, want->str);
+
+	/* the change said private, whatever the forge calls it */
+	change = g_strdup_printf("%.*s\n%s\n",
+		(int)strlen(forge->change) - 1, forge->change,
+		forge->want_private);
+	if (strstr(fx->log->str, change) == NULL)
+		g_error("not in the log: %s\n%s", change, fx->log->str);
+
+	if (g->word == V_PRIVATE) {
+		g_assert_cmpint(fx->status, ==, 0);
+		g_assert_null(strstr(fx->err, "error:"));
+		return;
+	}
+	g_assert_cmpint(fx->status, ==, 1);
+	vis_assert_err(fx,
+		"error: dst/copy on dest.fake.test is not confirmed private: "
+		"the change to private failed (");
+	reason = g->c.change.status == 302
+		? g_strdup("redirects (HTTP 302)")
+		: g_strdup_printf("(HTTP %u)", g->c.change.status);
+	vis_assert_err(fx, reason);
+	vis_assert_err(fx, says[g->word]);
+	if (g->command == VIS_CREATE)
+		vis_assert_err(fx, "error: repository 'me/tools' WAS created. "
+			"Not done: push mirror to " VIS_URL "\n");
+}
+
+#define P { 200, V_PRIVATE, NULL }
+#define PUB { 200, V_PUBLIC, NULL }
+#define NOT_FOUND { 404, V_NONE, NULL }
+#define FAILS { 403, V_NONE, NULL }
+#define EXISTS { 0, V_NONE, NULL }
+#define MADE { 201, V_NONE, NULL }
+#define SOURCE_GET "GET /src/repos/lightsite/journeys\n"
+#define SOURCE_MIRROR "POST /src/repos/lightsite/journeys/push_mirrors\n"
+#define DEST_CREATE "POST /dest/orgs/dst/repos\n"
+#define DEST_CHANGE "PATCH /dest/repos/dst/copy\n"
+#define DEST_GET "GET /dest/repos/dst/copy\n"
+#define TWO_ALL \
+	"POST /dest/orgs/dst/repos\nPATCH /dest/repos/dst/two\n"
+#define OWN_CREATE "POST /src/user/repos\nPATCH /src/repos/me/tools\n"
+#define OWN_GET "GET /src/repos/me/tools\n"
+#define OWN_MIRROR "POST /src/repos/me/tools/push_mirrors\n"
+#define ADD(...) { "mirror", "add", __VA_ARGS__, NULL }
+#define TWO_VIS_URL "--url=https://dest.fake.test/dst/two.git"
+#define ELSEWHERE "https://else.fake.test/dst/copy.git"
+#define NOT_CONFIRMED "error: dst/copy on dest.fake.test is not confirmed private"
+
+static const VisCase vis_cases[] = {
+	/* a 200 is no confirmation, whatever it says */
+	{ "change-200-says-public", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, PUB, PUB, DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED ": the forge accepted the change to private, but "
+	    "the forge says that it is public", NULL }, NULL, 1 },
+	{ "change-200-empty-then-private", 0,
+	  ADD("--private", "--url", VIS_URL), P, P, EXISTS,
+	  { 200, V_NONE, "" }, P,
+	  DEST_CREATE DEST_CHANGE DEST_GET SOURCE_MIRROR, { NULL },
+	  "error:", 0 },
+	{ "change-200-says-private", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, P, PUB, DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { "warning: repo creation on forgejo failed: HTTP 409; dst/copy on "
+	    "dest.fake.test may already exist", NULL }, "error:", 0 },
+	/* the body of a refusal does not count */
+	{ "change-403-says-private", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, { 403, V_PRIVATE, NULL }, PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, "(HTTP 403)", NULL }, NULL, 1 },
+	{ "get-fails", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, NOT_FOUND, DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, "could not be read (HTTP 404)", NULL }, NULL, 1 },
+	/* neither does what another server says */
+	{ "get-from-elsewhere", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, { FOREIGN, V_NONE, NULL },
+	  DEST_CREATE DEST_CHANGE DEST_GET "GET /foreign\n",
+	  { NOT_CONFIRMED, "came from another address", NULL }, NULL, 1 },
+	{ "source-from-elsewhere", 0, ADD("--url", VIS_URL),
+	  { FOREIGN, V_NONE, NULL }, P, MADE, P, P,
+	  SOURCE_GET "GET /foreign\n" DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { NULL }, "error:", 0 },
+	/* a value that is not the expected type, and one that contradicts */
+	{ "private-is-text", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, { 200, V_NONE, "{\"private\":\"true\"}" },
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "not-json", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, { 200, V_NONE, "<html>private</html>" },
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "github-private-without-visibility", 2,
+	  ADD("--private", "--url", VIS_URL), P, P, EXISTS, FAILS,
+	  { 200, V_NONE, "{\"private\":true}" },
+	  DEST_CREATE DEST_CHANGE DEST_GET, { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "both-flags-private-wins", 0,
+	  ADD("--private", "--public", "--url", VIS_URL),
+	  P, P, EXISTS, PUB, PUB, DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, NULL }, NULL, 1 },
+
+	/* a source that is not public, or that cannot be read */
+	{ "source-internal", 0, ADD("--url", VIS_URL),
+	  { 200, V_INTERNAL, NULL }, P, EXISTS, FAILS, PUB,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, NULL }, NULL, 1 },
+	{ "source-unread", 0, ADD("--url", VIS_URL),
+	  NOT_FOUND, P, EXISTS, FAILS, PUB,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  { "warning: could not read the visibility of the source (HTTP 404)",
+	    NOT_CONFIRMED, NULL }, NULL, 1 },
+
+	/* a public source changes only what this command created */
+	{ "public-source-existing", 0, ADD("--url", VIS_URL),
+	  PUB, P, EXISTS, PUB, P, SOURCE_GET DEST_CREATE SOURCE_MIRROR,
+	  { NULL }, "error:", 0 },
+	{ "public-source-existing-gitlab", 3, ADD("--url", VIS_URL),
+	  PUB, P, { 400, V_NONE, NULL }, PUB, P,
+	  SOURCE_GET "GET /dest/namespaces/dst\nPOST /dest/projects\n"
+	  SOURCE_MIRROR, { NULL }, "error:", 0 },
+	{ "public-source-cannot-tell", 0, ADD("--url", VIS_URL),
+	  PUB, P, { 200, V_NONE, NULL }, PUB, P,
+	  SOURCE_GET DEST_CREATE SOURCE_MIRROR, { NULL }, "error:", 0 },
+	{ "public-source-new", 0, ADD("--url", VIS_URL),
+	  PUB, P, MADE, PUB, P,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { NULL }, "warning:", 0 },
+	{ "public-source-new-change-fails", 0, ADD("--url", VIS_URL),
+	  PUB, P, MADE, FAILS, P,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET SOURCE_MIRROR,
+	  { "warning: dst/copy on dest.fake.test is not confirmed public",
+	    NULL }, "error:", 0 },
+	{ "public-flag", 0, ADD("--public", "--url", VIS_URL),
+	  P, P, EXISTS, PUB, P, DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { NULL }, "error:", 0 },
+	{ "public-flag-change-fails", 0, ADD("--public", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, P,
+	  DEST_CREATE DEST_CHANGE DEST_GET SOURCE_MIRROR,
+	  { "warning: dst/copy on dest.fake.test is not confirmed public: "
+	    "the change to public failed (HTTP 403)", NULL }, "error:", 0 },
+
+	/* one destination does not stop the next */
+	{ "two-urls", 0, ADD("--private", "--url", VIS_URL, TWO_VIS_URL),
+	  P, P, EXISTS, FAILS, PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET TWO_ALL SOURCE_MIRROR,
+	  { NOT_CONFIRMED, NULL }, "dst/two on dest.fake.test is not", 1 },
+	{ "create-two-urls", 0, { "repo", "create", "tools", "--private",
+	  "--mirror-to", VIS_URL,
+	  "--mirror-to=https://dest.fake.test/dst/two.git", NULL },
+	  P, P, EXISTS, FAILS, PUB,
+	  OWN_CREATE DEST_CREATE DEST_CHANGE DEST_GET TWO_ALL OWN_MIRROR,
+	  { NOT_CONFIRMED, "WAS created. Not done: push mirror to " VIS_URL
+	    "\n", NULL }, NULL, 1 },
+	{ "migrate-two-urls", 0, { "repo", "migrate", SRC_URL, "--to=forgejo",
+	  "--owner=me", "--private", "--mirror-to", VIS_URL,
+	  "--mirror-to=https://dest.fake.test/dst/two.git", NULL },
+	  P, P, EXISTS, FAILS, PUB,
+	  "POST /src/orgs/me/repos\nPATCH /src/repos/me/tools\n"
+	  DEST_CREATE DEST_CHANGE DEST_GET TWO_ALL OWN_MIRROR,
+	  { NOT_CONFIRMED, "WAS created. Not done: push mirror to " VIS_URL
+	    "\n", NULL }, NULL, 1 },
+
+	/* the new repository itself */
+	{ "created-not-private", 0, { "repo", "create", "tools", "--private",
+	  "--clone", "--mirror-to", VIS_URL, NULL },
+	  P, { 403, V_NONE, NULL }, EXISTS, P, P,
+	  OWN_CREATE OWN_GET,
+	  { "error: repository 'me/tools' on git.fake.test WAS created, but "
+	    "is not confirmed private: the change to private failed (HTTP "
+	    "403), and its visibility could not be read (HTTP 403). Not "
+	    "done: push mirrors, clone\n", NULL }, "Cloning", 1 },
+	{ "created-stays-public", 0,
+	  { "repo", "create", "tools", "--private", NULL },
+	  P, PUB, EXISTS, P, P, OWN_CREATE OWN_GET,
+	  { "WAS created, but is not confirmed private", "the forge says "
+	    "that it is public.\n", NULL }, "Not done", 1 },
+	{ "created-public-warns", 0,
+	  { "repo", "create", "tools", "--public", NULL },
+	  P, P, EXISTS, P, P, OWN_CREATE OWN_GET,
+	  { "warning: me/tools on git.fake.test is not confirmed public",
+	    NULL }, "error:", 0 },
+	{ "migrated-not-private", 0, { "repo", "migrate", SRC_URL,
+	  "--to=forgejo", "--owner=me", "--private", "--mirror-back",
+	  "--mirror-to", VIS_URL, NULL },
+	  P, PUB, EXISTS, P, P,
+	  "POST /src/orgs/me/repos\nPATCH /src/repos/me/tools\n" OWN_GET,
+	  { "error: repository 'me/tools' on git.fake.test WAS created, but "
+	    "is not confirmed private", "Not done: mirror back, push "
+	    "mirrors, clone and push\n", NULL }, "git push", 1 },
+
+	/* a forge that the config does not know */
+	{ "unknown-forge-private", 0, ADD("--private", "--url", ELSEWHERE),
+	  P, P, EXISTS, P, P, "",
+	  { "error: cannot check that dst/copy on else.fake.test is private: "
+	    "unknown forge", "forges.<name>.hosts", "--no-create-repo", NULL },
+	  NULL, 1 },
+	{ "unknown-forge-source-private", 0, ADD("--url", ELSEWHERE),
+	  P, P, EXISTS, P, P, SOURCE_GET SOURCE_MIRROR,
+	  { "warning: cannot check that dst/copy on else.fake.test is "
+	    "private", NULL }, "error:", 0 },
+	{ "unknown-forge-source-public", 0, ADD("--url", ELSEWHERE),
+	  PUB, P, EXISTS, P, P, SOURCE_GET SOURCE_MIRROR,
+	  { NULL }, "cannot check", 0 },
+	{ "unknown-forge-create", 0, { "repo", "create", "tools", "--private",
+	  "--mirror-to", ELSEWHERE, NULL },
+	  P, P, EXISTS, P, P, OWN_CREATE,
+	  { "error: cannot check that dst/copy on else.fake.test is private",
+	    "WAS created. Not done: push mirror to " ELSEWHERE, NULL },
+	  NULL, 1 },
+	{ "unparsed-url", 0, ADD("--private",
+	  "--url=https://bob:" TARGET_SECRET "@dest.fake.test/copy.git"),
+	  P, P, EXISTS, P, P, "",
+	  { "error: cannot check that 'https://dest.fake.test/copy.git' is "
+	    "private", NULL }, NULL, 1 },
+
+	{ "no-create-repo", 0, ADD("--no-create-repo", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, PUB, SOURCE_MIRROR, { NULL }, "warning:", 0 },
+	{ "no-create-repo-private", 0,
+	  ADD("--no-create-repo", "--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, PUB, SOURCE_MIRROR,
+	  { "warning: with --no-create-repo gitctl does not check the "
+	    "destination", NULL }, "error:", 0 },
+
+	{ "dry-run-add", 0, { "-n", "mirror", "add", "--private", "--url",
+	  VIS_URL, NULL }, P, P, EXISTS, FAILS, PUB, "",
+	  { "/dest/repos/dst/copy\n",
+	    "/repos/lightsite/journeys/push_mirrors\n", NULL }, "error:", 0 },
+	{ "dry-run-add-match-source", 0, { "-n", "mirror", "add", "--url",
+	  VIS_URL, NULL }, P, P, EXISTS, FAILS, PUB, "",
+	  { "/repos/lightsite/journeys/push_mirrors\n", NULL }, "error:", 0 },
+	{ "dry-run-create", 0, { "-n", "repo", "create", "tools", "--private",
+	  "--mirror-to", VIS_URL, NULL }, P, P, EXISTS, FAILS, PUB, "",
+	  { "/dest/repos/dst/copy\n", "/push_mirrors\n", NULL }, "error:",
+	  0 },
+
+	/* user info of a URL stays out of the messages */
+	{ "secret-url", 0, { "repo", "create", "tools", "--private",
+	  "--mirror-to", SECRET_URL, NULL },
+	  P, P, EXISTS, FAILS, PUB, OWN_CREATE,
+	  { "Not done: push mirror to " VIS_URL "\n", NULL }, NULL, 1 },
+	{ "secret-source", 0, { "repo", "migrate",
+	  "https://bob:" TARGET_SECRET "@git.fake.test/src/tools",
+	  "--to=forgejo", "--owner=me", NULL },
+	  P, P, EXISTS, P, P, "POST /src/orgs/me/repos\n",
+	  { "git clone --bare https://git.fake.test/src/tools ", NULL },
+	  NULL, 0 }
+};
+
+/* the change, then the word of the GET; all of them on every forge */
+static void
+add_visibility_generated(
+	VisCommand command,
+	guint      forge,
+	guint      status,
+	VisWord    word
+){
+	static const gchar * const words[] = {
+		"nothing", "public", "internal", "private"
+	};
+	static const gchar * const commands[] = {
+		"create", "add"
+	};
+	static const gchar * const create_args[] = {
+		"repo", "create", "tools", "--private", "--mirror-to", VIS_URL
+	};
+	static const gchar * const add_args[] = {
+		"mirror", "add", "--url", VIS_URL
+	};
+	static VisGenerated runs[96];	/* the tests read them later */
+	static guint n_runs = 0;
+	gboolean by_source;
+
+	/* "mirror add" once with the flag, and once with a private source */
+	for (by_source = FALSE; by_source <= (command == VIS_ADD);
+	     by_source++) {
+		VisGenerated *g;
+		g_autofree gchar *path = NULL;
+		guint i;
+
+		g_assert_cmpuint(n_runs, <, G_N_ELEMENTS(runs));
+		g = &runs[n_runs++];
+		g->command = command;
+		g->word = word;
+		g->c.forge = forge;
+		g->c.own.word = V_PRIVATE;
+		g->c.change.status = status;
+		g->c.get.word = word;
+		if (command == VIS_CREATE) {
+			for (i = 0; i < G_N_ELEMENTS(create_args); i++)
+				g->c.args[i] = create_args[i];
+		} else {
+			for (i = 0; i < G_N_ELEMENTS(add_args); i++)
+				g->c.args[i] = add_args[i];
+			if (by_source)
+				g->c.source.word = V_PRIVATE;
+			else
+				g->c.args[i] = "--private";
+		}
+		path = g_strdup_printf(
+			"/cli/visibility/%s%s/%s/change-%u/get-says-%s",
+			commands[command], by_source ? "-private-source" : "",
+			vis_forges[forge].forge, status, words[word]);
+		g_test_add_vtable(path, sizeof(Fixture), g,
+			(GTestFixtureFunc)vis_generated_setup,
+			(GTestFixtureFunc)test_visibility_generated,
+			(GTestFixtureFunc)fixture_teardown);
+	}
+}
+
+static void
+add_visibility_tests(void)
+{
+	static const guint statuses[] = { 403, 404, 500, 302 };
+	static const VisCommand commands[] = { VIS_CREATE, VIS_ADD };
+	gsize c;
+	gsize f;
+	gsize s;
+	guint word;
+
+	/* all four forges for one failure, and all failures for one forge */
+	for (c = 0; c < G_N_ELEMENTS(commands); c++)
+		for (f = 0; f < G_N_ELEMENTS(vis_forges); f++)
+			for (s = 0; s < (f == 0 ? G_N_ELEMENTS(statuses) : 1); s++)
+				for (word = V_NONE; word <= V_PRIVATE; word++)
+					add_visibility_generated(commands[c],
+						f, statuses[s],
+						(VisWord)word);
+
+	for (c = 0; c < G_N_ELEMENTS(vis_cases); c++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/visibility/", vis_cases[c].name, NULL);
+		g_test_add(path, Fixture, &vis_cases[c], vis_setup,
+			test_visibility_case, fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -4233,6 +4878,7 @@ main(
 	add_repo_list_tests();
 	add_redirect_tests();
 	add_close_tests();
+	add_visibility_tests();
 
 	return g_test_run();
 }

@@ -114,65 +114,403 @@ gctl_cmd_apply_verb_globals(
 	return verb_globals_apply(verb_globals_data, error);
 }
 
-/**
- * gctl_cmd_ensure_repo_visibility:
- * @forge: forge module
- * @context: owner/repo context
- * @http: REST client
- * @forge_type: selects visibility field names
- * @want_private: %TRUE for private
- * @verbose: print a note
- *
- * Best-effort PATCH of repository visibility.  Errors are ignored.
- */
-void
-gctl_cmd_ensure_repo_visibility(
-	GctlForge        *forge,
-	GctlForgeContext *context,
-	GctlHttpClient   *http,
-	GctlForgeType     forge_type,
-	gboolean          want_private,
-	gboolean          verbose
+GctlCommandResult *
+gctl_cmd_forge_call_for_answer(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GctlHttpAnswer    *answer,
+	GError           **error
 ){
-	g_autoptr(GHashTable) edit_params = NULL;
-	g_autoptr(GError) edit_error = NULL;
 	g_autoptr(GctlHttpRequest) req = NULL;
-	g_autoptr(GctlCommandResult) edit_result = NULL;
+	GctlHttpClient *http;
 
-	if (http == NULL || forge == NULL || context == NULL)
-		return;
+	/* the request may fail before it reaches the client */
+	if (answer != NULL)
+		memset(answer, 0, sizeof *answer);
 
-	edit_params = g_hash_table_new_full(
+	http = gctl_app_get_http_client(app);
+	if (http == NULL) {
+		g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_GENERAL,
+			"application not properly initialized");
+		return NULL;
+	}
+
+	/* every repo create passes here; GitLab needs a lookup first */
+	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE &&
+	    !gctl_cmd_add_namespace_id(app, forge, context, params, error))
+		return NULL;
+
+	req = gctl_forge_build_request(
+		forge, kind, verb, context, params, error);
+	if (req == NULL)
+		return NULL;
+
+	return gctl_http_client_send_for_answer(
+		http, req, gctl_forge_get_forge_type(forge), answer, error);
+}
+
+GctlForgeContext *
+gctl_cmd_repo_context_new(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *remote_url,
+	const gchar   *owner,
+	const gchar   *repo,
+	const gchar   *host
+){
+	GctlForgeContext *context;
+
+	context = gctl_forge_context_new(
+		forge_type, remote_url, owner, repo, host);
+	gctl_forge_context_set_api_base(context,
+		gctl_config_get_api_url_for_host(
+			gctl_app_get_config(app), forge_type, host));
+	return context;
+}
+
+gchar *
+gctl_cmd_url_for_message(const gchar *url)
+{
+	const gchar *scheme_end;
+	const gchar *rest;
+	const gchar *at;
+
+	scheme_end = strstr(url, "://");
+	rest = (scheme_end != NULL) ? scheme_end + 3 : url;
+	at = strrchr(rest, '@');
+	/* the '@' of a password comes first: it may have a '?' or '#' */
+	if (at != NULL)
+		rest = at + 1;
+
+	return g_strdup_printf("%.*s%.*s",
+		scheme_end != NULL ? (int)(scheme_end + 3 - url) : 0, url,
+		(int)strcspn(rest, "?#"), rest);
+}
+
+/* ── Repository visibility ───────────────────────────────────────────── */
+
+/*
+ * json_bool:
+ * @obj: a JSON object
+ * @member: member name
+ * @out: (out): its value
+ *
+ * Returns: %TRUE if @member is there and a boolean
+ */
+static gboolean
+json_bool(
+	JsonObject  *obj,
+	const gchar *member,
+	gboolean    *out
+){
+	JsonNode *node;
+
+	node = json_object_get_member(obj, member);
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_BOOLEAN)
+		return FALSE;
+
+	*out = json_node_get_boolean(node);
+	return TRUE;
+}
+
+/*
+ * parse_visibility:
+ * @response: (nullable): a repository as the forge answers it
+ * @forge_type: the forge, for the names of the members
+ *
+ * GitHub and GitLab have the string "visibility".  GitHub has "private"
+ * as well, but that is also true for an internal repository, so it is
+ * never enough; it only must not contradict.  Forgejo and Gitea have the
+ * boolean "private", and "internal" for a repository that is open to
+ * whoever is signed in.
+ *
+ * Returns: the visibility, unknown unless the answer clearly says it
+ */
+static GctlRepoVisibility
+parse_visibility(
+	const gchar   *response,
+	GctlForgeType  forge_type
+){
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	JsonNode *node;
+	JsonObject *obj;
+	const gchar *text;
+	gboolean is_private;
+	gboolean is_internal;
+	gboolean has_private;
+
+	parser = json_parser_new();
+	if (response == NULL ||
+	    !json_parser_load_from_data(parser, response, -1, NULL))
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	root = json_parser_get_root(parser);
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	obj = json_node_get_object(root);
+	has_private = json_bool(obj, "private", &is_private);
+
+	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
+	    forge_type == GCTL_FORGE_TYPE_GITEA) {
+		if (!has_private)
+			return GCTL_REPO_VISIBILITY_UNKNOWN;
+		if (json_bool(obj, "internal", &is_internal) && is_internal)
+			return GCTL_REPO_VISIBILITY_INTERNAL;
+		return is_private ? GCTL_REPO_VISIBILITY_PRIVATE
+		                  : GCTL_REPO_VISIBILITY_PUBLIC;
+	}
+
+	node = json_object_get_member(obj, "visibility");
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING)
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	text = json_node_get_string(node);
+
+	if (g_strcmp0(text, "internal") == 0)
+		return GCTL_REPO_VISIBILITY_INTERNAL;
+	if (g_strcmp0(text, "private") == 0 && (!has_private || is_private))
+		return GCTL_REPO_VISIBILITY_PRIVATE;
+	if (g_strcmp0(text, "public") == 0 && (!has_private || !is_private))
+		return GCTL_REPO_VISIBILITY_PUBLIC;
+	return GCTL_REPO_VISIBILITY_UNKNOWN;
+}
+
+/* the word for a visibility that is known */
+static const gchar *
+visibility_name(GctlRepoVisibility visibility)
+{
+	switch (visibility) {
+	case GCTL_REPO_VISIBILITY_PUBLIC:   return "public";
+	case GCTL_REPO_VISIBILITY_INTERNAL: return "internal";
+	case GCTL_REPO_VISIBILITY_PRIVATE:  return "private";
+	default:                            return "unknown";
+	}
+}
+
+/*
+ * describe_failure:
+ * @result: (nullable): the result of a request
+ * @answer: what is known of the answer
+ * @error: (nullable): the error, if there is no @result
+ *
+ * Why a request failed, in a few words.  The forge's own text is left
+ * out: it is not always one line, and may repeat what was sent.
+ *
+ * Returns: (transfer full) (nullable): the reason, or %NULL if the
+ *     request did not fail
+ */
+static gchar *
+describe_failure(
+	const GctlCommandResult *result,
+	const GctlHttpAnswer    *answer,
+	const GError            *error
+){
+	if (result == NULL)
+		return g_strdup(error != NULL ? error->message
+		                              : "unknown error");
+	if (gctl_command_result_get_exit_code(result) == 0)
+		return NULL;
+	return g_strdup_printf("HTTP %u%s", answer->status,
+		answer->elsewhere ? " after a redirect to another address"
+		: answer->no_token ? ", and no token was sent" : "");
+}
+
+GctlRepoVisibility
+gctl_cmd_get_repo_visibility(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	gchar            **out_reason
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlRepoVisibility visibility;
+	GctlHttpAnswer answer;
+
+	params = g_hash_table_new_full(
 		g_str_hash, g_str_equal, g_free, g_free);
+	result = gctl_cmd_forge_call_for_answer(app, forge, context,
+		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_GET, params,
+		&answer, &error);
 
+	*out_reason = describe_failure(result, &answer, error);
+	if (*out_reason != NULL)
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+
+	/* another server can say what it likes */
+	if (answer.elsewhere) {
+		*out_reason = g_strdup("the answer came from another address, "
+			"after a redirect");
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	}
+
+	visibility = parse_visibility(
+		gctl_command_result_get_stdout(result),
+		gctl_forge_get_forge_type(forge));
+	if (visibility == GCTL_REPO_VISIBILITY_UNKNOWN)
+		*out_reason = g_strdup("the answer does not say the visibility");
+	return visibility;
+}
+
+gboolean
+gctl_cmd_ensure_repo_visibility(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	gboolean           want_private,
+	gchar            **out_reason
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *change_failure = NULL;
+	g_autofree gchar *get_failure = NULL;
+	GctlRepoVisibility wanted;
+	GctlRepoVisibility found;
+	GctlForgeType forge_type;
+	GctlHttpAnswer answer;
+	const gchar *name;
+
+	*out_reason = NULL;
+	forge_type = gctl_forge_get_forge_type(forge);
+	wanted = want_private ? GCTL_REPO_VISIBILITY_PRIVATE
+	                      : GCTL_REPO_VISIBILITY_PUBLIC;
+	name = visibility_name(wanted);
+
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
 	switch (forge_type) {
 	case GCTL_FORGE_TYPE_GITHUB:
 	case GCTL_FORGE_TYPE_GITLAB:
-		g_hash_table_insert(edit_params,
-			g_strdup("visibility"),
-			g_strdup(want_private ? "private" : "public"));
+		g_hash_table_insert(params, g_strdup("visibility"),
+			g_strdup(name));
 		break;
 	default:
-		g_hash_table_insert(edit_params,
-			g_strdup("private"),
+		g_hash_table_insert(params, g_strdup("private"),
 			g_strdup(want_private ? "true" : "false"));
 		break;
 	}
 
-	req = gctl_forge_build_request(
-		forge, GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT,
-		context, edit_params, &edit_error);
-	if (req == NULL)
-		return;
-
-	if (verbose)
+	if (gctl_app_get_verbose(app))
 		g_printerr("note: setting %s/%s visibility to %s\n",
 			gctl_forge_context_get_owner(context),
-			gctl_forge_context_get_repo_name(context),
-			want_private ? "private" : "public");
+			gctl_forge_context_get_repo_name(context), name);
 
-	edit_result = gctl_http_client_send(
-		http, req, forge_type, &edit_error);
+	result = gctl_cmd_forge_call_for_answer(app, forge, context,
+		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, params,
+		&answer, &error);
+	if (gctl_app_get_dry_run(app))
+		return TRUE;
+
+	/* after a 303 the answer is not the change request's own */
+	change_failure = describe_failure(result, &answer, error);
+	if (change_failure == NULL &&
+	    !answer.elsewhere && !answer.after_write &&
+	    parse_visibility(gctl_command_result_get_stdout(result),
+	                     forge_type) == wanted)
+		return TRUE;
+
+	/* whatever came of the change, what the forge says now counts */
+	found = gctl_cmd_get_repo_visibility(
+		app, forge, context, &get_failure);
+	if (found == wanted)
+		return TRUE;
+
+	{
+		g_autofree gchar *change = NULL;
+		g_autofree gchar *state = NULL;
+
+		change = (change_failure != NULL)
+			? g_strdup_printf("the change to %s failed (%s)",
+			                  name, change_failure)
+			: g_strdup_printf("the forge accepted the change to %s",
+			                  name);
+		state = (get_failure != NULL)
+			? g_strdup_printf("its visibility could not be "
+			                  "read (%s)", get_failure)
+			: g_strdup_printf("the forge says that it is %s",
+			                  visibility_name(found));
+		*out_reason = g_strdup_printf("%s, %s %s", change,
+			change_failure != NULL ? "and" : "but", state);
+	}
+	return FALSE;
+}
+
+gboolean
+gctl_cmd_prepare_mirror_destination(
+	GctlApp            *app,
+	GctlForge          *forge,
+	const gchar        *url,
+	const gchar        *host,
+	const gchar        *owner,
+	const gchar        *repo,
+	GctlDestVisibility  visibility
+){
+	g_autoptr(GctlForgeContext) context = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *create_failure = NULL;
+	g_autofree gchar *reason = NULL;
+	GctlForgeType forge_type;
+	GctlHttpAnswer answer;
+	const gchar *forge_name;
+	gboolean want_private;
+
+	forge_type = gctl_forge_get_forge_type(forge);
+	forge_name = gctl_forge_type_to_string(forge_type);
+	want_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+	context = gctl_cmd_repo_context_new(
+		app, forge_type, url, owner, repo, host);
+
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("name"), g_strdup(repo));
+	g_hash_table_insert(params, g_strdup("owner"), g_strdup(owner));
+	if (want_private)
+		g_hash_table_insert(params, g_strdup("private"),
+			g_strdup("true"));
+	else if (visibility != GCTL_DEST_VISIBILITY_ANY)
+		g_hash_table_insert(params, g_strdup("public"),
+			g_strdup("true"));
+
+	if (gctl_app_get_verbose(app))
+		g_printerr("note: creating destination repo %s/%s on %s\n",
+			owner, repo, forge_name);
+
+	result = gctl_cmd_forge_call_for_answer(app, forge, context,
+		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE, params,
+		&answer, &error);
+	create_failure = describe_failure(result, &answer, error);
+	if (create_failure != NULL)
+		g_printerr("warning: repo creation on %s failed: %s; "
+		           "%s/%s on %s may already exist, continuing\n",
+		           forge_name, create_failure, owner, repo, host);
+
+	/* only a plain 201 says that the repository was not there before */
+	if (visibility == GCTL_DEST_VISIBILITY_ANY ||
+	    (visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW &&
+	     (answer.status != 201 || answer.after_write)))
+		return TRUE;
+
+	if (gctl_cmd_ensure_repo_visibility(
+	        app, forge, context, want_private, &reason))
+		return TRUE;
+
+	if (!want_private) {
+		g_printerr("warning: %s/%s on %s is not confirmed public: %s\n",
+			owner, repo, host, reason);
+		return TRUE;
+	}
+	g_printerr("error: %s/%s on %s is not confirmed private: %s. "
+	           "No mirror to it was added.\n", owner, repo, host, reason);
+	return FALSE;
 }
 
 /**

@@ -1201,6 +1201,18 @@ gctl_http_client_send(
 	GctlForgeType            forge_type,
 	GError                 **error
 ){
+	return gctl_http_client_send_for_answer(
+		self, request, forge_type, NULL, error);
+}
+
+GctlCommandResult *
+gctl_http_client_send_for_answer(
+	GctlHttpClient         *self,
+	const GctlHttpRequest  *request,
+	GctlForgeType           forge_type,
+	GctlHttpAnswer         *answer,
+	GError                **error
+){
 	g_autoptr(GBytes) response = NULL;
 	g_autoptr(GTimer) timer = NULL;
 	g_autofree gchar *without_token = NULL;
@@ -1216,6 +1228,9 @@ gctl_http_client_send(
 	gsize len;
 	gconstpointer data;
 	gint exit_code;
+
+	if (answer != NULL)
+		memset(answer, 0, sizeof *answer);
 
 	g_return_val_if_fail(GCTL_IS_HTTP_CLIENT(self), NULL);
 	g_return_val_if_fail(request != NULL, NULL);
@@ -1260,10 +1275,18 @@ gctl_http_client_send(
 	if (choice.withheld)
 		note_withheld(forge_type, request);
 
+	/* a failure before the first answer leaves it at 0 */
+	status = SOUP_STATUS_NONE;
 	timer = g_timer_new();
 	response = send_following(self, request, forge_type, choice.token,
 		&status, &without_token, &after_write, error);
 	g_timer_stop(timer);
+	if (answer != NULL) {
+		answer->status = status;
+		answer->no_token = choice.token == NULL;
+		answer->elsewhere = without_token != NULL;
+		answer->after_write = after_write;
+	}
 	if (response == NULL) {
 		if (after_write)
 			g_prefix_error(error, "the server may have handled the "
