@@ -1229,6 +1229,7 @@ static const RepoCreateCase repo_create_cases[] = {
 	    NULL },
 	  "POST /api/v1/user/repos\n"
 	  "PATCH /api/v1/repos/me/tools\n"
+	  "POST /api/v1/orgs/dst/repos\n"
 	  "POST /api/v1/repos/me/tools/push_mirrors\n", "", 0 },
 	{ "login-only", NULL, NULL,
 	  "{\"id\":1,\"owner\":{\"login\":\"me\"}}",
@@ -1248,6 +1249,8 @@ static const RepoCreateCase repo_create_cases[] = {
 	  "POST /api/v1/projects\n"
 	  "PUT /api/v1/projects/group/sub/tools\n"
 	  "PUT /api/v1/projects/group/sub/tools\n"
+	  "POST /api/v1/groups/dst/projects\n"
+	  "PUT /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n",
 	  "Cloning https://git.fake.test/group/sub/tools.git...", 0 },
 	{ "gitlab-namespace-only", "gitlab", NULL,

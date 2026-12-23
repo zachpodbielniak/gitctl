@@ -582,6 +582,42 @@ repo_build_push_mirror_body(
 	return json_str;
 }
 
+/* ── Destination context ─────────────────────────────────────────────── */
+
+/*
+ * repo_context_new:
+ * @app: the #GctlApp instance
+ * @forge_type: the forge
+ * @remote_url: (nullable): the remote URL, if there is one
+ * @owner: (nullable): owner or nested namespace
+ * @repo: (nullable): repository name
+ * @host: (nullable): the forge's host
+ *
+ * A context for a repository that is not the resolver's.  Like the
+ * resolver it takes the API address from the config (api_url), so that
+ * the request reaches the server the config names for @host.
+ *
+ * Returns: (transfer full): the context
+ */
+static GctlForgeContext *
+repo_context_new(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *remote_url,
+	const gchar   *owner,
+	const gchar   *repo,
+	const gchar   *host
+){
+	GctlForgeContext *context;
+
+	context = gctl_forge_context_new(
+		forge_type, remote_url, owner, repo, host);
+	gctl_forge_context_set_api_base(context,
+		gctl_config_get_api_url_for_host(
+			gctl_app_get_config(app), forge_type, host));
+	return context;
+}
+
 /* ── Mirror setup helper ─────────────────────────────────────────────── */
 
 /**
@@ -699,8 +735,8 @@ setup_mirror_to(
 		g_autoptr(GctlCommandResult) create_result = NULL;
 
 
-		dest_context = gctl_forge_context_new(
-		    dest_forge_type, mirror_url,
+		dest_context = repo_context_new(
+		    app, dest_forge_type, mirror_url,
 		    dest_owner, dest_repo,
 		    dest_host);
 
@@ -748,8 +784,8 @@ setup_mirror_to(
 	{
 		g_autoptr(GctlForgeContext) vis_context = NULL;
 
-		vis_context = gctl_forge_context_new(
-		    dest_forge_type, mirror_url,
+		vis_context = repo_context_new(
+		    app, dest_forge_type, mirror_url,
 		    dest_owner, dest_repo,
 		    dest_host);
 
@@ -1973,8 +2009,8 @@ cmd_repo_mass_migrate(
 		g_autoptr(GctlCommandResult) list_result = NULL;
 
 
-		src_context = gctl_forge_context_new(
-		    source_forge_type, NULL, source_owner, NULL,
+		src_context = repo_context_new(
+		    app, source_forge_type, NULL, source_owner, NULL,
 		    source_host);
 
 		list_params = g_hash_table_new_full(
@@ -2182,8 +2218,8 @@ cmd_repo_mass_migrate(
 		}
 
 		/* Build destination context for this repo */
-		dest_ctx = gctl_forge_context_new(
-		    dest_forge_type, NULL, owner_on_dest, rname,
+		dest_ctx = repo_context_new(
+		    app, dest_forge_type, NULL, owner_on_dest, rname,
 		    dest_host);
 
 		/* Try forge-native migrate */
@@ -2685,8 +2721,8 @@ cmd_repo_migrate(
 		g_autoptr(GError) build_err = NULL;
 
 
-		dest_context = gctl_forge_context_new(
-		    dest_forge_type,
+		dest_context = repo_context_new(
+		    app, dest_forge_type,
 		    NULL,           /* remote_url: not yet known */
 		    source_owner,   /* owner: reuse source owner as default */
 		    repo_name,
@@ -2817,8 +2853,8 @@ cmd_repo_migrate(
 				           "back to source %s\n",
 				           source_url);
 
-			new_dest_context = gctl_forge_context_new(
-			    dest_forge_type,
+			new_dest_context = repo_context_new(
+			    app, dest_forge_type,
 			    NULL,
 			    source_owner,
 			    repo_name,
@@ -2911,8 +2947,8 @@ cmd_repo_migrate(
 			g_autoptr(GctlForgeContext) new_dest_context = NULL;
 			gint m;
 
-			new_dest_context = gctl_forge_context_new(
-			    dest_forge_type,
+			new_dest_context = repo_context_new(
+			    app, dest_forge_type,
 			    NULL,
 			    source_owner,
 			    repo_name,
