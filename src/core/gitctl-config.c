@@ -238,6 +238,8 @@ add_builtin_host(
 static GctlOutputFormat
 parse_output_format(const gchar *str)
 {
+	g_autofree gchar *shown = NULL;
+
 	if (str == NULL)
 		return GCTL_OUTPUT_FORMAT_TABLE;
 
@@ -250,7 +252,8 @@ parse_output_format(const gchar *str)
 	if (g_ascii_strcasecmp(str, "csv") == 0)
 		return GCTL_OUTPUT_FORMAT_CSV;
 
-	g_warning("gitctl: unknown output format '%s', using 'table'", str);
+	shown = gctl_arg_for_message(str);
+	g_warning("gitctl: unknown output format '%s', using 'table'", shown);
 	return GCTL_OUTPUT_FORMAT_TABLE;
 }
 
@@ -774,7 +777,12 @@ gctl_config_load(
 	g_free(self->config_path);
 	self->config_path = g_strdup(path);
 
-	g_debug("gitctl: loaded configuration from %s", path);
+	{
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(path);
+		g_debug("gitctl: loaded configuration from %s", shown);
+	}
 
 	return TRUE;
 }
@@ -1069,8 +1077,9 @@ gctl_config_get_api_url_for_host(
  * @path: path that may start with ~
  * @error: (nullable): return location for a #GError
  *
- * The error never carries any of the file's contents.  The contents are
- * not checked: that is gctl_api_clean_token()'s part.
+ * The error never carries any of the file's contents, and @path only as
+ * gctl_arg_for_message() has it.  The contents are not checked: that is
+ * gctl_api_clean_token()'s part.
  *
  * Returns: (transfer full) (nullable): the file's contents, or %NULL
  *     with @error set if the file cannot be read
@@ -1080,6 +1089,7 @@ read_token_file(
 	const gchar  *path,
 	GError      **error
 ){
+	g_autoptr(GError) problem = NULL;
 	g_autofree gchar *expanded = NULL;
 	g_autofree gchar *contents = NULL;
 	gsize len;
@@ -1107,8 +1117,15 @@ read_token_file(
 		expanded = g_strdup(path);
 	}
 
-	if (!g_file_get_contents(expanded, &contents, &len, error))
+	if (!g_file_get_contents(expanded, &contents, &len, &problem)) {
+		g_autofree gchar *said = NULL;
+
+		/* GLib repeats the path, which may be a URL by mistake */
+		said = gctl_text_hide_arg(problem->message, expanded);
+		g_set_error_literal(error, problem->domain, problem->code,
+			said);
 		return NULL;
+	}
 
 	/* a NUL must not hide what follows it: make it one that is refused */
 	for (i = 0; i < len; i++) {
@@ -1164,11 +1181,14 @@ gctl_config_get_token(
 
 	clean = gctl_api_clean_token(raw, &clean_error);
 	if (clean_error != NULL) {
-		if (path != NULL)
+		if (path != NULL) {
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(path);
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 				"cannot use the token_file '%s' of forges.%s: %s",
-				path, key, clean_error->message);
-		else
+				shown, key, clean_error->message);
+		} else
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 				"cannot use the token of forges.%s: %s",
 				key, clean_error->message);
@@ -1413,10 +1433,13 @@ entry_token(
 		return NULL;
 	}
 	if (clean == NULL) {
+		g_autofree gchar *shown_file = NULL;
+
+		shown_file = gctl_arg_for_message(entry->token_file);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_AUTH,
 			"cannot use the token_file '%s' of host '%s' "
 			"(forges.%s.hosts): %s",
-			entry->token_file, shown,
+			shown_file, shown,
 			forge_type_key(entry->forge),
 			problem != NULL ? problem->message
 			                : "the file is empty");

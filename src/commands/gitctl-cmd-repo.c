@@ -553,11 +553,14 @@ repo_select_target(
 	     g_strcmp0(repo, forced_repo) != 0))
 	{
 		g_autofree gchar *shown = NULL;
+		g_autofree gchar *shown_forced = NULL;
 
 		shown = gctl_arg_for_message(argv[1]);
+		shown_forced = gctl_repo_for_message(
+			forced_owner, forced_repo);
 		g_printerr("error: argument '%s' and --repo (or GITCTL_REPO) "
-		           "'%s/%s' name different repositories\n",
-		           shown, forced_owner, forced_repo);
+		           "'%s' name different repositories\n",
+		           shown, shown_forced);
 		return FALSE;
 	}
 
@@ -869,8 +872,12 @@ repo_add_push_mirror(
 	}
 
 	if (gctl_app_get_verbose(app))
-		g_printerr("note: adding push mirror on %s/%s\n",
-		           owner, repo);
+	{
+		g_autofree gchar *shown_repo = NULL;
+
+		shown_repo = gctl_repo_for_message(owner, repo);
+		g_printerr("note: adding push mirror on %s\n", shown_repo);
+	}
 
 	params = g_hash_table_new_full(
 		g_str_hash, g_str_equal, g_free, g_free);
@@ -1053,6 +1060,7 @@ repo_setup_mirrors(
 	const gchar       *branch_filter
 ){
 	g_autoptr(GString) refused = NULL;
+	g_autofree gchar *shown_repo = NULL;
 	gint i;
 
 	refused = g_string_new(NULL);
@@ -1070,15 +1078,15 @@ repo_setup_mirrors(
 	if (refused->len == 0)
 		return TRUE;
 
+	shown_repo = gctl_repo_for_message(
+		gctl_forge_context_get_owner(created),
+		gctl_forge_context_get_repo_name(created));
 	/* in a dry run there is no repository */
 	if (gctl_app_get_dry_run(app))
 		g_printerr("error: would not be done: %s\n", refused->str);
 	else
-		g_printerr("error: repository '%s/%s' WAS created. "
-		           "Not done: %s\n",
-		           gctl_forge_context_get_owner(created),
-		           gctl_forge_context_get_repo_name(created),
-		           refused->str);
+		g_printerr("error: repository '%s' WAS created. "
+		           "Not done: %s\n", shown_repo, refused->str);
 	return FALSE;
 }
 
@@ -1105,31 +1113,33 @@ repo_ensure_created_visibility(
 	const gchar      *pending
 ){
 	g_autofree gchar *reason = NULL;
-	const gchar *owner;
-	const gchar *repo;
+	g_autofree gchar *shown_repo = NULL;
+	g_autofree gchar *shown_host = NULL;
 	const gchar *host;
 
 	if (gctl_cmd_ensure_repo_visibility(
 	        app, forge, created, want_private, &reason))
 		return TRUE;
 
-	owner = gctl_forge_context_get_owner(created);
-	repo = gctl_forge_context_get_repo_name(created);
+	shown_repo = gctl_repo_for_message(
+		gctl_forge_context_get_owner(created),
+		gctl_forge_context_get_repo_name(created));
 	host = gctl_forge_context_get_host(created);
 	if (host == NULL)
 		host = gctl_forge_type_to_string(
 			gctl_forge_context_get_forge_type(created));
+	shown_host = gctl_arg_for_message(host);
 
 	if (!want_private)
 	{
-		g_printerr("warning: %s/%s on %s is not confirmed public: "
-		           "%s\n", owner, repo, host, reason);
+		g_printerr("warning: %s on %s is not confirmed public: "
+		           "%s\n", shown_repo, shown_host, reason);
 		return TRUE;
 	}
 
-	g_printerr("error: repository '%s/%s' on %s WAS created, but is not "
+	g_printerr("error: repository '%s' on %s WAS created, but is not "
 	           "confirmed private: %s.%s%s\n",
-	           owner, repo, host, reason,
+	           shown_repo, shown_host, reason,
 	           pending != NULL ? " Not done: " : "",
 	           pending != NULL ? pending : "");
 	return FALSE;
@@ -1272,8 +1282,11 @@ repo_note_owner_is_org(
 	const gchar *owner,
 	const gchar *advice
 ){
+	g_autofree gchar *shown = NULL;
+
+	shown = gctl_arg_for_message(owner);
 	g_printerr("note: '%s' was taken as an organization or group. "
-	           "For your own account %s.\n", owner, advice);
+	           "For your own account %s.\n", shown, advice);
 }
 
 /*
@@ -1319,12 +1332,14 @@ repo_create_target(
 		    (owner != NULL && g_strcmp0(owner, forced_owner) != 0))
 		{
 			g_autofree gchar *shown = NULL;
+			g_autofree gchar *shown_forced = NULL;
 
 			shown = gctl_arg_for_message(arg);
+			shown_forced = gctl_repo_for_message(
+				forced_owner, forced_repo);
 			g_printerr("error: argument '%s' and --repo (or "
-			           "GITCTL_REPO) '%s/%s' name different "
-			           "repositories\n",
-			           shown, forced_owner, forced_repo);
+			           "GITCTL_REPO) '%s' name different "
+			           "repositories\n", shown, shown_forced);
 			return FALSE;
 		}
 		if (owner == NULL)
@@ -1396,9 +1411,12 @@ repo_created_context(
 	{
 		if (!sent_owner)
 		{
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(repo);
 			g_printerr("error: repository '%s' WAS created, but the "
 			           "response does not say under which owner.%s%s\n",
-			           repo, pending != NULL ? " Not done: " : "",
+			           shown, pending != NULL ? " Not done: " : "",
 			           pending != NULL ? pending : "");
 			return NULL;
 		}
@@ -1407,9 +1425,14 @@ repo_created_context(
 	else if (asked_owner != NULL &&
 	         g_ascii_strcasecmp(owner, asked_owner) != 0)
 	{
-		g_printerr("error: the repository WAS created, but as '%s/%s' "
+		g_autofree gchar *shown = NULL;
+		g_autofree gchar *shown_asked = NULL;
+
+		shown = gctl_repo_for_message(owner, name);
+		shown_asked = gctl_arg_for_message(asked_owner);
+		g_printerr("error: the repository WAS created, but as '%s' "
 		           "and not under '%s'.%s%s\n",
-		           owner, name, asked_owner,
+		           shown, shown_asked,
 		           pending != NULL ? " Not done: " : "",
 		           pending != NULL ? pending : "");
 		return NULL;
@@ -2016,14 +2039,16 @@ cmd_repo_delete(
 	/* Require explicit --yes unless running in dry-run mode */
 	if (!opt_yes && !gctl_app_get_dry_run(app))
 	{
+		g_autofree gchar *shown = NULL;
 		const gchar *owner;
 		const gchar *repo;
 
 		/* name what the request would be built from, not the argument */
 		gctl_context_resolver_get_forced_repo(
 			gctl_app_get_resolver(app), &owner, &repo);
-		g_printerr("warning: this will PERMANENTLY delete repository '%s/%s'\n",
-		           owner, repo);
+		shown = gctl_repo_for_message(owner, repo);
+		g_printerr("warning: this will PERMANENTLY delete repository '%s'\n",
+		           shown);
 		g_printerr("Run with --yes to confirm, or --dry-run to preview.\n");
 		return 1;
 	}
@@ -2329,7 +2354,13 @@ cmd_repo_mass_migrate(
 			           opt_migrate_to_forge);
 			g_printerr("note: each repo would be migrated with:");
 			if (opt_migrate_include != NULL)
-				g_printerr(" --include %s", opt_migrate_include);
+			{
+				g_autofree gchar *shown = NULL;
+
+				shown = gctl_arg_for_message(
+					opt_migrate_include);
+				g_printerr(" --include %s", shown);
+			}
 			if (opt_migrate_mirror)
 				g_printerr(" --mirror");
 			if (opt_migrate_mirror_back)
@@ -2598,6 +2629,7 @@ cmd_repo_migrate(
 	GctlForge *dest_forge;
 	const gchar *source_url;
 	g_autofree gchar *shown_source = NULL;
+	g_autofree gchar *shown_name = NULL;
 	g_autofree gchar *source_token = NULL;
 	g_autofree gchar *back_token = NULL;
 	const gchar *dest_owner;
@@ -2797,6 +2829,9 @@ cmd_repo_migrate(
 		goto cleanup;
 	}
 
+	/* --name may be any word */
+	shown_name = gctl_arg_for_message(repo_name);
+
 	/*
 	 * Determine the owner on the destination.  Defaults to the
 	 * source URL's owner, which preserves org-to-org migrations.
@@ -2823,16 +2858,19 @@ cmd_repo_migrate(
 
 	if (verbose)
 	{
+		g_autofree gchar *shown_service = NULL;
+
+		shown_service = gctl_arg_for_message(
+			opt_migrate_service != NULL ? opt_migrate_service
+			: inferred_service != NULL ? inferred_service
+			: "(auto)");
 		g_printerr("note: migrating %s -> %s (repo: %s)\n",
 		           shown_source,
 		           gctl_forge_type_to_string(dest_forge_type),
-		           repo_name);
+		           shown_name);
 		g_printerr("note: source forge: %s, service: %s\n",
 		           gctl_forge_type_to_string(source_forge_type),
-		           opt_migrate_service != NULL
-		               ? opt_migrate_service
-		               : (inferred_service != NULL
-		                   ? inferred_service : "(auto)"));
+		           shown_service);
 	}
 
 	/* Build params hash for the forge module */
@@ -2994,10 +3032,10 @@ cmd_repo_migrate(
 		           "complete migration, run:\n",
 		           gctl_forge_type_to_string(dest_forge_type));
 		g_printerr("  git clone --bare %s /tmp/%s.git\n",
-		           shown_source, repo_name);
-		g_printerr("  cd /tmp/%s.git\n", repo_name);
+		           shown_source, shown_name);
+		g_printerr("  cd /tmp/%s.git\n", shown_name);
 		g_printerr("  git push --mirror <dest-remote-url>\n");
-		g_printerr("  rm -rf /tmp/%s.git\n", repo_name);
+		g_printerr("  rm -rf /tmp/%s.git\n", shown_name);
 
 		/*
 		 * --mirror-back: the source exists already, so only the

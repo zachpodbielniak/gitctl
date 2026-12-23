@@ -548,9 +548,12 @@ resolve_forced_host(
 	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 		forge_type = gctl_config_get_forge_for_host(self->config, host);
 	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(host);
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
 		            "Could not detect forge type for host '%s'. "
-		            "Use --forge to specify explicitly.", host);
+		            "Use --forge to specify explicitly.", shown);
 		return NULL;
 	}
 
@@ -690,11 +693,14 @@ gctl_context_resolver_resolve(
 			forge_type = gctl_config_get_forge_for_host(
 				self->config, host);
 			if (forge_type == GCTL_FORGE_TYPE_UNKNOWN) {
+				g_autofree gchar *shown = NULL;
+
+				shown = gctl_arg_for_message(host);
 				g_set_error(error, GCTL_ERROR,
 				            GCTL_ERROR_FORGE_DETECT,
 				            "Could not detect forge type for "
 				            "host '%s'. Use --forge to specify "
-				            "explicitly.", host);
+				            "explicitly.", shown);
 				return NULL;
 			}
 

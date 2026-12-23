@@ -177,6 +177,8 @@ gctl_cmd_status(
 	GctlForge *forge;
 	const gchar *default_remote;
 	g_autofree gchar *owner_repo = NULL;
+	g_autofree gchar *shown_host = NULL;
+	g_autofree gchar *shown_repo = NULL;
 	gint pr_count;
 	gint issue_count;
 
@@ -217,15 +219,17 @@ gctl_cmd_status(
 
 	/* Print header */
 	owner_repo = gctl_forge_context_get_owner_repo(context);
+	shown_host = gctl_arg_for_message(
+		gctl_forge_context_get_host(context));
+	shown_repo = gctl_arg_for_message(owner_repo);
 
 	g_print("Repository Status\n");
 	g_print("─────────────────────────────────────\n");
 	g_print("  Forge:      %s\n",
 	        gctl_forge_type_to_string(
 	            gctl_forge_context_get_forge_type(context)));
-	g_print("  Host:       %s\n",
-	        gctl_forge_context_get_host(context));
-	g_print("  Repository: %s\n", owner_repo);
+	g_print("  Host:       %s\n", shown_host);
+	g_print("  Repository: %s\n", shown_repo);
 
 	/* Gather counts when the forge's module is loaded */
 	if (forge != NULL)

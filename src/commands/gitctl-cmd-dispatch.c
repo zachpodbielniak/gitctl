@@ -721,10 +721,15 @@ gctl_cmd_ensure_repo_visibility(
 		break;
 	}
 
-	if (gctl_app_get_verbose(app))
-		g_printerr("note: setting %s/%s visibility to %s\n",
+	if (gctl_app_get_verbose(app)) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_repo_for_message(
 			gctl_forge_context_get_owner(context),
-			gctl_forge_context_get_repo_name(context), name);
+			gctl_forge_context_get_repo_name(context));
+		g_printerr("note: setting %s visibility to %s\n",
+			shown, name);
+	}
 
 	result = gctl_cmd_forge_call_for_answer(app, forge, context,
 		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT, params,
@@ -1497,6 +1502,7 @@ gctl_cmd_add_namespace_id(
 	g_autoptr(GError) lookup_error = NULL;
 	g_autofree gchar *encoded = NULL;
 	g_autofree gchar *endpoint = NULL;
+	g_autofree gchar *shown_owner = NULL;
 	const gchar *owner;
 	gint64 id;
 
@@ -1505,6 +1511,7 @@ gctl_cmd_add_namespace_id(
 	    gctl_forge_get_forge_type(forge) != GCTL_FORGE_TYPE_GITLAB)
 		return TRUE;
 
+	shown_owner = gctl_arg_for_message(owner);
 	/* a nested path is one segment: group%2Fsub */
 	encoded = gctl_api_percent_encode(owner);
 	endpoint = g_strconcat("/namespaces/", encoded, NULL);
@@ -1515,7 +1522,7 @@ gctl_cmd_add_namespace_id(
 	{
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
 			"could not look up the GitLab namespace '%s'; no "
-			"repository was created: %s", owner,
+			"repository was created: %s", shown_owner,
 			result != NULL
 				? gctl_command_result_get_stderr(result)
 				: lookup_error->message);
@@ -1525,7 +1532,7 @@ gctl_cmd_add_namespace_id(
 	if (gctl_app_get_dry_run(app)) {
 		g_printerr("note: the create below sends namespace_id "
 			NAMESPACE_ID_PLACEHOLDER ", which stands for the id "
-			"of '%s' from the lookup above\n", owner);
+			"of '%s' from the lookup above\n", shown_owner);
 		g_hash_table_insert(params, g_strdup("namespace_id"),
 			g_strdup(NAMESPACE_ID_PLACEHOLDER));
 		return TRUE;
