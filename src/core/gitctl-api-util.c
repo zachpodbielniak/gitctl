@@ -509,6 +509,97 @@ gctl_api_webhook_json(
 }
 
 /**
+ * gctl_api_gitea_repo_edit_json:
+ * @params: (nullable): the repo edit params: `description`,
+ *     `default_branch`, `visibility` ("public" or "private"),
+ *     `homepage`, `archive`, `enable_issues`, `enable_wiki`,
+ *     `enable_projects`, or the API's own `private`
+ * @forge_name: the forge's display name, for error messages
+ * @error: (nullable): return location for a #GError
+ *
+ * Builds the `PATCH /repos/{owner}/{repo}` body for Forgejo and Gitea.
+ * Their EditRepoOption has its own names (`private`, `website`,
+ * `archived`, `has_issues`, `has_wiki`, `has_projects`), and the server
+ * ignores a name it does not know and still answers 200, so a wrong one
+ * would look like success.  For the same reason a visibility the forge
+ * cannot express, and an edit that changes nothing, are errors.
+ * `visibility` wins over `private` when both are given.
+ *
+ * Returns: (transfer full) (nullable): the body, or %NULL with @error set
+ */
+gchar *
+gctl_api_gitea_repo_edit_json(
+	GHashTable   *params,
+	const gchar  *forge_name,
+	GError      **error
+){
+	/* our param name, then the API's */
+	static const gchar * const names[][2] = {
+		{ "description",     "description" },
+		{ "default_branch",  "default_branch" },
+		{ "private",         "private" },
+		{ "homepage",        "website" },
+		{ "archive",         "archived" },
+		{ "enable_issues",   "has_issues" },
+		{ "enable_wiki",     "has_wiki" },
+		{ "enable_projects", "has_projects" }
+	};
+	const gchar *keys[G_N_ELEMENTS(names) + 1];
+	g_autoptr(GHashTable) mapped = NULL;
+	const gchar *visibility;
+	const gchar *val;
+	gchar *body;
+	guint i;
+
+	g_return_val_if_fail(forge_name != NULL, NULL);
+
+	/* rename; the table borrows its strings from @params and @names */
+	mapped = g_hash_table_new(g_str_hash, g_str_equal);
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		keys[i] = names[i][1];
+		val = gctl_api_param(params, names[i][0]);
+		if (val != NULL)
+			g_hash_table_insert(mapped, (gpointer)names[i][1],
+			                    (gpointer)val);
+	}
+	keys[i] = NULL;
+
+	/* visibility becomes the "private" boolean */
+	visibility = gctl_api_param(params, "visibility");
+	if (visibility != NULL) {
+		if (g_strcmp0(visibility, "private") == 0) {
+			val = "true";
+		} else if (g_strcmp0(visibility, "public") == 0) {
+			val = "false";
+		} else if (g_strcmp0(visibility, "internal") == 0) {
+			g_set_error(error, GCTL_ERROR,
+				GCTL_ERROR_FORGE_UNSUPPORTED,
+				"%s has no internal visibility for a "
+				"repository; use public or private",
+				forge_name);
+			return NULL;
+		} else {
+			g_set_error(error, GCTL_ERROR,
+				GCTL_ERROR_INVALID_ARGS,
+				"unknown visibility '%s' "
+				"(valid on %s: public, private)",
+				visibility, forge_name);
+			return NULL;
+		}
+		g_hash_table_insert(mapped, (gpointer)"private",
+		                    (gpointer)val);
+	}
+
+	body = gctl_api_json_object_from_params(mapped, keys);
+	if (body == NULL)
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+			"no repository setting that %s can change was given",
+			forge_name);
+
+	return body;
+}
+
+/**
  * gctl_api_json_csv_array:
  * @csv: (nullable): comma-separated values, e.g. "push, pull_request"
  *

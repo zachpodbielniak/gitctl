@@ -726,6 +726,130 @@ test_parse_skips_pull_requests_in_issue_list(void)
 	g_assert_cmpint(gctl_resource_get_number(list->pdata[0]), ==, 1);
 }
 
+/*
+ * check_repo_edit:
+ * @type: Forgejo or Gitea
+ * @key: a param, as cmd_repo_edit() names it
+ * @value: its value
+ * @expected: the exact request body
+ *
+ * The server ignores a key it does not know and answers 200, so the
+ * whole body is compared (VENTURE #939).
+ */
+static void
+check_repo_edit(
+	GctlForgeType  type,
+	const gchar   *key,
+	const gchar   *value,
+	const gchar   *expected
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup(key), g_strdup(value));
+
+	req = build_repo(type, GCTL_VERB_EDIT, "me", "tools", params);
+	if (req == NULL)
+		return;
+
+	g_assert_cmpstr(gctl_http_request_get_method(req), ==, "PATCH");
+	g_assert_true(g_str_has_suffix(gctl_http_request_get_url(req),
+		"/repos/me/tools"));
+	g_assert_cmpstr(gctl_http_request_get_body(req), ==, expected);
+}
+
+static void
+test_gitea_style_repo_edit_keys(gconstpointer data)
+{
+	GctlForgeType type = (GctlForgeType)GPOINTER_TO_INT(data);
+
+	check_repo_edit(type, "description", "text",
+		"{\"description\":\"text\"}");
+	check_repo_edit(type, "default_branch", "main",
+		"{\"default_branch\":\"main\"}");
+	check_repo_edit(type, "homepage", "https://x.example/",
+		"{\"website\":\"https://x.example/\"}");
+	check_repo_edit(type, "archive", "true", "{\"archived\":true}");
+	check_repo_edit(type, "archive", "false", "{\"archived\":false}");
+	check_repo_edit(type, "enable_issues", "true",
+		"{\"has_issues\":true}");
+	check_repo_edit(type, "enable_issues", "false",
+		"{\"has_issues\":false}");
+	check_repo_edit(type, "enable_wiki", "true", "{\"has_wiki\":true}");
+	check_repo_edit(type, "enable_wiki", "false", "{\"has_wiki\":false}");
+	check_repo_edit(type, "enable_projects", "true",
+		"{\"has_projects\":true}");
+	check_repo_edit(type, "enable_projects", "false",
+		"{\"has_projects\":false}");
+}
+
+static void
+test_gitea_style_repo_edit_visibility(gconstpointer data)
+{
+	GctlForgeType type = (GctlForgeType)GPOINTER_TO_INT(data);
+
+	check_repo_edit(type, "visibility", "public", "{\"private\":false}");
+	check_repo_edit(type, "visibility", "private", "{\"private\":true}");
+
+	/* gctl_cmd_ensure_repo_visibility() passes "private" itself */
+	check_repo_edit(type, "private", "true", "{\"private\":true}");
+	check_repo_edit(type, "private", "false", "{\"private\":false}");
+}
+
+/*
+ * check_repo_edit_refused:
+ * @type: Forgejo or Gitea
+ * @visibility: (nullable): the visibility param, %NULL for no params
+ * @code: the expected #GctlError
+ * @part: text the message must contain
+ */
+static void
+check_repo_edit_refused(
+	GctlForgeType  type,
+	const gchar   *visibility,
+	gint           code,
+	const gchar   *part
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlForgeContext) ctx = NULL;
+	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+
+	forge = get_forge(type);
+	if (forge == NULL)
+		return;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	if (visibility != NULL)
+		g_hash_table_insert(params, g_strdup("visibility"),
+			g_strdup(visibility));
+
+	ctx = gctl_forge_context_new(type, NULL, "me", "tools", "x.example");
+	req = gctl_forge_build_request(forge, GCTL_RESOURCE_KIND_REPO,
+		GCTL_VERB_EDIT, ctx, params, &error);
+
+	g_assert_null(req);
+	g_assert_error(error, GCTL_ERROR, code);
+	g_assert_nonnull(strstr(error->message, part));
+}
+
+static void
+test_gitea_style_repo_edit_refusals(gconstpointer data)
+{
+	GctlForgeType type = (GctlForgeType)GPOINTER_TO_INT(data);
+
+	check_repo_edit_refused(type, "internal",
+		GCTL_ERROR_FORGE_UNSUPPORTED, "no internal visibility");
+	check_repo_edit_refused(type, "secret",
+		GCTL_ERROR_INVALID_ARGS, "public, private");
+	check_repo_edit_refused(type, "",
+		GCTL_ERROR_INVALID_ARGS, "public, private");
+	check_repo_edit_refused(type, NULL,
+		GCTL_ERROR_INVALID_ARGS, "no repository setting");
+}
+
 int
 main(
 	int     argc,
@@ -774,6 +898,24 @@ main(
 		test_gitlab_create_without_owner);
 	g_test_add_func("/forge-request/forgejo/edit-private",
 		test_forgejo_edit_uses_private_bool);
+	g_test_add_data_func("/forge-request/forgejo/repo-edit-keys",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_FORGEJO),
+		test_gitea_style_repo_edit_keys);
+	g_test_add_data_func("/forge-request/gitea/repo-edit-keys",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITEA),
+		test_gitea_style_repo_edit_keys);
+	g_test_add_data_func("/forge-request/forgejo/repo-edit-visibility",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_FORGEJO),
+		test_gitea_style_repo_edit_visibility);
+	g_test_add_data_func("/forge-request/gitea/repo-edit-visibility",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITEA),
+		test_gitea_style_repo_edit_visibility);
+	g_test_add_data_func("/forge-request/forgejo/repo-edit-refusals",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_FORGEJO),
+		test_gitea_style_repo_edit_refusals);
+	g_test_add_data_func("/forge-request/gitea/repo-edit-refusals",
+		GINT_TO_POINTER(GCTL_FORGE_TYPE_GITEA),
+		test_gitea_style_repo_edit_refusals);
 	g_test_add_func("/forge-request/github/api-passthrough",
 		test_github_api_passthrough);
 	g_test_add_func("/forge-request/github/parse-pr-rest",

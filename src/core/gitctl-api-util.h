@@ -82,6 +82,13 @@ gctl_api_webhook_json(
 );
 
 gchar *
+gctl_api_gitea_repo_edit_json(
+	GHashTable   *params,
+	const gchar  *forge_name,
+	GError      **error
+);
+
+gchar *
 gctl_api_default_base(
 	GctlForgeType  forge_type,
 	const gchar   *host

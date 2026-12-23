@@ -118,7 +118,6 @@ forgejo_build_body(
 	static const gchar *issue_create[] = { "title", "body", NULL };
 	static const gchar *issue_edit[] = { "title", "body", NULL };
 	static const gchar *repo_create[] = { "name", "description", "private", "homepage", NULL };
-	static const gchar *repo_edit[] = { "description", "visibility", "homepage", "default_branch", "private", NULL };
 	static const gchar *release_create[] = { "tag_name", "name", "body", "draft", "prerelease", NULL };
 	static const gchar *label_create[] = { "name", "color", "description", NULL };
 	static const gchar *comment[] = { "body", NULL };
@@ -192,8 +191,6 @@ forgejo_build_body(
 		return json_keys(params, issue_edit);
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE)
 		return json_keys(params, repo_create);
-	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_EDIT)
-		return json_keys(params, repo_edit);
 	if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
 		g_autoptr(GHashTable) mapped = NULL;
 		const gchar *tag;
@@ -329,6 +326,10 @@ forgejo_forge_build_request(
 				path = "/user/repos";
 			return req(context, "POST", path, params, body);
 		case GCTL_VERB_EDIT:
+			/* built here, not in forgejo_build_body(): it can refuse */
+			body = gctl_api_gitea_repo_edit_json(params, "Forgejo", error);
+			if (body == NULL)
+				return NULL;
 			return req(context, "PATCH", "/repos/{owner}/{repo}", params, body);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/repos/{owner}/{repo}", params, NULL);

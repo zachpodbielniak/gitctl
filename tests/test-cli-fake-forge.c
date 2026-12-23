@@ -735,6 +735,9 @@ static const RepoRefusalCase repo_refusal_cases[] = {
 	  "identifier required" },
 	{ "fork-needs-argument", { "repo", "fork", NULL },
 	  "identifier required" },
+	{ "edit-internal-visibility",
+	  { "repo", "edit", "other/thing", "--visibility=internal", NULL },
+	  "no internal visibility" },
 	{ "clone-needs-argument", { "repo", "clone", NULL },
 	  "identifier required" },
 	/* without --yes the warning names the repository, not the checkout */
@@ -841,6 +844,23 @@ test_repo_clone_url(Fixture *fx, gconstpointer data)
 	g_assert_null(strstr(shown, "journeys"));
 }
 
+/* Forgejo has a "private" boolean and no visibility (VENTURE #939) */
+static void
+test_repo_edit_visibility_private(Fixture *fx, gconstpointer data)
+{
+	const gchar *args[] = {
+		"repo", "edit", "other/thing", "--visibility=private", NULL
+	};
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->seen_method, ==, "PATCH");
+	g_assert_cmpstr(fx->seen_path, ==, "/api/v1/repos/other/thing");
+	g_assert_cmpstr(fx->seen_body, ==, "{\"private\":true}");
+}
+
 /*
  * add_repo_target_tests:
  *
@@ -881,6 +901,12 @@ add_repo_target_tests(void)
 	}
 	g_test_add("/cli/repo-refusal/get-outside-checkout", Fixture, NULL,
 		fixture_setup, test_repo_get_outside_checkout,
+		fixture_teardown);
+	g_test_add("/cli/forgejo/repo-edit-visibility-private", Fixture, NULL,
+		fixture_setup, test_repo_edit_visibility_private,
+		fixture_teardown);
+	g_test_add("/cli/gitea/repo-edit-visibility-private", Fixture, "gitea",
+		fixture_setup, test_repo_edit_visibility_private,
 		fixture_teardown);
 	g_test_add("/cli/repo-target/gitlab-nested", Fixture, "gitlab",
 		fixture_setup, test_repo_get_nested_namespace,

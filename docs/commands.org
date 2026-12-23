@@ -173,6 +173,22 @@ The argument is split like =--repo=: everything before the last slash is the own
 
 The forge comes from the current checkout's remote or =--forge=, never from the argument.
 
+** Edit Options
+| Option                                     | Description                       | Forgejo / Gitea field |
+|--------------------------------------------+-----------------------------------+-----------------------|
+| =--description TEXT= (=-d=)                | Repository description            | =description=         |
+| =--visibility VIS=                         | =public=, =private= or =internal= | =private= (boolean)   |
+| =--default-branch BRANCH=                  | Default branch                    | =default_branch=      |
+| =--homepage URL=                           | Homepage                          | =website=             |
+| =--enable-issues= / =--disable-issues=     | Issue tracker on or off           | =has_issues=          |
+| =--enable-wiki= / =--disable-wiki=         | Wiki on or off                    | =has_wiki=            |
+| =--enable-projects= / =--disable-projects= | Projects on or off                | =has_projects=        |
+| =--archive= / =--unarchive=                | Archive or unarchive              | =archived=            |
+
+At least one is required. Forgejo and Gitea have no internal visibility for a repository (it follows from the owner's), so =--visibility=internal=, like any value other than =public= or =private=, is refused there with exit status 1 and no request is sent.
+
+GitHub and GitLab do not get every option yet: GitHub is sent =--description=, =--visibility=, =--default-branch= and =--homepage=; GitLab =--description=, =--visibility= and =--default-branch=. The others are ignored there.
+
 ** Clone URL
 =clone= builds the URL from the named repository. When the current checkout's remote uses SSH the URL is =git@HOST:OWNER/REPO.git=, where =HOST= is the configured =ssh_host= if the forge's =default_host= is meant; otherwise it is =https://HOST/OWNER/REPO.git=. A port or user name in the current remote is not carried over: put them in =~/.ssh/config= under the =ssh_host= alias.
 
@@ -199,6 +215,7 @@ gitctl repo fork user/project               # Fork a repository
 gitctl repo clone user/project              # Clone a repository
 gitctl repo get user/project                # View another repository
 gitctl repo delete --yes user/project       # Delete a repository
+gitctl repo edit user/project --visibility=private   # Make a repository private
 gitctl repo browse                          # Open repo in browser
 #+end_src
 
