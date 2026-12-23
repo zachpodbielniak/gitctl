@@ -793,6 +793,27 @@ gctl_cmd_parse_mirror_url(
 );
 
 /*
+ * gctl_cmd_host_has_address:
+ * @config: the #GctlConfig
+ * @forge_type: the forge of @host
+ * @host: the host of a URL
+ *
+ * Whether the config gives a request for @host an address of @host.
+ * The forge-level `api_url` is the default_host's server (and its
+ * ssh_host's).  gctl_config_get_api_url_for_host() gives it to every
+ * other host of the forge too, but that server's "acme" is not the one
+ * the URL names (VENTURE #947, #959).
+ *
+ * Returns: %FALSE if the request would go to the default_host's server
+ */
+gboolean
+gctl_cmd_host_has_address(
+	GctlConfig    *config,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/*
  * GctlRepoVisibility:
  *
  * What a forge says about who can see a repository.  Unknown is an
@@ -877,7 +898,8 @@ typedef enum {
  * @visibility: what the repository has to be
  *
  * Creates the destination of a push mirror and sees to its visibility.
- * A create that fails is a warning, since the repository may exist.  A
+ * If the config does not say that the API it names for @host is that of
+ * @url, there is no request, whatever @visibility is.  A create that fails is a warning, since the repository may exist.  A
  * repository that has to be private and is not confirmed to be is an
  * error; any other visibility that is not reached is a warning.
  *

@@ -276,6 +276,88 @@ gctl_cmd_parse_mirror_url(
 	return TRUE;
 }
 
+gboolean
+gctl_cmd_host_has_address(
+	GctlConfig    *config,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	/* %NULL is the host's own https address */
+	if (gctl_config_get_api_url_for_host(config, forge_type, host) == NULL ||
+	    gctl_config_host_has_api_url(config, forge_type, host))
+		return TRUE;
+
+	return gctl_same_host(host, gctl_config_get_default_host(
+	           config, forge_type)) ||
+	       gctl_same_host(host, gctl_config_get_ssh_host(
+	           config, forge_type));
+}
+
+/*
+ * default_port:
+ * @uri: an http or https URL
+ *
+ * Returns: the port that @uri goes to if it has none of its own
+ */
+static gint
+default_port(GUri *uri)
+{
+	return g_ascii_strcasecmp(g_uri_get_scheme(uri), "https") == 0
+		? 443 : 80;
+}
+
+/*
+ * check_url_port:
+ * @app: the #GctlApp instance
+ * @forge_type: the forge of @host
+ * @url: a URL gctl_cmd_parse_mirror_url() took
+ * @host: its host
+ *
+ * The config names a server by its host alone.  An http or https URL
+ * with a port of its own may be another server on the same host, unless
+ * the API is on that port too.  The port of an ssh URL says nothing
+ * about the API, and the default port is the same as none.
+ *
+ * Returns: (transfer full) (nullable): what is wrong with the port, or
+ *     %NULL
+ */
+static gchar *
+check_url_port(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *host
+){
+	g_autoptr(GUri) uri = NULL;
+	g_autoptr(GUri) api = NULL;
+	g_autofree gchar *base = NULL;
+	gint port;
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	/* the scp form is no URI */
+	if (uri == NULL || g_uri_get_port(uri) <= 0 ||
+	    g_ascii_strcasecmp(g_uri_get_scheme(uri), "ssh") == 0)
+		return NULL;
+	port = g_uri_get_port(uri);
+	if (port == default_port(uri))
+		return NULL;
+
+	/* the address gctl_api_make_request() would use */
+	base = g_strdup(gctl_config_get_api_url_for_host(
+		gctl_app_get_config(app), forge_type, host));
+	if (base == NULL)
+		base = gctl_api_default_base(forge_type, host);
+	api = g_uri_parse(base, G_URI_FLAGS_NONE, NULL);
+	if (api != NULL && gctl_same_host(g_uri_get_host(api), host) &&
+	    (g_uri_get_port(api) > 0 ? g_uri_get_port(api)
+	                             : default_port(api)) == port)
+		return NULL;
+
+	return g_strdup_printf("the URL has port %d, but the API address of "
+		"that host is on another host or port, so it may be another "
+		"server's", port);
+}
+
 /* ── Repository visibility ───────────────────────────────────────────── */
 
 /*
@@ -543,6 +625,7 @@ gctl_cmd_prepare_mirror_destination(
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *create_failure = NULL;
 	g_autofree gchar *reason = NULL;
+	g_autofree gchar *no_address = NULL;
 	GctlForgeType forge_type;
 	GctlHttpAnswer answer;
 	const gchar *forge_name;
@@ -551,6 +634,24 @@ gctl_cmd_prepare_mirror_destination(
 	forge_type = gctl_forge_get_forge_type(forge);
 	forge_name = gctl_forge_type_to_string(forge_type);
 	want_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+
+	/* another server's repository of that name is not to be touched */
+	if (!gctl_cmd_host_has_address(
+	        gctl_app_get_config(app), forge_type, host))
+		no_address = g_strdup_printf("the host has no api_url, and "
+			"forges.%s.api_url is the address of the default_host",
+			forge_name);
+	else
+		no_address = check_url_port(app, forge_type, url, host);
+	if (no_address != NULL) {
+		g_printerr("error: cannot ask for %s/%s on %s: %s. No mirror "
+		           "to it was added. Set api_url on the entry of '%s' "
+		           "under forges.%s.hosts, or add the mirror without a "
+		           "check with 'mirror add --no-create-repo'\n",
+		           owner, repo, host, no_address, host, forge_name);
+		return FALSE;
+	}
+
 	context = gctl_cmd_repo_context_new(
 		app, forge_type, url, owner, repo, host);
 

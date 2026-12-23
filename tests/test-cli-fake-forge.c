@@ -225,11 +225,13 @@ fixture_setup(Fixture *fx, gconstpointer data)
 		"      - git.fake.test\n"
 		"      - fake-ssh-alias\n"
 		"      - second.fake.test\n"
-		"      - 127.0.0.1\n"
+		"      - { host: 127.0.0.1,\n"
+		"          api_url: \"http://127.0.0.1:%u/api/v1\" }\n"
 		"    default_host: git.fake.test\n"
 		"    ssh_host: fake-ssh-alias\n"
 		"    api_url: http://127.0.0.1:%u/api/v1\n",
-		forge_key, g_uri_get_port(uris->data));
+		forge_key, g_uri_get_port(uris->data),
+		g_uri_get_port(uris->data));
 	g_slist_free_full(g_steal_pointer(&uris), (GDestroyNotify)g_uri_unref);
 	g_file_set_contents(config_path, config_yaml, -1, &err);
 	g_assert_no_error(err);
@@ -4748,6 +4750,309 @@ static const VisCase vis_cases[] = {
 	  NULL, 0 }
 };
 
+/*
+ * Two forges with state.  A is the default_host's server, and B another
+ * one.  The destination's host is as the config has it, mostly without
+ * an api_url of its own.  In every string @A@ and @B@ are the ports.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *hosts;		/* more entries under hosts: */
+	const gchar *args[12];
+	gboolean source_public;
+	const gchar *a;			/* what A was asked, exactly */
+	const gchar *b;
+	const gchar *err[4];
+	gint status;
+} TwoCase;
+
+typedef struct {
+	Fixture fx;
+	SoupServer *server;		/* B */
+	GHashTable *repos[2];		/* "me/x" to "true" if private */
+	GString *seen[2];
+	guint port[2];
+} TwoFixture;
+
+static void
+two_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	TwoFixture *two = user_data;
+	SoupMessageBody *sent;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *name = NULL;
+	const gchar *method;
+	const gchar *is_private;
+	guint status;
+	guint i;
+
+	i = server == two->server ? 1 : 0;
+	method = soup_server_message_get_method(msg);
+	g_string_append_printf(two->seen[i], "%s %s\n", method, path);
+	sent = soup_server_message_get_request_body(msg);
+	text = g_strndup(sent->data, sent->length);
+	is_private = strstr(text, "\"private\":true") != NULL
+		? "true" : "false";
+
+	status = SOUP_STATUS_OK;
+	if (g_str_has_suffix(path, "/push_mirrors")) {
+		status = SOUP_STATUS_CREATED;
+	} else if (g_strcmp0(method, "POST") == 0) {
+		g_autofree gchar *repo = NULL;
+		const gchar *start;
+
+		/* POST /orgs/me/repos {"name":"x",...} */
+		start = strstr(text, "\"name\":\"");
+		g_assert_nonnull(start);
+		start += strlen("\"name\":\"");
+		repo = g_strndup(start, strcspn(start, "\""));
+		name = g_strconcat("me/", repo, NULL);
+		if (g_hash_table_contains(two->repos[i], name)) {
+			status = SOUP_STATUS_CONFLICT;
+		} else {
+			status = SOUP_STATUS_CREATED;
+			g_hash_table_insert(two->repos[i], g_strdup(name),
+				g_strdup(is_private));
+		}
+	} else if (g_str_has_prefix(path, "/api/repos/")) {
+		name = g_strdup(path + strlen("/api/repos/"));
+		if (!g_hash_table_contains(two->repos[i], name))
+			status = SOUP_STATUS_NOT_FOUND;
+		else if (g_strcmp0(method, "PATCH") == 0)
+			g_hash_table_insert(two->repos[i], g_strdup(name),
+				g_strdup(is_private));
+	}
+
+	body = (name != NULL && status < 300)
+		? g_strdup_printf("{\"full_name\":\"%s\",\"private\":%s}", name,
+		      (const gchar *)g_hash_table_lookup(two->repos[i], name))
+		: g_strdup("{}");
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static gchar *
+two_expand(TwoFixture *two, const gchar *text)
+{
+	g_autoptr(GString) out = NULL;
+	guint i;
+
+	out = g_string_new(text);
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *port = NULL;
+
+		port = g_strdup_printf("%u", two->port[i]);
+		g_string_replace(out, i == 0 ? "@A@" : "@B@", port, 0);
+	}
+	return g_strdup(out->str);
+}
+
+static void
+two_setup(TwoFixture *two, gconstpointer data)
+{
+	const TwoCase *c = data;
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *text = NULL;
+	SoupServer *servers[2];
+	guint i;
+
+	fixture_setup(&two->fx, NULL);
+	soup_server_remove_handler(two->fx.server, NULL);
+	two->server = soup_server_new(NULL, NULL);
+	g_assert_true(soup_server_listen_local(two->server, 0,
+		SOUP_SERVER_LISTEN_IPV4_ONLY, &err));
+	g_assert_no_error(err);
+
+	servers[0] = two->fx.server;
+	servers[1] = two->server;
+	for (i = 0; i < 2; i++) {
+		GSList *uris;
+
+		soup_server_add_handler(servers[i], NULL, two_handle, two,
+			NULL);
+		uris = soup_server_get_uris(servers[i]);
+		two->port[i] = (guint)g_uri_get_port((GUri *)uris->data);
+		g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+		two->seen[i] = g_string_new(NULL);
+		two->repos[i] = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, g_free);
+	}
+	g_hash_table_insert(two->repos[0], g_strdup("me/x"),
+		g_strdup(c->source_public ? "false" : "true"));
+
+	yaml = g_strdup_printf(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.fake.test\n"
+		"%s"
+		"    default_host: git.fake.test\n"
+		"    ssh_host: fake-ssh-alias\n"
+		"    api_url: \"http://127.0.0.1:@A@/api\"\n", c->hosts);
+	text = two_expand(two, yaml);
+	path = g_build_filename(two->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+static void
+two_teardown(TwoFixture *two, gconstpointer data)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++) {
+		g_hash_table_unref(two->repos[i]);
+		g_string_free(two->seen[i], TRUE);
+	}
+	g_clear_object(&two->server);
+	fixture_teardown(&two->fx, NULL);
+}
+
+static void
+test_two_servers(TwoFixture *two, gconstpointer data)
+{
+	const TwoCase *c = data;
+	g_auto(GStrv) args = NULL;
+	guint i;
+
+	args = g_new0(gchar *, G_N_ELEMENTS(c->args) + 1);
+	for (i = 0; c->args[i] != NULL; i++)
+		args[i] = two_expand(two, c->args[i]);
+	vis_run(&two->fx, (const gchar * const *)args);
+
+	g_assert_cmpstr(two->seen[0]->str, ==, c->a);
+	g_assert_cmpstr(two->seen[1]->str, ==, c->b);
+	g_assert_cmpstr(g_hash_table_lookup(two->repos[0], "me/x"), ==,
+		c->source_public ? "false" : "true");
+	for (i = 0; c->err[i] != NULL; i++) {
+		g_autofree gchar *part = NULL;
+
+		part = two_expand(two, c->err[i]);
+		vis_assert_err(&two->fx, part);
+	}
+	if (c->status == 0)
+		g_assert_null(strstr(two->fx.err, "error:"));
+	g_assert_cmpint(two->fx.status, ==, c->status);
+}
+
+#define PLAIN_HOST "      - dest.fake.test\n"
+#define HOST_ON(host, api) \
+	"      - { host: " host ", token: " OWN ", api_url: \"" api "\" }\n"
+#define ON_B HOST_ON("127.0.0.1", "http://127.0.0.1:@B@/api")
+#define TWO_ADD(...) { "-R", "me/x", "mirror", "add", __VA_ARGS__, NULL }
+#define X_URL "https://dest.fake.test/me/x.git"
+#define X_GET "GET /api/repos/me/x\n"
+#define X_MIRROR "POST /api/repos/me/x/push_mirrors\n"
+#define ALL_OF(repo) \
+	"POST /api/orgs/me/repos\nPATCH /api/repos/me/" repo "\n"
+#define NO_ADDRESS \
+	{ "error: cannot ask for me/x on dest.fake.test: the host has no " \
+	  "api_url", "No mirror to it was added. Set api_url on the entry of " \
+	  "'dest.fake.test' under forges.forgejo.hosts", \
+	  "--no-create-repo", NULL }
+#define OTHER_PORT(port) \
+	{ "error: cannot ask for me/x on 127.0.0.1: the URL has port " port, \
+	  "No mirror to it was added", NULL }
+
+static const TwoCase two_cases[] = {
+	/* no api_url: the default_host's me/x is the source itself */
+	{ "no-address/private", PLAIN_HOST, TWO_ADD("--private", "--url",
+	  X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	{ "no-address/public", PLAIN_HOST, TWO_ADD("--public", "--url",
+	  X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	{ "no-address/match-private", PLAIN_HOST, TWO_ADD("--url", X_URL),
+	  FALSE, X_GET, "", NO_ADDRESS, 1 },
+	{ "no-address/match-public", PLAIN_HOST, TWO_ADD("--url", X_URL),
+	  TRUE, X_GET, "", NO_ADDRESS, 1 },
+	{ "no-address/ssh", PLAIN_HOST, TWO_ADD("--private", "--url",
+	  "git@dest.fake.test:me/x.git"), FALSE, "", "", NO_ADDRESS, 1 },
+	{ "no-address/dry-run", PLAIN_HOST, { "-n", "-R", "me/x", "mirror",
+	  "add", "--private", "--url", X_URL, NULL }, FALSE, "", "",
+	  NO_ADDRESS, 1 },
+	{ "no-address/create-private", PLAIN_HOST, { "repo", "create", "me/y",
+	  "--private", "--mirror-to", "https://dest.fake.test/me/y.git",
+	  NULL }, FALSE, ALL_OF("y"), "",
+	  { "error: cannot ask for me/y on dest.fake.test", "WAS created. "
+	    "Not done: push mirror to https://dest.fake.test/me/y.git\n",
+	    NULL }, 1 },
+	{ "no-address/create", PLAIN_HOST, { "repo", "create", "me/y",
+	  "--mirror-to", X_URL, NULL }, FALSE, "POST /api/orgs/me/repos\n",
+	  "", NO_ADDRESS, 1 },
+	{ "no-address/create-public", PLAIN_HOST, { "repo", "create", "me/y",
+	  "--public", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
+	  NO_ADDRESS, 1 },
+	{ "no-address/migrate", PLAIN_HOST, { "repo", "migrate",
+	  "https://git.fake.test/src/y", "--to=forgejo", "--owner=me",
+	  "--mirror-to", X_URL, NULL }, FALSE,
+	  "POST /api/orgs/me/repos\n", "", NO_ADDRESS, 1 },
+	{ "no-address/next-url", PLAIN_HOST ON_B, TWO_ADD("--private",
+	  "--url", X_URL, "--url=http://127.0.0.1:@B@/me/x.git"), FALSE,
+	  X_MIRROR, ALL_OF("x"), NO_ADDRESS, 1 },
+	{ "no-address/no-create-repo", PLAIN_HOST, TWO_ADD("--no-create-repo",
+	  "--url", X_URL), FALSE, X_MIRROR, "", { NULL }, 0 },
+
+	/* these do have an address */
+	{ "address/own", HOST_ON("dest.fake.test", "http://127.0.0.1:@B@/api"),
+	  TWO_ADD("--private", "--url", X_URL), FALSE, X_MIRROR,
+	  ALL_OF("x"), { NULL }, 0 },
+	{ "address/default-host", PLAIN_HOST, TWO_ADD("--private", "--url",
+	  "https://git.fake.test/me/copy.git"), FALSE,
+	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
+	{ "address/ssh-host", PLAIN_HOST, TWO_ADD("--private", "--url",
+	  "git@fake-ssh-alias:me/copy.git"), FALSE,
+	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
+
+	/* a port that is not the API's may be another server */
+	{ "port/other", HOST_ON("127.0.0.1", "http://127.0.0.1:@A@/api"),
+	  TWO_ADD("--private", "--url", "http://127.0.0.1:@B@/me/x.git"),
+	  FALSE, "", "", OTHER_PORT("@B@"), 1 },
+	{ "port/other-public", HOST_ON("127.0.0.1",
+	  "http://127.0.0.1:@A@/api"), TWO_ADD("--public", "--url",
+	  "HTTP://127.0.0.1:@B@/me/x.git"), FALSE, "", "",
+	  OTHER_PORT("@B@"), 1 },
+	{ "port/other-dry-run", ON_B, { "-n", "-R", "me/x", "mirror", "add",
+	  "--url", "http://127.0.0.1:@A@/me/x.git", NULL }, FALSE, "", "",
+	  OTHER_PORT("@A@"), 1 },
+	{ "port/other-create", ON_B, { "repo", "create", "me/y",
+	  "--mirror-to=http://127.0.0.1:1/me/x.git", NULL }, FALSE,
+	  "POST /api/orgs/me/repos\n", "", OTHER_PORT("1"), 1 },
+	{ "port/api-has-none", HOST_ON("127.0.0.1", "https://127.0.0.1/api"),
+	  TWO_ADD("--private", "--url", "https://127.0.0.1:@B@/me/x.git"),
+	  FALSE, "", "", OTHER_PORT("@B@"), 1 },
+	{ "port/other-scheme-default", ON_B, TWO_ADD("--private", "--url",
+	  "https://127.0.0.1:80/me/x.git"), FALSE, "", "",
+	  OTHER_PORT("80"), 1 },
+	{ "port/other-host", HOST_ON("dest.fake.test",
+	  "http://127.0.0.1:@B@/api"), TWO_ADD("--private", "--url",
+	  "http://dest.fake.test:@B@/me/x.git"), FALSE, "", "",
+	  { "error: cannot ask for me/x on dest.fake.test: the URL has port "
+	    "@B@", NULL }, 1 },
+	{ "port/same", ON_B, TWO_ADD("--private", "--url",
+	  "http://127.0.0.1:@B@/me/x.git"), FALSE, X_MIRROR, ALL_OF("x"),
+	  { NULL }, 0 },
+	{ "port/none", ON_B, TWO_ADD("--private", "--url",
+	  "http://127.0.0.1/me/x.git"), FALSE, X_MIRROR, ALL_OF("x"),
+	  { NULL }, 0 },
+	{ "port/default", ON_B, TWO_ADD("--private", "--url",
+	  "https://127.0.0.1:443/me/x.git"), FALSE, X_MIRROR, ALL_OF("x"),
+	  { NULL }, 0 },
+	{ "port/ssh", ON_B, TWO_ADD("--private", "--url",
+	  "ssh://git@127.0.0.1:2222/me/x.git"), FALSE, X_MIRROR,
+	  ALL_OF("x"), { NULL }, 0 },
+	{ "port/no-create-repo", ON_B, TWO_ADD("--no-create-repo", "--url",
+	  "http://127.0.0.1:@A@/me/x.git"), FALSE, X_MIRROR, "",
+	  { NULL }, 0 }
+};
+
 /* the change, then the word of the GET; all of them on every forge */
 static void
 add_visibility_generated(
@@ -4834,6 +5139,14 @@ add_visibility_tests(void)
 		path = g_strconcat("/cli/visibility/", vis_cases[c].name, NULL);
 		g_test_add(path, Fixture, &vis_cases[c], vis_setup,
 			test_visibility_case, fixture_teardown);
+	}
+
+	for (c = 0; c < G_N_ELEMENTS(two_cases); c++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/visibility/", two_cases[c].name, NULL);
+		g_test_add(path, TwoFixture, &two_cases[c], two_setup,
+			test_two_servers, two_teardown);
 	}
 }
 

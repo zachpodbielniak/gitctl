@@ -235,37 +235,6 @@ repo_list_host_is_plain(const gchar *host)
 }
 
 /*
- * repo_list_host_has_address:
- * @config: the #GctlConfig
- * @forge_type: the forge of @host
- * @host: the host of a URL
- *
- * Whether the config gives the request for @host an address of @host.
- * The forge-level `api_url` is the default_host's server (and its
- * ssh_host's).  gctl_config_get_api_url_for_host() gives it to every
- * other host of the forge too, but that server's "acme" is not the one
- * the URL names (VENTURE #947).
- *
- * Returns: %FALSE if the request would go to the default_host's server
- */
-static gboolean
-repo_list_host_has_address(
-	GctlConfig    *config,
-	GctlForgeType  forge_type,
-	const gchar   *host
-){
-	/* %NULL is the host's own https address */
-	if (gctl_config_get_api_url_for_host(config, forge_type, host) == NULL ||
-	    gctl_config_host_has_api_url(config, forge_type, host))
-		return TRUE;
-
-	return gctl_same_host(host, gctl_config_get_default_host(
-	           config, forge_type)) ||
-	       gctl_same_host(host, gctl_config_get_ssh_host(
-	           config, forge_type));
-}
-
-/*
  * repo_list_select_url:
  * @app: the #GctlApp instance
  * @url: the URL argument of "repo list"
@@ -344,7 +313,7 @@ repo_list_select_url(
 		return FALSE;
 	}
 
-	if (!repo_list_host_has_address(config, forge_type, host))
+	if (!gctl_cmd_host_has_address(config, forge_type, host))
 	{
 		const gchar *key;
 
@@ -940,7 +909,8 @@ repo_add_push_mirror(
  * too.  Any other failure prints a warning and execution continues.
  *
  * Returns: %FALSE after printing the error if @make_private and the
- *     destination is not confirmed private
+ *     destination is not confirmed private, or if the config does not say
+ *     where the API of its host is
  */
 static gboolean
 setup_mirror_to(
