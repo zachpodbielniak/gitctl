@@ -854,6 +854,7 @@ new_message(
  * @request: the request
  * @forge_type: forge that owns the request
  * @token: (nullable): the token of @request
+ * @follow: %FALSE to make a redirect an error
  * @out_status: (out): the status of the last answer
  * @out_without_token: (out) (transfer full): the origin of the last
  *     address if a redirect led to where @request's credentials do not
@@ -878,6 +879,7 @@ send_following(
 	const GctlHttpRequest  *request,
 	GctlForgeType           forge_type,
 	const gchar            *token,
+	gboolean                follow,
 	SoupStatus             *out_status,
 	gchar                 **out_without_token,
 	gboolean               *out_after_write,
@@ -964,6 +966,17 @@ send_following(
 		if (*out_status == SOUP_STATUS_SEE_OTHER &&
 		    !method_is_safe(method))
 			*out_after_write = TRUE;
+		if (!follow && SOUP_STATUS_IS_REDIRECTION(*out_status) &&
+		    *out_status != SOUP_STATUS_NOT_MODIFIED) {
+			g_autofree gchar *from = NULL;
+
+			from = gctl_http_uri_origin(current);
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"%s redirects (HTTP %u) the repository, so it "
+				"may have been renamed: use its current address",
+				from, *out_status);
+			return NULL;
+		}
 		if (!gctl_http_redirect_next(current, method,
 		        body != NULL && body[0] != '\0', *out_status,
 		        soup_message_headers_get_one(
@@ -1279,13 +1292,11 @@ gctl_http_client_send_for_answer(
 	status = SOUP_STATUS_NONE;
 	timer = g_timer_new();
 	response = send_following(self, request, forge_type, choice.token,
-		&status, &without_token, &after_write, error);
+		answer == NULL, &status, &without_token, &after_write, error);
 	g_timer_stop(timer);
 	if (answer != NULL) {
 		answer->status = status;
 		answer->no_token = choice.token == NULL;
-		answer->elsewhere = without_token != NULL;
-		answer->after_write = after_write;
 	}
 	if (response == NULL) {
 		if (after_write)

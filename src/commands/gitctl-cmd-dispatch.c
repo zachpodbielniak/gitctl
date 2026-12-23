@@ -483,8 +483,7 @@ describe_failure(
 	if (gctl_command_result_get_exit_code(result) == 0)
 		return NULL;
 	return g_strdup_printf("HTTP %u%s", answer->status,
-		answer->elsewhere ? " after a redirect to another address"
-		: answer->no_token ? ", and no token was sent" : "");
+		answer->no_token ? ", and no token was sent" : "");
 }
 
 GctlRepoVisibility
@@ -509,13 +508,6 @@ gctl_cmd_get_repo_visibility(
 	*out_reason = describe_failure(result, &answer, error);
 	if (*out_reason != NULL)
 		return GCTL_REPO_VISIBILITY_UNKNOWN;
-
-	/* another server can say what it likes */
-	if (answer.elsewhere) {
-		*out_reason = g_strdup("the answer came from another address, "
-			"after a redirect");
-		return GCTL_REPO_VISIBILITY_UNKNOWN;
-	}
 
 	visibility = parse_visibility(
 		gctl_command_result_get_stdout(result),
@@ -575,10 +567,8 @@ gctl_cmd_ensure_repo_visibility(
 	if (gctl_app_get_dry_run(app))
 		return TRUE;
 
-	/* after a 303 the answer is not the change request's own */
 	change_failure = describe_failure(result, &answer, error);
 	if (change_failure == NULL &&
-	    !answer.elsewhere && !answer.after_write &&
 	    parse_visibility(gctl_command_result_get_stdout(result),
 	                     forge_type) == wanted)
 		return TRUE;
@@ -679,10 +669,10 @@ gctl_cmd_prepare_mirror_destination(
 		           "%s/%s on %s may already exist, continuing\n",
 		           forge_name, create_failure, owner, repo, host);
 
-	/* only a plain 201 says that the repository was not there before */
+	/* only a 201 says that the repository was not there before */
 	if (visibility == GCTL_DEST_VISIBILITY_ANY ||
 	    (visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW &&
-	     (answer.status != 201 || answer.after_write)))
+	     answer.status != 201))
 		return TRUE;
 
 	if (gctl_cmd_ensure_repo_visibility(

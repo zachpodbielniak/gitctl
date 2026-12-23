@@ -701,6 +701,7 @@ gctl_cmd_add_namespace_id(
  * @error: (nullable): return location for a #GError
  *
  * Builds and sends one request; see gctl_http_client_send_for_answer().
+ * With @answer it follows no redirect.
  *
  * Returns: (transfer full) (nullable): the result, or %NULL
  */
@@ -834,8 +835,8 @@ typedef enum {
  * @out_reason: (out) (transfer full) (nullable): why it is not known, or
  *     %NULL if it is
  *
- * Asks the forge for the repository.  An answer from an address that a
- * redirect led to and that is not known to be the forge's does not count.
+ * Asks the forge for the repository.  A redirect is not followed: what
+ * it leads to is another repository, or another server.
  *
  * Returns: the visibility; unknown in a dry run
  */
@@ -857,7 +858,7 @@ gctl_cmd_get_repo_visibility(
  *
  * Asks the forge to change the visibility.  Only the visibility in the
  * forge's answer to that, or else to a GET after it, confirms it; a
- * status 200 alone does not.
+ * status 200 alone does not.  Neither request follows a redirect.
  *
  * Returns: %TRUE if the forge confirmed it, and in a dry run
  */

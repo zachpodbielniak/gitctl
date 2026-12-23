@@ -4208,8 +4208,9 @@ static const VisForge vis_forges[] = {
 
 /*
  * An answer: a status, and one of the bodies above or a text of its own.
- * A status of 0 is a 200.  302 leads to another path of the forge, and
- * FOREIGN is a 302 to another server, which says "private".
+ * A status of 0 is a 200.  A redirect leads to /moved/ of the same API,
+ * where a repository answers that is what the word says.  FOREIGN is a
+ * 302 to another server, which says "private".
  */
 typedef enum { V_NONE, V_PUBLIC, V_INTERNAL, V_PRIVATE } VisWord;
 
@@ -4272,6 +4273,7 @@ vis_handle(
 		200, V_NONE, "{\"id\":7,\"full_path\":\"dst\"}"
 	};
 	static const VisAnswer good = { 200, V_PRIVATE, NULL };
+	static const VisAnswer is_public = { 200, V_PUBLIC, NULL };
 	static const VisAnswer exists = { 409, V_NONE, NULL };
 	static const VisAnswer unknown = { 404, V_NONE, NULL };
 	Fixture *fx = user_data;
@@ -4295,7 +4297,12 @@ vis_handle(
 	forge = &vis_forges[0];
 	writes = g_strcmp0(method, "PATCH") == 0 ||
 	         g_strcmp0(method, "PUT") == 0;
-	if (g_str_has_prefix(path, "/dest/")) {
+	if (strstr(path, "/moved/") != NULL) {
+		if (g_str_has_prefix(path, "/dest/"))
+			forge = &vis_forges[c->forge];
+		answer = g_str_has_suffix(path, "/new") ? &created
+			: g_str_has_suffix(path, "/public") ? &is_public : &good;
+	} else if (g_str_has_prefix(path, "/dest/")) {
 		forge = &vis_forges[c->forge];
 		if (g_str_has_prefix(path, "/dest/namespaces/"))
 			answer = &name_space;
@@ -4305,8 +4312,7 @@ vis_handle(
 			answer = &good;
 		else
 			answer = writes ? &c->change : &c->get;
-	} else if (g_strcmp0(path, "/foreign") == 0 ||
-	           g_strcmp0(path, "/dest/moved") == 0) {
+	} else if (g_strcmp0(path, "/foreign") == 0) {
 		forge = &vis_forges[c->forge];
 		answer = &good;
 	} else if (g_str_has_suffix(path, "/push_mirrors")) {
@@ -4323,18 +4329,23 @@ vis_handle(
 
 	status = answer->status != 0 ? answer->status : SOUP_STATUS_OK;
 	body = vis_body(forge, answer);
-	if (status == FOREIGN || status == SOUP_STATUS_FOUND) {
+	if (status == FOREIGN || (status >= 300 && status < 400)) {
 		g_autofree gchar *location = NULL;
 
 		/* the same server, but by a name that is another origin */
-		location = status == FOREIGN
-			? g_strdup_printf("http://localhost:%u/foreign",
-			                  fx->list_ports[0])
-			: g_strdup("/dest/moved");
+		if (status == FOREIGN)
+			location = g_strdup_printf("http://localhost:%u/foreign",
+				fx->list_ports[0]);
+		else
+			location = g_strdup_printf("%s/moved/%s",
+				g_str_has_prefix(path, "/dest/") ? "/dest" : "/src",
+				answer->word == V_PUBLIC ? "public"
+				: answer->word == V_NONE ? "new" : "private");
 		soup_message_headers_replace(
 			soup_server_message_get_response_headers(msg),
 			"Location", location);
-		status = SOUP_STATUS_FOUND;
+		if (status == FOREIGN)
+			status = SOUP_STATUS_FOUND;
 	}
 	soup_server_message_set_status(msg, status, NULL);
 	soup_server_message_set_response(msg, "application/json",
@@ -4522,6 +4533,9 @@ test_visibility_generated(Fixture *fx, gconstpointer data)
 #define TWO_VIS_URL "--url=https://dest.fake.test/dst/two.git"
 #define ELSEWHERE "https://else.fake.test/dst/copy.git"
 #define FILE_URL "file:///srv/pub@dest.fake.test:dst/copy.git"
+#define MOVED(status) \
+	"redirects (HTTP " status ") the repository, so it may have been " \
+	"renamed: use its current address"
 #define NOT_CONFIRMED "error: dst/copy on dest.fake.test is not confirmed private"
 
 static const VisCase vis_cases[] = {
@@ -4550,12 +4564,71 @@ static const VisCase vis_cases[] = {
 	/* neither does what another server says */
 	{ "get-from-elsewhere", 0, ADD("--private", "--url", VIS_URL),
 	  P, P, EXISTS, FAILS, { FOREIGN, V_NONE, NULL },
-	  DEST_CREATE DEST_CHANGE DEST_GET "GET /foreign\n",
-	  { NOT_CONFIRMED, "came from another address", NULL }, NULL, 1 },
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, MOVED("302"), NULL }, "localhost", 1 },
 	{ "source-from-elsewhere", 0, ADD("--url", VIS_URL),
 	  { FOREIGN, V_NONE, NULL }, P, MADE, P, P,
-	  SOURCE_GET "GET /foreign\n" DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
-	  { NULL }, "error:", 0 },
+	  SOURCE_GET DEST_CREATE DEST_CHANGE SOURCE_MIRROR,
+	  { MOVED("302"), NULL }, "error:", 0 },
+
+	/* no redirect is followed, also not within the forge's own API */
+	{ "redirect/change-307", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, { 307, V_PRIVATE, NULL }, PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED ": the change to private failed (", MOVED("307"),
+	    NULL }, "/moved", 1 },
+	{ "redirect/change-308", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, { 308, V_PRIVATE, NULL }, PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, MOVED("308"), NULL }, "/moved", 1 },
+	{ "redirect/change-303", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, { 303, V_PRIVATE, NULL }, PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, MOVED("303"), NULL }, "/moved", 1 },
+	{ "redirect/change-307-gitlab", 3, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, { 307, V_PRIVATE, NULL }, PUB,
+	  "GET /dest/namespaces/dst\nPOST /dest/projects\n"
+	  "PUT /dest/projects/dst/copy\nGET /dest/projects/dst/copy\n",
+	  { NOT_CONFIRMED, MOVED("307"), NULL }, "/moved", 1 },
+	{ "redirect/get-301", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, { 301, V_PRIVATE, NULL },
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, "could not be read (", MOVED("301"), NULL },
+	  "/moved", 1 },
+	{ "redirect/get-302", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, EXISTS, FAILS, { 302, V_PRIVATE, NULL },
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, MOVED("302"), NULL }, "/moved", 1 },
+	{ "redirect/get-307-create", 0, { "repo", "create", "tools",
+	  "--private", "--mirror-to", VIS_URL, NULL },
+	  P, P, EXISTS, FAILS, { 307, V_PRIVATE, NULL },
+	  OWN_CREATE DEST_CREATE DEST_CHANGE DEST_GET,
+	  { NOT_CONFIRMED, MOVED("307"), NULL }, "/moved", 1 },
+	{ "redirect/source-301", 0, ADD("--url", VIS_URL),
+	  { 301, V_PUBLIC, NULL }, P, EXISTS, PUB, PUB,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  { "warning: could not read the visibility of the source (",
+	    MOVED("301"), NOT_CONFIRMED, NULL }, "/moved", 1 },
+	{ "redirect/source-307", 0, ADD("--url", VIS_URL),
+	  { 307, V_PUBLIC, NULL }, P, EXISTS, PUB, PUB,
+	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  { MOVED("307"), NOT_CONFIRMED, NULL }, "/moved", 1 },
+	{ "redirect/create-307", 0, ADD("--url", VIS_URL),
+	  PUB, P, { 307, V_NONE, NULL }, PUB, P,
+	  SOURCE_GET DEST_CREATE SOURCE_MIRROR,
+	  { "warning: repo creation on forgejo failed: ", MOVED("307"),
+	    NULL }, "/moved", 0 },
+	{ "redirect/create-308-private", 0, ADD("--private", "--url", VIS_URL),
+	  P, P, { 308, V_NONE, NULL }, PUB, PUB,
+	  DEST_CREATE DEST_CHANGE DEST_GET,
+	  { MOVED("308"), NOT_CONFIRMED, NULL }, "/moved", 1 },
+	{ "redirect/created-307", 0,
+	  { "repo", "create", "tools", "--private", "--mirror-to", VIS_URL,
+	    NULL },
+	  P, { 307, V_PRIVATE, NULL }, EXISTS, P, P, OWN_CREATE OWN_GET,
+	  { "error: repository 'me/tools' on git.fake.test WAS created, but "
+	    "is not confirmed private", MOVED("307"),
+	    "Not done: push mirrors\n", NULL }, "/moved", 1 },
 	/* a value that is not the expected type, and one that contradicts */
 	{ "private-is-text", 0, ADD("--private", "--url", VIS_URL),
 	  P, P, EXISTS, FAILS, { 200, V_NONE, "{\"private\":\"true\"}" },

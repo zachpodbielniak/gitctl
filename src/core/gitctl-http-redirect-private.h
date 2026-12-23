@@ -76,18 +76,12 @@ gctl_http_client_hop_takes_token(
  * GctlHttpAnswer:
  * @status: the HTTP status of the last answer, or 0 if there is none
  * @no_token: whether the request was sent without a token
- * @elsewhere: whether the answer is from an address that a redirect led
- *     to and that the request's credentials do not belong to
- * @after_write: whether a redirect (303) followed a request that writes,
- *     so that the answer is another resource's and not the request's own
  *
  * What a #GctlCommandResult does not say about an answer.
  */
 typedef struct {
 	guint    status;
 	gboolean no_token;
-	gboolean elsewhere;
-	gboolean after_write;
 } GctlHttpAnswer;
 
 /*
@@ -96,7 +90,9 @@ typedef struct {
  *     answer; it is set also if this fails, and all zero in a dry run
  *
  * gctl_http_client_send(), for callers that must know whose answer the
- * result is.
+ * result is.  With @answer no redirect is followed, because the answer
+ * would be about another address, and a write would be made there: 301,
+ * 302, 303, 307 and 308 are then %GCTL_ERROR_HTTP.
  *
  * Returns: (transfer full) (nullable): the result
  */
