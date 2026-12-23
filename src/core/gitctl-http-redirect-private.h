@@ -34,6 +34,8 @@ G_BEGIN_DECLS
  *     the answer is the final one
  * @method: (nullable): the method of the next request
  * @keep_body: whether the next request repeats the body
+ * @needs_api: whether the next request writes or has a body, so that it
+ *     may only go to an address of the original request's API
  * @same_origin: whether @uri has the scheme, host and port of the
  *     address before it
  *
@@ -43,6 +45,7 @@ typedef struct {
 	GUri        *uri;
 	const gchar *method;
 	gboolean     keep_body;
+	gboolean     needs_api;
 	gboolean     same_origin;
 } GctlHttpHop;
 

@@ -174,6 +174,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
 - Redirects are followed one by one, up to 20, and the token is chosen again for each; see "Redirects" under "API credentials".
+- A final 3xx is a =GError=, not a result, except a 304 to a write.
 - HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
 
 * Executor
@@ -377,7 +378,8 @@ there.  The tokens of all hosts involved are checked before the first
 request.
 
 *** Redirects
-A redirect does not take a credential to another server.  Every hop is
+A redirect does not take a credential to another server, and it does not
+make a write look done that was not.  Every hop is
 asked the question above again, with its own address: it gets the token
 of the original request if that token belongs there, else none, and never
 a different one.  Once a hop got none, no later hop gets it either, also
@@ -389,18 +391,44 @@ target's is used.  The rule for a token cannot be asked about it.  So
 behind a proxy that asks for a password in the =api_url=, a redirect ends
 with the proxy's 401.
 
-| Redirect to                                          | What happens              |
-|------------------------------------------------------+---------------------------|
-| an address of the token (a renamed repository)       | followed with the token   |
-| the same server outside the API path                 | followed without a token  |
-| another server: a GET without a body                 | followed without a token  |
-| another server: anything else                        | error, nothing sent there |
-| http, from https                                     | error, nothing sent there |
+A GET without a body:
 
-"Another server" is another scheme, host or port.  "Anything else" is a
-request with a body, which may hold a secret such
-as the password of a mirror or the secret of a webhook, and every POST,
-PUT, PATCH and DELETE.  If a forge has moved, set =api_url= to the new
+| Redirect to                                    | What happens              |
+|------------------------------------------------+---------------------------|
+| an address of the token (a renamed repository) | followed with the token   |
+| the same server outside the API path           | followed without a token  |
+| another server                                 | followed without a token  |
+| http, from https                               | error, nothing sent there |
+
+A POST, PUT, PATCH or DELETE:
+
+| Status   | Redirect to                          | What happens                                                        |
+|----------+--------------------------------------+---------------------------------------------------------------------|
+| 307, 308 | an address of the token              | repeated there, the same method and body, with the token            |
+| 307, 308 | the same server outside the API path | error, nothing sent there                                           |
+| 301, 302 | the same server                      | error, nothing sent there                                           |
+| 303      | the same server                      | followed with a GET without the body, and a token by the rule above |
+| any      | another server, or http from https   | error, nothing sent there                                           |
+
+A 303 says that the server has handled the request and that the answer
+is at the other address.  A 301 or 302 does not say what to do with a
+write.  Many clients send a GET then: it writes nothing, and its answer
+looks like a success.  gitctl stops with exit status 1.  It does not know
+if the server changed something before it answered.  The usual reason is a
+repository that was moved or renamed: use its present name.
+
+A GET with a body is repeated with it on 301, 302, 307 and 308, so it may
+only go to an address of the token, like a write.
+
+A request without a token follows the same table: it is repeated only at
+an address that the forge-level token would go to, if there were one.
+For any other host, such as an entry in =hosts= with an =api_url= of its
+own and no token, gitctl cannot tell which addresses belong together, and
+a 307 or 308 to a write is always an error.  Set a token on that entry.
+
+"Another server" is another scheme, host or port.  A body may hold a
+secret, such as the password of a mirror or the secret of a webhook.
+If a forge has moved, set =api_url= to the new
 address.  A step from http to https on the same host is another scheme:
 write =https= in the =api_url=.  A GET that is redirected there gets the
 token only if the https address is one of the token's own, for example
@@ -413,14 +441,21 @@ printed, since a storage host's address carries a signature there.  After
 
 #+begin_example
 error: failed to execute API command: https://git.example.com:443 redirects (HTTP 307) the POST request to another server, https://git.other.example:443: not followed, only a GET without a body is
+error: failed to execute API command: https://git.example.com:443 redirects (HTTP 301) the PUT request to https://git.example.com:443: gitctl did not repeat it there. Check whether the repository was moved or renamed
 #+end_example
+
+No other 3xx answer is a success either, for any method: one without a
+=Location=, a 300 or a 305 ends with an error and exit status 1.  The one
+exception is a 304 to a POST, PUT, PATCH or DELETE.  gitctl asks no
+conditional questions, so a 304 to a GET makes no sense, but GitLab
+answers a write with it when there was nothing to change: =repo star= on
+a project that has the star already.  That stays a success.
 
 gitctl follows redirects itself (=SOUP_MESSAGE_NO_REDIRECT=).  libsoup
 removes =Authorization= when the scheme, host or port changes, but not
-=PRIVATE-TOKEN=, and it knows nothing of the API path.  Which method
-follows on the same server is as in libsoup: 303, 302 after a write and
-301 after a POST become a GET without the body; 307, 308 and other 301
-answers to a write are not followed.
+=PRIVATE-TOKEN=, and it knows nothing of the API path.  It also turns a
+write into a GET after a 302, and a POST after a 301, and hands back the
+other answers 301, 307 and 308 to a write as if they were the result.
 
 *** Withheld tokens
 When a forge-level token exists but the request does not take it, the

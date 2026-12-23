@@ -3164,7 +3164,7 @@ add_repo_list_tests(void)
 		fixture_teardown);
 }
 
-/* ── redirects (VENTURE #952) ─────────────────────────────────────── */
+/* ── redirects (VENTURE #952, #958) ─────────────────────────────────────── */
 
 /*
  * The fake forge listens on two ports, which makes three servers:
@@ -3178,7 +3178,7 @@ add_repo_list_tests(void)
 typedef struct {
 	const gchar *at;		/* "SERVER PATH" that redirects */
 	guint status;
-	const gchar *location;
+	const gchar *location;		/* NULL is an answer without one */
 } RedirectStep;
 
 typedef struct {
@@ -3243,6 +3243,53 @@ typedef struct {
 #define NOT_REPEATED(method) \
 	"main " method " /api/v1/start TOKEN " SECRET_BODY "\n", 1, \
 	{ "error: ", "to another server, @OTHER@: not followed", NULL }, 0
+
+/*
+ * A write to .../start, with a secret in its body, and what the server
+ * got.  The name of a row says the method and the status.
+ */
+#define SENT(method, path, credential) \
+	"main " method " " path " " credential " " SECRET_BODY "\n"
+#define WRITE(method, status, name) \
+	method "-" #status "-" name, SEND_BODY(method)
+/* 307 and 308: the same request again, with the token */
+#define REPEATED(method, status) \
+	{ WRITE(method, status, "same-address"), \
+	  FROM_START(status, "/api/v1/end"), \
+	  SENT(method, "/api/v1/start", "TOKEN") \
+	  SENT(method, "/api/v1/end", "TOKEN"), 0, \
+	  { "[http] redirect (HTTP " #status "): " method \
+	    " @MAIN@, auth: same token\n", NULL }, 0 }
+/* 303: the answer is elsewhere */
+#define ANSWER_ELSEWHERE(method) \
+	{ WRITE(method, 303, "same-address"), \
+	  FROM_START(303, "/api/v1/end"), \
+	  SENT(method, "/api/v1/start", "TOKEN") \
+	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 }
+/* one request, and an error that shows no more than the target's origin */
+#define STOPPED(method, status) \
+	SENT(method, "/api/v1/start", "TOKEN"), 1, \
+	{ "error: ", "@MAIN@ redirects (HTTP " #status ") the " method \
+	  " request to @MAIN@", ": gitctl did not repeat it there. Check " \
+	  "whether the repository was moved or renamed\n", NULL }, 0
+#define NOT_AS_GET(method, status) \
+	{ WRITE(method, status, "same-address"), \
+	  FROM_START(status, "/api/v1/end?s=" TARGET_SECRET), \
+	  STOPPED(method, status) }
+#define OTHER_API(method, status) \
+	{ WRITE(method, status, "other-api-path"), \
+	  FROM_START(status, "/b/api/v1/end?s=" TARGET_SECRET), \
+	  STOPPED(method, status) }
+#define EVERY_STATUS(method) \
+	NOT_AS_GET(method, 301), NOT_AS_GET(method, 302), \
+	ANSWER_ELSEWHERE(method), \
+	REPEATED(method, 307), REPEATED(method, 308), \
+	OTHER_API(method, 307), OTHER_API(method, 308)
+/* a 3xx that leads nowhere */
+#define NO_ANSWER(method, status, location, text) \
+	{ WRITE(method, status, "no-answer"), FROM_START(status, location), \
+	  SENT(method, "/api/v1/start", "TOKEN"), 1, \
+	  { "error: ", text, NULL }, 0 }
 
 static const RedirectForge redirect_forges[] = {
 	{ "github", "GITHUB_TOKEN=" SHARED, "Authorization",
@@ -3322,11 +3369,98 @@ static const RedirectCase redirect_cases[] = {
 	  { { "main /api/v1/repos/lightsite/journeys/hooks", 307,
 	      "@OTHER@/api/v1/end" } },
 	  NULL, 1, { "@OTHER@: not followed", NULL }, 0 },
-	/* on its own server a POST still becomes a GET */
-	{ "post-303-same-address", SEND_BODY("POST"),
-	  FROM_START(303, "/api/v1/end"),
-	  "main POST /api/v1/start TOKEN " SECRET_BODY "\n"
+
+	/* a write on its own server is repeated as it is, or is an error */
+	EVERY_STATUS("POST"),
+	EVERY_STATUS("PUT"),
+	EVERY_STATUS("PATCH"),
+	EVERY_STATUS("DELETE"),
+	{ "delete-307-no-body", { "api", "DELETE", "/start", NULL },
+	  FROM_START(307, "/api/v1/end"),
+	  "main DELETE /api/v1/start TOKEN -\n"
+	  "main DELETE /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+	{ "delete-307-no-body-other-api-path",
+	  { "api", "DELETE", "/start", NULL }, FROM_START(307, "/b/end"),
+	  "main DELETE /api/v1/start TOKEN -\n", 1,
+	  { "the DELETE request to @MAIN@", NULL }, 0 },
+	/* below the API path as text only */
+	{ "post-307-encoded-dots", SEND_BODY("POST"),
+	  FROM_START(307, "/api/v1/%2e%2e/%2e%2e/b/end"),
+	  STOPPED("POST", 307) },
+	/* a GET with a body keeps it, so it needs the same address */
+	{ "get-with-body-307-same-address", SEND_BODY("GET"),
+	  FROM_START(307, "/api/v1/end"),
+	  SENT("GET", "/api/v1/start", "TOKEN")
+	  SENT("GET", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
+	{ "get-with-body-307-other-api-path", SEND_BODY("GET"),
+	  FROM_START(307, "/b/end"), STOPPED("GET", 307) },
+	{ "get-with-body-302-other-api-path", SEND_BODY("GET"),
+	  FROM_START(302, "/b/end"), STOPPED("GET", 302) },
+	/* `api` takes a method in small letters and sends it so */
+	{ "get-small-letters", { "api", "get", "/start", NULL },
+	  FROM_START(302, "/api/v1/end"),
+	  "main get /api/v1/start TOKEN -\n"
+	  "main get /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+
+	/* each hop is decided again */
+	{ "chain-307-308", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 307, "/api/v1/middle" },
+	    { "main /api/v1/middle", 308, "/api/v1/end" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  SENT("POST", "/api/v1/middle", "TOKEN")
+	  SENT("POST", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
+	{ "chain-307-other-api-path", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 307, "/api/v1/middle" },
+	    { "main /api/v1/middle", 307, "/b/end" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  SENT("POST", "/api/v1/middle", "TOKEN"), 1,
+	  { "gitctl did not repeat it there", NULL }, 0 },
+	{ "chain-307-other-server", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 307, "/api/v1/middle" },
+	    { "main /api/v1/middle", 307, "@OTHER@/api/v1/end" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  SENT("POST", "/api/v1/middle", "TOKEN"), 1,
+	  { "to another server, @OTHER@: not followed", NULL }, 0 },
+	{ "chain-307-303", SEND_BODY("POST"),
+	  { { "main /api/v1/start", 307, "/api/v1/middle" },
+	    { "main /api/v1/middle", 303, "/api/v1/end" } },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  SENT("POST", "/api/v1/middle", "TOKEN")
 	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+	{ "loop-post-307", SEND_BODY("POST"),
+	  FROM_START(307, "/api/v1/start?s=" TARGET_SECRET),
+	  NULL, 1, { "oo many redirects", NULL }, 0 },
+
+	/* a 3xx is not a result */
+	NO_ANSWER("GET", 302, NULL, "there is no Location header"),
+	NO_ANSWER("POST", 302, NULL, "there is no Location header"),
+	NO_ANSWER("POST", 307, NULL, "there is no Location header"),
+	NO_ANSWER("POST", 303, "", "there is no Location header"),
+	NO_ANSWER("GET", 300, "/api/v1/end", "HTTP 300, which is neither"),
+	NO_ANSWER("POST", 300, NULL, "HTTP 300, which is neither"),
+	NO_ANSWER("GET", 304, NULL, "HTTP 304, which is neither"),
+
+	/* commands on a renamed repository, as GitLab and GitHub answer */
+	{ "repo-edit-renamed-307",
+	  { "repo", "edit", "lightsite/journeys", "-d", "text", NULL },
+	  { { "main /api/v1/projects/lightsite/journeys", 307,
+	      "/api/v1/projects/42" } },
+	  "main PUT /api/v1/projects/lightsite/journeys TOKEN "
+	  "{\"description\":\"text\"}\n"
+	  "main PUT /api/v1/projects/42 TOKEN "
+	  "{\"description\":\"text\"}\n", 0, { NULL }, 0 },
+	{ "repo-edit-renamed-301",
+	  { "repo", "edit", "lightsite/journeys", "-d", "text", NULL },
+	  { { "main /api/v1/projects/lightsite/journeys", 301,
+	      "/api/v1/projects/42" } },
+	  "main PUT /api/v1/projects/lightsite/journeys TOKEN "
+	  "{\"description\":\"text\"}\n", 1,
+	  { "whether the repository was moved or renamed", NULL }, 0 },
+	/* GitLab: the project has the star already */
+	{ "repo-star-304", { "repo", "star", "lightsite/journeys", NULL },
+	  { { "main /api/v1/projects/lightsite/journeys/star", 304, NULL } },
+	  "main POST /api/v1/projects/lightsite/journeys/star TOKEN -\n",
+	  0, { NULL }, 0 },
 
 	/* 20 redirects, and then an error */
 	{ "loop", GET_START, FROM_START(302, "/api/v1/start?s=" TARGET_SECRET),
@@ -3393,6 +3527,26 @@ static const RedirectUrlCase redirect_url_cases[] = {
 	BAD_API_URL("api-url-host-half-ipv6", "http://%3a%3a1%3a/api/v1"),
 	BAD_API_URL("api-url-host-user-info",
 	            "http://alice:" USER_SECRET "@a%3ab/api/v1"),
+
+	/* without a token the address decides all the same */
+	{ { "no-token-307-same-address", SEND_BODY("POST"),
+	    FROM_START(307, "/api/v1/end"),
+	    SENT("POST", "/api/v1/start", "-")
+	    SENT("POST", "/api/v1/end", "-"), 0, { NULL }, 0 },
+	  "@MAIN@/api/v1", TRUE, FALSE },
+	{ { "no-token-307-other-api-path", SEND_BODY("POST"),
+	    FROM_START(307, "/b/api/v1/end"),
+	    SENT("POST", "/api/v1/start", "-"), 1,
+	    { "@MAIN@ redirects (HTTP 307) the POST request to @MAIN@",
+	      "gitctl did not repeat it there", NULL }, 0 },
+	  "@MAIN@/api/v1", TRUE, FALSE },
+	/* without --verbose, which prints the api_url as it is */
+	{ { "user-info-307",
+	    { "api", "POST", "/start", "--body", SECRET_BODY, NULL },
+	    FROM_START(307, "/api/v1/end"),
+	    SENT("POST", "/api/v1/start", "-")
+	    SENT("POST", "/api/v1/end", "-"), 1, { NULL }, 401 },
+	  USER_API, TRUE, FALSE },
 
 	/* user info stays with the first request */
 	{ { "user-info-other-path", GET_START, FROM_START(302, "/b/end"),
@@ -3513,6 +3667,8 @@ redirect_handle(
 		if (g_strcmp0(run->c->steps[i].at, at) != 0)
 			continue;
 		status = run->c->steps[i].status;
+		if (run->c->steps[i].location == NULL)
+			continue;
 		location = redirect_text(fx, run->forge,
 			run->c->steps[i].location);
 		soup_message_headers_replace(
@@ -3582,6 +3738,8 @@ test_redirect(Fixture *fx, gconstpointer data)
 			g_str_has_prefix(run->c->name, "loop") ? 21 : 1);
 	}
 	g_assert_cmpint(fx->status, ==, run->c->status);
+	if (run->c->status != 0)
+		g_assert_cmpstr(fx->out, ==, "");
 
 	/* no complaint of a library, and not more than one error */
 	error = strstr(fx->err, "error: ");

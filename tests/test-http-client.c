@@ -108,18 +108,28 @@ static const HopCase hop_cases[] = {
 	/* the same origin, also with its default port and in capitals */
 	{ HTTPS_START, "POST", TRUE, 303, "https://GIT.fake.test:443/e",
 	  "GET https://GIT.fake.test/e", NULL },
-	{ HTTPS_START, "PUT", TRUE, 302, "/e",
-	  "GET https://git.fake.test/e", NULL },
-	{ HTTPS_START, "POST", TRUE, 301, "/e",
-	  "GET https://git.fake.test/e", NULL },
+	{ HTTPS_START, "HEAD", FALSE, 301, "/e",
+	  "HEAD https://git.fake.test/e", NULL },
 	{ HTTPS_START, "GET", TRUE, 307, "/e",
 	  "GET+body https://git.fake.test/e", NULL },
-	/* not followed, as libsoup does it */
-	{ HTTPS_START, "POST", TRUE, 307, "/e", NULL, NULL },
-	{ HTTPS_START, "DELETE", FALSE, 301, "/e", NULL, NULL },
+	/* a write is repeated, or it is an error */
+	{ HTTPS_START, "POST", TRUE, 307, "/e",
+	  "POST+body https://git.fake.test/e", NULL },
+	{ HTTPS_START, "DELETE", FALSE, 308, "/e",
+	  "DELETE https://git.fake.test/e", NULL },
+	{ HTTPS_START, "DELETE", FALSE, 301, "/e", NULL,
+	  "the DELETE request to https://git.fake.test:443: gitctl did not" },
+	{ HTTPS_START, "PUT", TRUE, 302,
+	  "https://bob:hunter2@git.fake.test/hunter2?hunter2", NULL,
+	  "the PUT request to https://git.fake.test:443: gitctl did not" },
+	/* a 3xx that is not followed is no result */
+	{ HTTPS_START, "GET", FALSE, 302, NULL, NULL, "no Location" },
+	{ HTTPS_START, "HEAD", FALSE, 304, "/e", NULL, "HTTP 304" },
+	{ HTTPS_START, "GET", FALSE, 305, "/e", NULL, "HTTP 305" },
+	{ HTTPS_START, "POST", TRUE, 399, NULL, NULL, "HTTP 399" },
+	/* but for "there was nothing to change" */
+	{ HTTPS_START, "DELETE", FALSE, 304, NULL, NULL, NULL },
 	/* not a redirect */
-	{ HTTPS_START, "GET", FALSE, 302, NULL, NULL, NULL },
-	{ HTTPS_START, "GET", FALSE, 304, "/e", NULL, NULL },
 	{ HTTPS_START, "POST", TRUE, 201, "https://x.fake.test/e", NULL, NULL }
 };
 
@@ -227,6 +237,65 @@ test_redirect_token(void)
 	}
 }
 
+/*
+ * Which address gets a write or a body of a request to @HTTPS_START that
+ * has no token.  Only an address of the forge-level token does: for the
+ * other hosts the config does not say what belongs together.
+ */
+static void
+test_redirect_without_token(void)
+{
+	static const struct {
+		const gchar *host;
+		const gchar *url;
+		gboolean     takes;
+	} cases[] = {
+		{ "git.fake.test", "https://git.fake.test/api/v1/end", TRUE },
+		{ NULL, "https://git.fake.test/api/v1/end", TRUE },
+		{ "git.fake.test", "https://git.fake.test/raw/end", FALSE },
+		{ "git.fake.test", "https://git.fake.test/api/v1/%2e%2e/x",
+		  FALSE },
+		{ "own.fake.test", "https://own.fake.test/api/v1/end", FALSE },
+		{ "own.fake.test", "https://git.fake.test/api/v1/end", FALSE }
+	};
+	static const gchar *vars[] = {
+		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN"
+	};
+	g_autofree gchar *path = NULL;
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlHttpClient) client = NULL;
+	g_autoptr(GError) error = NULL;
+	gsize i;
+	gint fd;
+
+	for (i = 0; i < G_N_ELEMENTS(vars); i++)
+		g_unsetenv(vars[i]);
+
+	fd = g_file_open_tmp("gitctl-redirect-XXXXXX.yaml", &path, &error);
+	g_assert_no_error(error);
+	g_close(fd, NULL);
+	g_assert_true(g_file_set_contents(path,
+		"forges:\n  gitlab:\n    hosts:\n      - git.fake.test\n"
+		"      - { host: own.fake.test,\n"
+		"          api_url: \"https://own.fake.test/api/v1\" }\n"
+		"    api_url: https://git.fake.test/api/v1\n", -1, NULL));
+	config = gctl_config_new();
+	g_assert_true(gctl_config_load(config, path, &error));
+	g_assert_no_error(error);
+	g_unlink(path);
+
+	client = gctl_http_client_new(config);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GUri) uri = NULL;
+
+		g_test_message("%s", cases[i].url);
+		uri = g_uri_parse(cases[i].url, SOUP_HTTP_URI_FLAGS, NULL);
+		g_assert_cmpint(gctl_http_client_hop_takes_token(
+			client, GCTL_FORGE_TYPE_GITLAB, cases[i].host, uri,
+			NULL), ==, cases[i].takes);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -245,6 +314,8 @@ main(
 		test_redirect_decision);
 	g_test_add_func("/http-client/redirect-token",
 		test_redirect_token);
+	g_test_add_func("/http-client/redirect-without-token",
+		test_redirect_without_token);
 
 	return g_test_run();
 }

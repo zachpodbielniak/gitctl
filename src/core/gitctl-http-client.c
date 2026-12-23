@@ -483,6 +483,33 @@ parse_target(
 }
 
 /*
+ * set_not_repeated:
+ * @error: (nullable): return location for a #GError
+ * @from: the origin that answered
+ * @status: the status of its answer
+ * @method: the method of the request
+ * @to: the origin of the target
+ * @where: what else to say about the target, or ""
+ *
+ * The error for a request that is not sent again.  It does not say that
+ * nothing was changed: only the server knows.
+ */
+static void
+set_not_repeated(
+	GError      **error,
+	const gchar  *from,
+	guint         status,
+	const gchar  *method,
+	const gchar  *to,
+	const gchar  *where
+){
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+		"%s redirects (HTTP %u) the %s request to %s%s: gitctl did "
+		"not repeat it there. Check whether the repository was moved "
+		"or renamed", from, status, method, to, where);
+}
+
+/*
  * gctl_http_redirect_next:
  * @current: the address that was asked
  * @method: the method it was asked with
@@ -492,19 +519,23 @@ parse_target(
  * @hop: (out): the next request; its @uri belongs to the caller
  * @error: (nullable): return location for a #GError
  *
- * Decides what follows the answer @status.  On the same origin this is
- * what libsoup (3.6) does by itself:
+ * Decides what follows the answer @status.  On the same origin:
  *
- * - 303, 302 to a method that is not safe, and 301 to a POST: a GET (a
- *   HEAD stays one) without the body
- * - 301, 302, 307 and 308 to a safe method: the same request, with its
- *   body if it has one
- * - 301, 307 and 308 to any other method: not followed, the answer is
- *   the final one
+ * - 303: a GET (a HEAD stays one) without the body.  The server has
+ *   handled the request, and the answer is elsewhere.
+ * - 307 and 308, and 301 and 302 to a safe method: the same request,
+ *   with its body if it has one
+ * - 301 and 302 to any other method: an error.  Clients commonly send a
+ *   GET then, which writes nothing and still looks like a success.
  *
- * Two things are errors instead: a step from https to http, and any
- * request but a GET or HEAD without a body that is sent to another
- * origin.  No error has more of the target than its origin.
+ * A step from https to http is an error, and so is any request but a GET
+ * or HEAD without a body that is sent to another origin.  No error has
+ * more of the target than its origin.
+ *
+ * Any other 3xx, and one without a Location, is an error as well: it is
+ * no answer to the request.  The exception is a 304 to a method that is
+ * not GET or HEAD.  GitLab says so that there was nothing to change, for
+ * example to a star on a project that has one.
  *
  * Returns: %FALSE with @error set if the request must stop here
  */
@@ -529,18 +560,38 @@ gctl_http_redirect_next(
 	hop->uri = NULL;
 	hop->method = NULL;
 	hop->keep_body = FALSE;
+	hop->needs_api = FALSE;
 	hop->same_origin = FALSE;
 
+	if (status < 300 || status >= 400)
+		return TRUE;
+
+	/* `gitctl api get` sends the method as it was typed */
+	is_get = g_ascii_strcasecmp(method, "GET") == 0;
+	is_head = g_ascii_strcasecmp(method, "HEAD") == 0;
+	if (status == SOUP_STATUS_NOT_MODIFIED && !is_get && !is_head)
+		return TRUE;
+
+	from = gctl_http_uri_origin(current);
 	if (status != SOUP_STATUS_MOVED_PERMANENTLY &&
 	    status != SOUP_STATUS_FOUND &&
 	    status != SOUP_STATUS_SEE_OTHER &&
 	    status != SOUP_STATUS_TEMPORARY_REDIRECT &&
-	    status != SOUP_STATUS_PERMANENT_REDIRECT)
-		return TRUE;
-	if (location == NULL || location[0] == '\0')
-		return TRUE;
+	    status != SOUP_STATUS_PERMANENT_REDIRECT) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"%s answered the %s request with HTTP %u, which is "
+			"neither a result nor a redirect that gitctl follows",
+			from, method, status);
+		return FALSE;
+	}
+	if (location == NULL || location[0] == '\0') {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+			"%s redirects (HTTP %u) the %s request without saying "
+			"where to: there is no Location header",
+			from, status, method);
+		return FALSE;
+	}
 
-	from = gctl_http_uri_origin(current);
 	target = parse_target(current, location);
 	if (target == NULL) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
@@ -558,8 +609,6 @@ gctl_http_redirect_next(
 		return FALSE;
 	}
 
-	is_get = g_strcmp0(method, "GET") == 0;
-	is_head = g_strcmp0(method, "HEAD") == 0;
 	hop->same_origin = same_origin(current, target);
 	if (!hop->same_origin && (has_body || (!is_get && !is_head))) {
 		g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
@@ -573,15 +622,16 @@ gctl_http_redirect_next(
 		g_strcmp0(method, "OPTIONS") == 0 ||
 		g_strcmp0(method, "PROPFIND") == 0 ||
 		g_strcmp0(method, "TRACE") == 0;
-	as_get = status == SOUP_STATUS_SEE_OTHER ||
-		(status == SOUP_STATUS_FOUND && !is_safe) ||
-		(status == SOUP_STATUS_MOVED_PERMANENTLY &&
-		 g_strcmp0(method, "POST") == 0);
-	if (!as_get && !is_safe)
-		return TRUE;
+	if (!is_safe && (status == SOUP_STATUS_MOVED_PERMANENTLY ||
+	                 status == SOUP_STATUS_FOUND)) {
+		set_not_repeated(error, from, status, method, to, "");
+		return FALSE;
+	}
 
+	as_get = status == SOUP_STATUS_SEE_OTHER;
 	hop->method = (as_get && !is_head) ? "GET" : method;
 	hop->keep_body = has_body && !as_get;
+	hop->needs_api = !as_get && (has_body || !is_safe);
 	hop->uri = (GUri *)g_steal_pointer(&target);
 	return TRUE;
 }
@@ -619,14 +669,18 @@ has_dot_segment(const gchar *path)
  * @forge_type: forge that owns the request
  * @host: (nullable): the forge host the original request was for
  * @uri: the target of a redirect
- * @token: the token of the original request
+ * @token: (nullable): the token of the original request
  *
  * Asks lookup_token(), as for a request of its own, which token @uri
  * gets.  Only the very same one counts: a redirect must not choose
  * another credential.  The path is compared as text there, so a target
  * that could mean another path than it says gets none.
  *
- * Returns: %TRUE if @token may be sent to @uri
+ * Without @token the question is whether @uri is an address for the
+ * forge-level token, if there were one.  The config does not say that
+ * of a host that this token is not for, so the answer is then %FALSE.
+ *
+ * Returns: %TRUE if @token, or a request without one, belongs to @uri
  */
 gboolean
 gctl_http_client_hop_takes_token(
@@ -645,7 +699,8 @@ gctl_http_client_hop_takes_token(
 	/* a token that cannot be used is no reason to stop: none is sent */
 	url = g_uri_to_string(uri);
 	return lookup_token(self, forge_type, host, url, &choice, NULL) &&
-	       g_strcmp0(choice.token, token) == 0;
+	       g_strcmp0(choice.token, token) == 0 &&
+	       (token != NULL || choice.takes_forge_token);
 }
 
 /*
@@ -721,7 +776,8 @@ new_message(
  * so it has only the headers put on it here.  Once a hop did not take
  * the token, no later one gets it, also not the first server.  User info
  * in the request's own URL is for the first request only, and so is what
- * libsoup remembers of it.
+ * libsoup remembers of it.  A write or a body is repeated only where the
+ * token belongs, also when there is none.
  *
  * Returns: (transfer full) (nullable): the body of the last answer
  */
@@ -772,6 +828,7 @@ send_following(
 		g_autoptr(GUri) target = NULL;
 		g_autofree gchar *origin = NULL;
 		GctlHttpHop hop;
+		gboolean belongs;
 
 		msg = new_message(current, method, body);
 		if (msg == NULL) {
@@ -821,12 +878,20 @@ send_following(
 			return NULL;
 		}
 
+		belongs = gctl_http_client_hop_takes_token(self, forge_type,
+			gctl_http_request_get_host(request), target, token);
+		if (hop.needs_api && !(keeps && belongs)) {
+			g_autofree gchar *from = NULL;
+
+			from = gctl_http_uri_origin(current);
+			set_not_repeated(error, from, *out_status, method,
+				origin, ", but not to an address that is known "
+				"to be of the same API");
+			return NULL;
+		}
+
 		/* without a token this only decides what is said at the end */
-		keeps = keeps && (token != NULL
-			? gctl_http_client_hop_takes_token(self, forge_type,
-				gctl_http_request_get_host(request),
-				target, token)
-			: hop.same_origin);
+		keeps = keeps && (token != NULL ? belongs : hop.same_origin);
 		method = hop.method;
 		if (!hop.keep_body)
 			body = NULL;
@@ -993,9 +1058,15 @@ gctl_http_client_new(GctlConfig *config)
  *
  * Redirects are followed, up to 20.  The token goes along only to an
  * address that it belongs to, and does not come back after one that it
- * does not.  A redirect from https to http, and one that leads any other
- * request than a GET or HEAD without a body to another scheme, host or
- * port, is %GCTL_ERROR_HTTP.
+ * does not.  These are %GCTL_ERROR_HTTP:
+ *
+ * - a redirect from https to http
+ * - one that leads any other request than a GET or HEAD without a body
+ *   to another scheme, host or port, or with 307 or 308 to an address
+ *   that the token does not belong to
+ * - 301 and 302 to a request that writes
+ * - any other answer 3xx that is not followed, but not a 304 to a
+ *   request that writes: there was nothing to change
  *
  * Returns: (transfer full) (nullable): a #GctlCommandResult
  */
