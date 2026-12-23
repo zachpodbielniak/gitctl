@@ -191,11 +191,7 @@ test_config_load_default_no_file(void)
 
 	config = gctl_config_new();
 
-	/*
-	 * Unless the user has a gitctl config.yaml in their XDG dir,
-	 * this should return TRUE with defaults intact.  We verify
-	 * defaults are still valid after the call.
-	 */
+	/* main() isolates the directories, so there is no file to load */
 	ok = gctl_config_load_default(config, &error);
 
 	g_assert_true(ok);
@@ -831,6 +827,8 @@ test_config_tilde_token_file(void)
 	const gchar *token;
 
 	token_name = g_strdup_printf(".gitctl-token-test-%d", (int)getpid());
+	/* the isolated home directory is not created for us */
+	g_assert_cmpint(g_mkdir_with_parents(g_get_home_dir(), 0700), ==, 0);
 	token_path = g_build_filename(g_get_home_dir(), token_name, NULL);
 	g_file_set_contents(token_path, "  tilde-token\n", -1, &error);
 	g_assert_no_error(error);
@@ -865,7 +863,11 @@ main(
 	int     argc,
 	char  **argv
 ){
-	g_test_init(&argc, &argv, NULL);
+	/*
+	 * The default config file is that of a temporary HOME and
+	 * XDG_CONFIG_HOME, never that of whoever runs the tests.
+	 */
+	g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
 
 	/* Original tests */
 	g_test_add_func("/config/new", test_config_new);

@@ -137,10 +137,8 @@ test_app_flags_sync_after_initialize(void)
 	app = gctl_app_new();
 	gctl_app_set_verbose(app, TRUE);
 
-	if (!gctl_app_initialize(app, &error)) {
-		g_test_skip("gctl_app_initialize failed");
-		return;
-	}
+	g_assert_true(gctl_app_initialize(app, &error));
+	g_assert_no_error(error);
 
 	exec = gctl_app_get_executor(app);
 	g_assert_nonnull(exec);
@@ -161,7 +159,11 @@ main(
 	int     argc,
 	char  **argv
 ){
-	g_test_init(&argc, &argv, NULL);
+	/*
+	 * The default config file is that of a temporary HOME and
+	 * XDG_CONFIG_HOME, never that of whoever runs the tests.
+	 */
+	g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
 
 	g_test_add_func("/app/new", test_app_new);
 	g_test_add_func("/app/is-derivable", test_app_is_derivable);
