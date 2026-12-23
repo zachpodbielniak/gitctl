@@ -35,9 +35,12 @@ typedef struct {
 	GString *log;			/* "METHOD path body", one a line */
 	const gchar *namespace_reply;	/* GitLab namespace, NULL is a 404 */
 	const gchar *refuse;		/* path suffix answered with a 403 */
+	guint refuse_status;		/* or with this one */
 	const gchar *refuse_body;	/* the answer then, or NULL */
 	GString *raw;			/* all requests: line, headers, body */
 	const gchar * const *env;	/* "NAME=value" for gitctl, or NULL */
+	const gchar *locale;		/* LC_ALL, or NULL for C.UTF-8 */
+	guint limit;			/* seconds gitctl may take, 0 is any */
 	gconstpointer redirect;		/* the RedirectRun of a redirect test */
 	gconstpointer visibility;	/* the VisCase of a visibility test */
 	gchar *out;
@@ -112,7 +115,8 @@ handle(
 
 	status = SOUP_STATUS_OK;
 	if (fx->refuse != NULL && g_str_has_suffix(path, fx->refuse)) {
-		status = SOUP_STATUS_FORBIDDEN;
+		status = fx->refuse_status != 0 ? fx->refuse_status
+			: SOUP_STATUS_FORBIDDEN;
 		body = fx->refuse_body != NULL ? fx->refuse_body
 			: "{\"message\":\"refused by the test\"}";
 	} else if (fx->namespace_reply != NULL &&
@@ -292,9 +296,18 @@ on_communicated(GObject *source, GAsyncResult *res, gpointer user_data)
 	*out = g_object_ref(res);
 }
 
+/* A signal, since gitctl only notes a SIGTERM. */
+static gboolean
+on_limit(gpointer user_data)
+{
+	g_subprocess_force_exit(G_SUBPROCESS(user_data));
+	return G_SOURCE_REMOVE;
+}
+
 static void
 run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 {
+	guint limit_id;
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSubprocess) proc = NULL;
 	g_autoptr(GAsyncResult) res = NULL;
@@ -368,16 +381,22 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	}
 
 	/* a UTF-8 locale, as a user's terminal has */
-	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C.UTF-8", TRUE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL",
+		fx->locale != NULL ? fx->locale : "C.UTF-8", TRUE);
 
 	proc = g_subprocess_launcher_spawnv(
 		launcher, (const gchar * const *)argv->pdata, &err);
 	g_assert_no_error(err);
 
+	limit_id = fx->limit != 0
+		? g_timeout_add_seconds_full(G_PRIORITY_HIGH, fx->limit,
+			on_limit, g_object_ref(proc), g_object_unref) : 0;
 	g_subprocess_communicate_utf8_async(
 		proc, NULL, NULL, on_communicated, &res);
 	while (res == NULL)
 		g_main_context_iteration(NULL, TRUE);
+	if (g_subprocess_get_if_exited(proc) && limit_id != 0)
+		g_source_remove(limit_id);
 
 	g_assert_true(g_subprocess_communicate_utf8_finish(
 		proc, res, &fx->out, &fx->err, &err));
@@ -5430,8 +5449,8 @@ static const SecretCase secret_cases[] = {
 	  { "api", HUSH_FULL("method"), "/version", NULL }, { NULL },
 	  NULL, NULL, NULL, 1 },
 	{ "pr-number", NULL, { NULL }, NULL,
-	  { "pr", "view", HUSH_URL("number"), NULL }, { NULL }, NULL,
-	  NULL, NULL, 1 },
+	  { "pr", "get", HUSH_FULL("number"), NULL }, { "/pulls/", NULL },
+	  "/pulls/" HUSH_SHOWN "\n", NULL, NULL, 0 },
 	{ "api-url", "forges:\n  forgejo:\n    hosts: [git.fake.test]\n"
 	  "    api_url: \"http://bob:" HUSH "api@@APIHOST@/api/v1\"\n",
 	  { NULL }, NULL, { "api", "GET", "/version", NULL },
@@ -5680,6 +5699,99 @@ static const SecretCase secret_cases[] = {
 	    "--to=forgejo", "--name=" HUSH_URL("name"), "--owner=acme",
 	    NULL }, { NULL }, HUSH_SHOWN, NULL, NULL, 0 },
 
+	{ "name-query", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    "--to=forgejo", "--name=" HUSH_FULL("name"), "--owner=acme",
+	    NULL }, { NULL }, "(repo: " HUSH_SHOWN ")", NULL, NULL, 0 },
+	{ "owner-query", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    "--to=forgejo", "--owner=" HUSH_FULL("owner"), "--private",
+	    NULL }, { NULL }, "note: '" HUSH_SHOWN "' was taken as an ",
+	  NULL, NULL, 1 },
+	{ "owner-query-gitlab", SECRET_FORGE("gitlab"), { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    "--to=gitlab", "--owner=" HUSH_FULL("owner"), "--public",
+	    NULL }, { NULL }, "the GitLab namespace '" HUSH_SHOWN "'",
+	  NULL, NULL, 1 },
+	{ "service", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    "--to=forgejo", "--service=" HUSH_FULL("service"),
+	    "--owner=acme", NULL }, { NULL }, "service: " HUSH_SHOWN "\n",
+	  NULL, NULL, 0 },
+	{ "create-query", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools?token=" HUSH "arg", "--private",
+	    NULL }, { NULL }, "note: setting acme/tools visibility", NULL,
+	  NULL, 0 },
+	{ "delete-query", NULL, { NULL }, NULL,
+	  { "repo", "delete", "acme/tools?token=" HUSH "arg", NULL },
+	  { NULL }, "delete repository 'acme/tools'", NULL, NULL, 1 },
+	{ "forced-query", NULL, { NULL }, NULL,
+	  { "-R", "acme/tools?token=" HUSH "arg", "repo", "get", "me/x",
+	    NULL }, { NULL }, "GITCTL_REPO) 'acme/tools' name", NULL, NULL,
+	  1 },
+
+	/* the file with a token, given as a URL by mistake */
+	{ "token-file", SECRET_CONFIG "    token_file: \"" HUSH_FULL("file")
+	  "\"\n", { NULL }, NULL, { "api", "GET", "/version", NULL },
+	  { NULL }, NULL, NULL, NULL, 0 },
+	{ "host-token-file",
+	  "forges:\n  forgejo:\n    hosts:\n      - { host: git.fake.test,\n"
+	  "          token_file: \"" HUSH_FULL("file") "\" }\n"
+	  "    api_url: \"@API@\"\n", { NULL }, NULL,
+	  { "api", "GET", "/version", NULL }, { NULL },
+	  "Failed to open file \342\200\234" HUSH_SHOWN "\342\200\235",
+	  NULL, NULL, 1 },
+	{ "config-output", "output: \"" HUSH_FULL("output") "\"\n"
+	  SECRET_CONFIG, { NULL }, NULL, { "api", "GET", "/version", NULL },
+	  { NULL }, "unknown output format '" HUSH_SHOWN "'", NULL, NULL, 0 },
+
+	/* a URL with a slash missing, which git reads as the scp form */
+	{ "slash-mirror-add", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url", "http:/bob:" HUSH "pw@h.test/a", NULL },
+	  { NULL }, "cannot check that 'h.test/a' is private", NULL, NULL,
+	  1 },
+	{ "slash-mirror-add-name", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url", "https:/a/bob:" HUSH "pw@h.test", NULL },
+	  { NULL }, "cannot check that 'h.test' is private", NULL, NULL, 1 },
+	{ "slash-mirror-add-query", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url", "http:/h.test/a/b?t=" HUSH "query",
+	    NULL }, { NULL }, "cannot check that 'http:/h.test/a/b' is ",
+	  NULL, NULL, 1 },
+	{ "slash-mirror-add-no-create", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--no-create-repo", "--url",
+	    "http:/bob:" HUSH "pw@h.test/a", NULL },
+	  { "http:/bob:" HUSH "pw@h.test/a", NULL },
+	  "\"remote_address\":\"h.test/a\"", NULL, NULL, 0 },
+	{ "slash-create-mirror-to", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--private", "--mirror-to",
+	    "http:/bob:" HUSH "pw@h.test/a", NULL }, { NULL },
+	  "could not parse mirror URL 'h.test/a'", NULL, NULL, 1 },
+	{ "slash-create-mirror-to-any", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--mirror-to",
+	    "http:/bob:" HUSH "pw@h.test/a", NULL }, { NULL },
+	  "could not parse mirror URL 'h.test/a'", NULL, NULL, 0 },
+	{ "slash-migrate", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "http:/bob:" HUSH "pw@h.test/a",
+	    "--to=forgejo", NULL }, { NULL },
+	  "could not parse source URL 'h.test/a'", NULL, NULL, 1 },
+	{ "slash-pr-number", NULL, { NULL }, NULL,
+	  { "pr", "get", "http:/bob:" HUSH "pw@h.test/a", NULL },
+	  { "/pulls/", NULL }, "/pulls/h.test/a\n", NULL, NULL, 0 },
+	{ "slash-pr-number-ssh", NULL, { NULL }, NULL,
+	  { "pr", "get", "ssh:/bob:" HUSH "pw@h.test/a", NULL },
+	  { "/pulls/", NULL }, "/pulls/h.test/a\n", NULL, NULL, 0 },
+	{ "slash-pr-checkout", NULL, { NULL }, NULL,
+	  { "pr", "checkout", "http:/bob:" HUSH "pw@h.test/a", NULL },
+	  { NULL }, NULL, NULL, NULL, 1 },
+	{ "slash-name", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://git.fake.test/src/tools",
+	    "--to=forgejo", "--name=http:/bob:" HUSH "pw@h.test/a",
+	    "--owner=acme", NULL }, { NULL }, "(repo: h.test/a)", NULL, NULL,
+	  0 },
+	{ "slash-remote", NULL, { NULL }, "http:/bob:" HUSH "pw@h.test/a",
+	  { "--forge=forgejo", "status", NULL }, { NULL }, NULL, NULL, NULL,
+	  0 },
+
 	/* git's command line, and its answer */
 	{ "pr-checkout", NULL, { NULL },
 	  "https://bob:" HUSH "remote@git.fake.test/lightsite/journeys.git",
@@ -5796,6 +5908,7 @@ add_secret_tests(void)
 typedef enum {
 	PW_SENT,
 	PW_PORT,	/* not sent: another port */
+	PW_PORT_80,	/* not sent: http on port 80, and the API is not */
 	PW_CLEAR	/* not sent: http */
 } PwResult;
 
@@ -5852,8 +5965,12 @@ static const PwUrl pw_urls[] = {
 	  PW_SENT },
 	{ "http-80-api", TWO, "http://" TWO "/api", NULL,
 	  TWO_AT("http", ":80"), PW_SENT },
-	/* without a port the config says where the API is, as in #959 */
+	/* without a port it is port 80, which the config does not know */
 	{ "http-api-port", TWO, "http://" TWO ":3000/api", NULL,
+	  TWO_AT("http", ""), PW_PORT_80 },
+	{ "http-80-api-port", TWO, "http://" TWO ":3000/api", NULL,
+	  TWO_AT("http", ":80"), PW_PORT_80 },
+	{ "http-api-80", TWO, "http://" TWO ":80/api", NULL,
 	  TWO_AT("http", ""), PW_SENT },
 	{ "http-port-of-api", TWO, "http://" TWO ":3000/api", NULL,
 	  TWO_AT("http", ":3000"), PW_SENT },
@@ -5878,7 +5995,7 @@ static const PwUrl pw_created_urls[] = {
 	{ "https-port-of-api", "127.0.0.1", "@API@", NULL,
 	  "https://127.0.0.1:@PORT@/dst/copy.git", PW_SENT },
 	{ "http", "127.0.0.1", "@API@", NULL,
-	  "http://127.0.0.1/dst/copy.git", PW_SENT },
+	  "http://127.0.0.1/dst/copy.git", PW_PORT_80 },
 	{ "http-port-of-api", "127.0.0.1", "@API@", NULL,
 	  "http://127.0.0.1:@PORT@/dst/copy.git", PW_SENT },
 	{ "http-api-of-other-host", "localhost", "@API@", NULL,
@@ -6055,7 +6172,10 @@ test_pw_case(Fixture *fx, gconstpointer data)
 	} else {
 		vis_assert_err(fx, "note: using no token for the mirror to ");
 		vis_assert_err(fx, c->url->want == PW_PORT
-			? "the URL has port " : "clear text");
+			? "the URL has port "
+			: c->url->want == PW_PORT_80
+			? "the URL is http on port 80, but the API address of "
+			  "that host is on port " : "clear text");
 		vis_assert_err(fx, c->way->instead);
 	}
 	g_assert_cmpint(fx->status, ==, 0);
@@ -6105,6 +6225,8 @@ static const gchar *crafted_urls[] = {
 	"https://evil.test?@github.com/o/r.git",
 	"https://evil.test#@github.com/o/r.git",
 	"https://evil.test\\@github.com/o/r.git",
+	"https:/evil.test@github.com:o/r.git",
+	"http:/evil.test:x@github.com/r.git",
 	"https://github.com@evil.test/o/r.git",
 	"https://github.com:443@evil.test/o/r.git",
 	"https://[evil.test]@github.com/o/r.git",
@@ -6205,6 +6327,84 @@ add_pw_tests(void)
 		fixture_teardown);
 }
 
+/* ── a big answer takes no time to print (VENTURE #953) ──────────────────── */
+
+/*
+ * So generous that a loaded machine does not reach it, and so big that
+ * looking for something up to the end each time takes minutes.
+ */
+#define BIG_LIMIT 60
+#define BIG_SIZE (8 * 1024 * 1024)
+
+typedef struct {
+	const gchar *name;
+	const gchar *head;
+	const gchar *unit;	/* repeated until the answer is that big */
+	guint status;
+} BigCase;
+
+#define BIG(name, head, unit) \
+	{ name "/200", head, unit, 200 }, { name "/404", head, unit, 404 }
+
+static const BigCase big_cases[] = {
+	BIG("plain", "", "a"),
+	BIG("separator", "", "://"),
+	BIG("separator-query", "", "://?'"),
+	BIG("separator-at", "", "://@"),
+	BIG("colon", "", ":"),
+	BIG("query", "?a=://", "&a=://"),
+	/* printed in a locale without the character: an arrow each */
+	{ "ascii/404", "", "\342\206\222", 404 }
+};
+
+static void
+test_big_answer(Fixture *fx, gconstpointer data)
+{
+	const BigCase *c = data;
+	const gchar *args[] = { "api", "GET", "/big", NULL };
+	g_autoptr(GString) body = NULL;
+
+	body = g_string_new(c->head);
+	while (body->len < BIG_SIZE)
+		g_string_append(body, c->unit);
+	fx->refuse = "/big";
+	fx->refuse_status = c->status;
+	fx->refuse_body = body->str;
+	fx->limit = BIG_LIMIT;
+	if (g_str_has_prefix(c->name, "ascii/"))
+		fx->locale = "C";
+
+	run_gitctl_without_token(fx, args);
+
+	if (c->status == 200) {
+		g_assert_cmpint(fx->status, ==, 0);
+		g_assert_true(g_str_equal(fx->out, body->str));
+		g_assert_cmpstr(fx->err, ==, "");
+	} else {
+		g_assert_cmpint(fx->status, ==, 1);
+		vis_assert_err(fx, "no token was sent");
+		if (fx->locale != NULL)
+			g_assert_true(g_str_has_prefix(fx->err, "error: ???") ||
+				g_str_has_prefix(fx->err, "???"));
+	}
+}
+
+static void
+add_big_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(big_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/big-answer/", big_cases[i].name,
+			NULL);
+		g_test_add(path, Fixture, &big_cases[i],
+			fixture_setup_forgejo, test_big_answer,
+			fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -6281,6 +6481,7 @@ main(
 	add_visibility_tests();
 	add_secret_tests();
 	add_pw_tests();
+	add_big_tests();
 
 	return g_test_run();
 }
