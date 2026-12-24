@@ -214,7 +214,7 @@ Configuration is loaded from YAML with the following precedence:
 3. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
 4. Built-in defaults (lowest priority)
 
-=gctl_config_load()= puts a file on top of what the =GctlConfig= has. A forge's section that names a server replaces what earlier files said about that forge, tokens included; see "Configuration Files" in [[file:commands.org][commands.org]]. Everything that can fail is checked first, so a file that is refused changes nothing. Refused are two sections for one forge, a section that takes the server of an earlier file away and names none, and a =hosts= that is not a list in a section without =default_host=. In each of these a token could go to a server that nobody named for it. For the same reason =apply_global_options()= in =main.c= makes any failed load of a =--config= or =GITCTL_CONFIG= file an error with exit status 1, before a command runs. The one exception is =GCTL_ERROR_CONFIG_NOT_FOUND=, a file that does not exist: it is a warning, and gitctl goes on with the files before it. =gctl_config_load()= takes that from the error of reading the file, not from a separate check.
+=gctl_config_load()= puts a file on top of what the =GctlConfig= has. A forge's section that names a server replaces what earlier files said about that forge, tokens included; see "Configuration Files" in [[file:commands.org][commands.org]]. Everything that can fail is checked first, so a file that is refused changes nothing. Refused are two sections for one forge, a section that takes the server of an earlier file away and names none, and a =hosts= that is not a list in a section without =default_host=. In each of these a token could go to a server that nobody named for it. For the same reason =apply_global_options()= in =main.c= makes any failed load of a =--config= or =GITCTL_CONFIG= file an error with exit status 1, before a command runs. That includes =GCTL_ERROR_CONFIG_NOT_FOUND=, a file that does not exist; only the default file may be missing. =gctl_config_load()= takes that from the error of reading the file, not from a separate check.
 
 The configuration controls:
 
@@ -402,6 +402,9 @@ a Gitea host) if the host is the
 =token= / =token_file= and the =GITCTL_*_TOKEN= variables are not used
 there.  The tokens of all hosts involved are checked before the first
 request.
+
+*** Proxies
+libsoup (3.8) sends the request again after a proxy's 407, but to the address of the proxy itself.  A proxy that answers that with 200 would make a write look done that the forge never saw.  So =GctlHttpClient= puts the address back that each message was queued with, for a plain request and for the =CONNECT= of an =https= one.  A password that the proxy refuses ends in an error.
 
 *** Redirects
 A redirect does not take a credential to another server, and it does not

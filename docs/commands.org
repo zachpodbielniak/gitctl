@@ -81,11 +81,13 @@ This is about tokens in the files. The token variables (=GITCTL_FORGEJO_TOKEN= a
 
 Forge names are read in any letter case. A file with two sections for one forge, such as =forgejo:= and =Forgejo:=, is refused, and the error names both keys. The same key written twice is not noticed: the YAML reader keeps only the last one, and nothing of the first.
 
-If a file is there but cannot be used, gitctl stops with exit status 1. It sends no request and writes no file, also not with =config set=. That holds for all three files, and for each of these: the file is refused by one of the rules above, it is not valid YAML, it is empty, it cannot be read, or it is a directory. Going on without the file would send the command to the server of an earlier file or to a built-in one, with a token that is not meant for it. The error starts with =--config:= or =GITCTL_CONFIG:= if the file came from there.
+If a file cannot be used, gitctl stops with exit status 1. It sends no request and writes no file, also not with =config set=. That holds for all three files, and for each of these: the file is refused by one of the rules above, it is not valid YAML, it is empty, it cannot be read, or it is a directory. For =--config= and =GITCTL_CONFIG= it also holds for a file that does not exist: =config set= does not create it. Going on without the file would send the command to the server of an earlier file or to a built-in one, with a token that is not meant for it. The error starts with =--config:= or =GITCTL_CONFIG:= if the file came from there.
 
 =/dev/null= is an empty file too. To use no further file, leave =--config= out and unset =GITCTL_CONFIG=; the default file is read in any case. A file that is to say nothing has ={}= in it.
 
-A file that does not exist is different. The default file need not be there, and it also counts as missing if it is in a directory that gitctl may not search. For =--config= and =GITCTL_CONFIG=, where such a directory is an error, gitctl prints a warning and *goes on with the files before it*, so the command can still reach the server that those name, or a built-in one.
+Only the default file need not be there. It also counts as missing if it is in a directory that gitctl may not search.
+
+The name after =--config= is taken byte for byte, whatever the character set of the locale. A file that was loaded already is not loaded again if it is named once more, except when the name has =..= in it: =LINK/../config.yaml= can be another file than it looks like.
 
 =gitctl --help=, =--version= and =--license= read no configuration file, so they work with a broken one. The help of a command, such as =gitctl pr --help=, does read the default file and the one of =GITCTL_CONFIG= or of a =--config= before the noun, and stops if one of them cannot be used. So does =gitctl completion=.
 
@@ -119,6 +121,9 @@ extra:
 #+end_src
 
 YAML values are quoted only when a plain scalar would not survive a round trip (a value containing =: =, for instance), so =yq= reads the output back unchanged.
+
+* status -- Repository Overview
+=gitctl status= shows the repository, its forge and host, the number of open pull requests and issues, and the last commits. It takes the global options after the word =status= too, such as =--config=, =--forge=, =--repo= and =--dry-run=. Any other option or argument is an error. A dry run sends no request, so it shows no counts.
 
 * pr -- Pull Requests
 ** Verbs

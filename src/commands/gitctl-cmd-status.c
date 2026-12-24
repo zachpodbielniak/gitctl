@@ -31,7 +31,7 @@
 static void
 print_usage(void)
 {
-	g_printerr("Usage: gitctl status\n\n");
+	g_printerr("Usage: gitctl status [global options]\n\n");
 	g_printerr("Show an overview of the current repository:\n");
 	g_printerr("  - Detected forge type and host\n");
 	g_printerr("  - Repository owner/name\n");
@@ -146,7 +146,7 @@ print_recent_activity(GctlApp *app)
 	stdout_text = gctl_command_result_get_stdout(result);
 	if (stdout_text != NULL && stdout_text[0] != '\0')
 		g_print("%s", stdout_text);
-	else
+	else if (!gctl_app_get_dry_run(app))
 		g_print("  (no commits)\n");
 }
 
@@ -179,6 +179,8 @@ gctl_cmd_status(
 	g_autofree gchar *owner_repo = NULL;
 	g_autofree gchar *shown_host = NULL;
 	g_autofree gchar *shown_repo = NULL;
+	g_autofree gchar **words = NULL;
+	gint n_words;
 	gint pr_count;
 	gint issue_count;
 
@@ -189,6 +191,28 @@ gctl_cmd_status(
 	{
 		print_usage();
 		return 0;
+	}
+
+	/*
+	 * Only the global options may follow the noun.  They have to be
+	 * read before anything is resolved: --config and --forge say which
+	 * server is asked, and --dry-run that none is (VENTURE #993).
+	 */
+	n_words = argc + 1;
+	words = g_new0(gchar *, n_words + 1);
+	words[0] = (gchar *)"status";
+	memcpy(words + 1, argv, (gsize)argc * sizeof(gchar *));
+	if (!gctl_cmd_parse_verb_options(&n_words, &words,
+	        "- show an overview of the repository", NULL))
+		return 1;
+	if (n_words > 1)
+	{
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(words[1]);
+		g_printerr("error: status takes no argument, but '%s' was "
+		           "given\n", shown);
+		return 1;
 	}
 
 	/* Retrieve subsystems */
@@ -239,12 +263,17 @@ gctl_cmd_status(
 		issue_count = count_open_resources(
 		    app, GCTL_RESOURCE_KIND_ISSUE, forge, context);
 
-		if (pr_count >= 0)
+		/* nothing was asked, so 0 would be made up */
+		if (gctl_app_get_dry_run(app))
+			g_print("  Open PRs:   (dry run)\n");
+		else if (pr_count >= 0)
 			g_print("  Open PRs:   %d\n", pr_count);
 		else
 			g_print("  Open PRs:   (unavailable)\n");
 
-		if (issue_count >= 0)
+		if (gctl_app_get_dry_run(app))
+			g_print("  Open Issues: (dry run)\n");
+		else if (issue_count >= 0)
 			g_print("  Open Issues: %d\n", issue_count);
 		else
 			g_print("  Open Issues: (unavailable)\n");

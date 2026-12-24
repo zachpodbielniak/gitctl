@@ -109,7 +109,8 @@ static GctlGlobalOptions late_opts;
  *
  * The global option table, shared by the program's parse and every
  * verb's parse.  --version and --license are only read before the
- * noun.
+ * noun.  --config is a file name: its bytes are not converted from the
+ * locale's character set, or the name would be another file's.
  */
 #define GLOBAL_ENTRIES(opts) \
 	{ \
@@ -133,7 +134,7 @@ static GctlGlobalOptions late_opts;
 		"Git remote to use (default: origin)", "NAME" \
 	}, \
 	{ \
-		"config", 'c', 0, G_OPTION_ARG_STRING, &(opts).config, \
+		"config", 'c', 0, G_OPTION_ARG_FILENAME, &(opts).config, \
 		"Configuration file path", "PATH" \
 	}, \
 	{ \
@@ -178,6 +179,22 @@ global_options_clear(
 }
 
 /*
+ * has_parent_component:
+ * @path: a file name
+ *
+ * Returns: %TRUE if a component of @path is "..", but not for a name
+ *     such as "a..b"
+ */
+static gboolean
+has_parent_component(const gchar *path)
+{
+	g_auto(GStrv) parts = NULL;
+
+	parts = g_strsplit(path, G_DIR_SEPARATOR_S, -1);
+	return g_strv_contains((const gchar * const *)parts, "..");
+}
+
+/*
  * config_is_loaded:
  * @config: the #GctlConfig
  * @path: a configuration file
@@ -188,6 +205,11 @@ global_options_clear(
  * Only the last one counts: on top of another file it says something
  * again.  The names are compared, without a look at the file system, so
  * a symbolic link is another file.
+ *
+ * A name with ".." in it is never the same: the kernel follows a
+ * symbolic link before it goes up, so LINK/../FILE can be a file
+ * elsewhere, while g_canonicalize_filename() only shortens the text.
+ * The file is then loaded again, which at worst is an error.
  *
  * Returns: %TRUE if @path need not be loaded
  */
@@ -201,6 +223,9 @@ config_is_loaded(
 
 	/* "" names no file, but would become the working directory */
 	if (gctl_config_get_config_path(config) == NULL || *path == '\0')
+		return FALSE;
+	if (has_parent_component(path) ||
+	    has_parent_component(gctl_config_get_config_path(config)))
 		return FALSE;
 
 	loaded = g_canonicalize_filename(
@@ -265,32 +290,25 @@ apply_global_options(
 		if (!gctl_config_load(config, opts->config, &cfg_err)) {
 			g_autofree gchar *shown = NULL;
 			g_autofree gchar *said = NULL;
+			const gchar *hint = "";
 
 			shown = gctl_arg_for_message(opts->config);
 			said = gctl_text_hide_arg(cfg_err->message,
 			                          opts->config);
-			if (!g_error_matches(cfg_err, GCTL_ERROR,
-			                     GCTL_ERROR_CONFIG_NOT_FOUND)) {
-				const gchar *hint = "";
-
-				/* it may be /dev/null, or cut short */
-				if (g_error_matches(cfg_err, GCTL_ERROR,
-				                    GCTL_ERROR_CONFIG_EMPTY))
-					hint = opts->config_from_env
-						? "; unset GITCTL_CONFIG, or write "
-						  "{} in a file that is to say nothing"
-						: "; leave --config out, or write "
-						  "{} in a file that is to say nothing";
-				g_set_error(error, cfg_err->domain,
-				            cfg_err->code,
-				            "%s: failed to load config '%s': %s%s",
-				            opts->config_from_env
-				                ? "GITCTL_CONFIG" : "--config",
-				            shown, said, hint);
-				return FALSE;
-			}
-			g_printerr("warning: failed to load config '%s': %s\n",
-			           shown, said);
+			/* it may be /dev/null, or cut short */
+			if (g_error_matches(cfg_err, GCTL_ERROR,
+			                    GCTL_ERROR_CONFIG_EMPTY))
+				hint = opts->config_from_env
+					? "; unset GITCTL_CONFIG, or write "
+					  "{} in a file that is to say nothing"
+					: "; leave --config out, or write "
+					  "{} in a file that is to say nothing";
+			g_set_error(error, cfg_err->domain, cfg_err->code,
+			            "%s: failed to load config '%s': %s%s",
+			            opts->config_from_env
+			                ? "GITCTL_CONFIG" : "--config",
+			            shown, said, hint);
+			return FALSE;
 		}
 	}
 

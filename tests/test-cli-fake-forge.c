@@ -10,6 +10,7 @@
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
+#include <locale.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -4125,13 +4126,18 @@ static const CloseCase close_cases[] = {
  * @in: the connection
  * @path: (out): the path
  * @has_auth: (out): whether it has an Authorization header
+ * @proxy_auth: (out) (optional) (nullable): its Proxy-Authorization
  *
  * Returns: (transfer full) (nullable): the request as in @CloseCase, or
  *     %NULL at the end of the connection
  */
 static gchar *
-read_request(GDataInputStream *in, gchar **path, gboolean *has_auth)
-{
+read_request(
+	GDataInputStream  *in,
+	gchar            **path,
+	gboolean          *has_auth,
+	gchar            **proxy_auth
+){
 	g_autofree gchar *line = NULL;
 	g_autofree gchar *body = NULL;
 	g_auto(GStrv) words = NULL;
@@ -4158,6 +4164,9 @@ read_request(GDataInputStream *in, gchar **path, gboolean *has_auth)
 			length = g_ascii_strtoull(header + 15, NULL, 10);
 		if (g_ascii_strncasecmp(header, "Authorization:", 14) == 0)
 			*has_auth = TRUE;
+		if (proxy_auth != NULL && g_ascii_strncasecmp(header,
+		        "Proxy-Authorization:", 20) == 0)
+			*proxy_auth = g_strdup(header + 20);
 	}
 
 	/* a body that never comes ends with the client */
@@ -4194,7 +4203,7 @@ close_serve(
 		gboolean has_auth;
 		gboolean is_start;
 
-		request = read_request(in, &path, &has_auth);
+		request = read_request(in, &path, &has_auth, NULL);
 		if (request == NULL)
 			break;
 		g_mutex_lock(&server->lock);
@@ -4303,6 +4312,194 @@ add_close_tests(void)
 		path = g_strconcat("/cli/close/", close_cases[i].name, NULL);
 		g_test_add(path, Fixture, &close_cases[i],
 			fixture_setup_gitlab, test_close, fixture_teardown);
+	}
+}
+
+/* ── a proxy that asks for a password (VENTURE #965) ────────────────── */
+
+#define PROXY_USER "alice:" USER_SECRET
+#define PROXY_API "http://api.fake.test/api/v1"
+
+typedef struct {
+	const gchar *name;
+	const gchar *method;
+	const gchar *api_url;
+	const gchar *password;		/* user info of the proxy's URL */
+	const gchar *requests;		/* what the proxy sees; NULL: no 200 */
+	gint status;
+} ProxyCase;
+
+#define TWICE_TO(method, to, body) \
+	method " " to " " body "\n" method " " to " " body " auth\n"
+
+static const ProxyCase proxy_cases[] = {
+	{ "put", "PUT", PROXY_API, PROXY_USER,
+	  TWICE_TO("PUT", PROXY_API "/x", SECRET_BODY), 0 },
+	{ "get", "GET", PROXY_API, PROXY_USER,
+	  TWICE_TO("GET", PROXY_API "/x", SECRET_BODY), 0 },
+	/* the tunnel is refused in the end: no TLS here */
+	{ "https", "PUT", "https://api.fake.test/api/v1", PROXY_USER,
+	  TWICE_TO("CONNECT", "api.fake.test:443", "-"), 1 },
+	{ "wrong", "PUT", PROXY_API, "alice:wrong", NULL, 1 },
+	{ "none", "PUT", PROXY_API, NULL,
+	  "PUT " PROXY_API "/x " SECRET_BODY "\n", 1 }
+};
+
+typedef struct {
+	GMutex lock;
+	GString *requests;
+	gchar *address;			/* its own, which nobody may ask for */
+	gboolean asked_itself;
+} ProxyServer;
+
+static gboolean
+proxy_serve(
+	GThreadedSocketService *service,
+	GSocketConnection      *connection,
+	GObject                *source,
+	gpointer                user_data
+){
+	ProxyServer *server = user_data;
+	g_autoptr(GDataInputStream) in = NULL;
+	g_autofree gchar *encoded = NULL;
+	GOutputStream *out;
+
+	encoded = g_base64_encode((const guchar *)PROXY_USER,
+		strlen(PROXY_USER));
+	in = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+	g_data_input_stream_set_newline_type(in,
+		G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
+	out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+
+	for (;;) {
+		g_autofree gchar *request = NULL;
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *auth = NULL;
+		const gchar *reply;
+		gboolean has_auth;
+		gboolean is_right;
+
+		request = read_request(in, &path, &has_auth, &auth);
+		if (request == NULL)
+			break;
+		is_right = auth != NULL && g_str_has_suffix(auth, encoded);
+		g_strchomp(request);
+		g_mutex_lock(&server->lock);
+		g_string_append_printf(server->requests, "%s%s\n", request,
+			auth != NULL ? " auth" : "");
+		if (strstr(path, server->address) != NULL)
+			server->asked_itself = TRUE;
+		g_mutex_unlock(&server->lock);
+
+		if (!is_right)
+			reply = "HTTP/1.1 407 Proxy Authentication Required\r\n"
+			        "Proxy-Authenticate: Basic realm=\"fake\"\r\n"
+			        "Content-Length: 0\r\n\r\n";
+		else if (g_str_has_prefix(request, "CONNECT"))
+			reply = "HTTP/1.1 502 Bad Gateway\r\n"
+			        "Content-Length: 0\r\n\r\n";
+		else
+			reply = "HTTP/1.1 200 OK\r\n"
+			        "Content-Type: application/json\r\n"
+			        "Content-Length: 2\r\n\r\n[]";
+		if (!g_output_stream_write_all(out, reply, strlen(reply),
+		                               NULL, NULL, NULL))
+			break;
+	}
+	g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+	return TRUE;
+}
+
+/*
+ * The request with the password goes to the forge's address, not to the
+ * proxy's own, and gitctl only succeeds if the forge answered.
+ */
+static void
+test_proxy(Fixture *fx, gconstpointer data)
+{
+	const ProxyCase *c = data;
+	const gchar *args[] = { "api", c->method, "/x", "--body", SECRET_BODY,
+		NULL };
+	/* a desktop session has its own proxy settings, not the variables */
+	const gchar *env[] = { "GITLAB_TOKEN=" SHARED,
+		"XDG_CURRENT_DESKTOP=", "no_proxy=", NULL, NULL,
+		NULL };
+	g_autoptr(GSocketService) service = NULL;
+	g_autoptr(GInetAddress) loopback = NULL;
+	g_autoptr(GSocketAddress) any_port = NULL;
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *http_proxy = NULL;
+	g_autofree gchar *https_proxy = NULL;
+	ProxyServer server;
+
+	server.requests = g_string_new(NULL);
+	server.asked_itself = FALSE;
+	g_mutex_init(&server.lock);
+
+	service = g_threaded_socket_service_new(-1);
+	loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	any_port = g_inet_socket_address_new(loopback, 0);
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(service), any_port, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_TCP, NULL, &bound, &err));
+	g_assert_no_error(err);
+	server.address = g_strdup_printf("127.0.0.1:%u",
+		g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound)));
+	g_signal_connect(service, "run", G_CALLBACK(proxy_serve), &server);
+
+	yaml = g_strdup_printf("forges:\n  gitlab:\n    hosts: [git.fake.test]\n"
+		"    ssh_host: fake-ssh-alias\n    api_url: \"%s\"\n",
+		c->api_url);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, &err));
+	g_assert_no_error(err);
+
+	http_proxy = g_strdup_printf("http_proxy=http://%s%s%s",
+		c->password != NULL ? c->password : "",
+		c->password != NULL ? "@" : "", server.address);
+	https_proxy = g_strconcat("https_proxy", strchr(http_proxy, '='), NULL);
+	env[3] = http_proxy;
+	env[4] = https_proxy;
+	fx->env = env;
+	run_gitctl_without_token(fx, args);
+	fx->env = NULL;
+
+	g_socket_service_stop(service);
+	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	g_mutex_lock(&server.lock);
+	if (c->requests != NULL)
+		g_assert_cmpstr(server.requests->str, ==, c->requests);
+	g_assert_false(server.asked_itself);
+	g_mutex_unlock(&server.lock);
+	g_assert_cmpint(fx->status, ==, c->status);
+	g_assert_cmpstr(fx->out, ==, c->status == 0 ? "[]" : "");
+	g_assert_null(strstr(fx->err, USER_SECRET));
+	g_assert_null(strstr(fx->err, SHARED));
+	g_assert_null(strstr(fx->err, "CRITICAL"));
+
+	/* this waits for the threads, which use @server */
+	g_clear_object(&service);
+	g_string_free(server.requests, TRUE);
+	g_free(server.address);
+	g_mutex_clear(&server.lock);
+}
+
+static void
+add_proxy_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(proxy_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/proxy/", proxy_cases[i].name, NULL);
+		g_test_add(path, Fixture, &proxy_cases[i],
+			fixture_setup_gitlab, test_proxy, fixture_teardown);
 	}
 }
 
@@ -5707,7 +5904,7 @@ static const SecretCase secret_cases[] = {
 	{ "global-config", NULL, { NULL }, NULL,
 	  { "--config=" HUSH_FULL("config"), "pr", "list", NULL }, { NULL },
 	  "failed to load config 'https://git.fake.test/acme/copy.git'", NULL,
-	  NULL, 0 },
+	  NULL, 1 },
 	{ "completion", NULL, { NULL }, NULL,
 	  { "completion", HUSH_FULL("shell"), NULL }, { NULL },
 	  "'https://git.fake.test/acme/copy.git'", NULL, NULL, 1 },
@@ -6900,10 +7097,10 @@ static const OverlayCase overlay_cases[] = {
 	        "api_url: @B@"),
 	  "", "", TWICE_ERR, 1, NULL },
 
-	/* one that is missing changes nothing; one that is broken stops it */
+	/* one that is missing or broken stops it */
 	{ "unusable/missing", "a.example", AT_A(", token: tok-first"), NULL,
-	  "[token tok-first]", "", { "warning: failed to load config '",
-	  NULL }, 0, NULL },
+	  "", "", { ": failed to load config '", "does not exist", NULL },
+	  1, NULL },
 	{ "unusable/broken", "a.example", AT_A(", token: tok-first"),
 	  TO_EVIL "aliases: [\n",
 	  "", "", { ": failed to load config '", NULL }, 1, NULL },
@@ -7079,7 +7276,7 @@ server_run(
 	g_autofree gchar *home = NULL;
 	g_autofree gchar *token = NULL;
 	g_autofree gchar *config = NULL;
-	const gchar *env[5] = { NULL };
+	const gchar *env[6] = { NULL };
 	const gchar *args[16] = { NULL };
 	guint n;
 	guint i;
@@ -7089,6 +7286,8 @@ server_run(
 	env[n++] = home;
 	/* should gitctl go to a public forge, it does not get there */
 	env[n++] = "https_proxy=http://127.0.0.1:1";
+	/* a desktop session has its own proxy settings instead */
+	env[n++] = "XDG_CURRENT_DESKTOP=";
 	if (c->env != NULL) {
 		token = g_strconcat(c->env, "=tok-env", NULL);
 		env[n++] = token;
@@ -7469,8 +7668,9 @@ static const FileCase file_cases[] = {
 	{ "directory", FILE_DIRECTORY, NULL, "directory" },
 	{ "unreadable", FILE_UNREADABLE, TO_EVIL, "Permission denied" },
 	{ "hidden", FILE_HIDDEN, TO_EVIL, "Permission denied" },
-	{ "missing", FILE_MISSING, NULL, NULL },
-	{ "below-file", FILE_BELOW_FILE, NULL, NULL },
+	{ "missing", FILE_MISSING, NULL, "Configuration file does not exist: " },
+	{ "below-file", FILE_BELOW_FILE, NULL,
+	  "Configuration file does not exist: " },
 	{ "braces", FILE_TEXT, "{}\n", NULL }
 };
 
@@ -7546,9 +7746,8 @@ skip_as_root(void)
 }
 
 /*
- * A file that is there but cannot be used stops gitctl before a request
- * and before "config set" writes a file.  One that is missing is a
- * warning, and one with {} says nothing.
+ * A file that is missing or cannot be used stops gitctl before a request
+ * and before "config set" writes a file.  One with {} says nothing.
  */
 static void
 test_file(OverlayFixture *ov, gconstpointer data)
@@ -7570,13 +7769,7 @@ test_file(OverlayFixture *ov, gconstpointer data)
 		return;
 
 	if (c->err == NULL) {
-		if (c->kind == FILE_TEXT)
-			want = g_strdup("[http] POST http://127.0.0.1:");
-		else
-			want = g_strdup_printf("warning: failed to load config "
-				"'%s': Configuration file does not exist: %s\n"
-				"[http] POST http://127.0.0.1:",
-				ov->second_path, ov->second_path);
+		want = g_strdup("[http] POST http://127.0.0.1:");
 		server_run(ov, &server, FALSE, NULL);
 		if (!g_str_has_prefix(ov->fx.err, want))
 			g_error("not at the start: %s\n%s", want, ov->fx.err);
@@ -7666,8 +7859,8 @@ test_file_again(OverlayFixture *ov, gconstpointer data)
 
 	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
 		"config.yaml", NULL);
-	spelled = g_build_filename(ov->fx.tmpdir, "xdg", ".", "x", "..",
-		"gitctl", "config.yaml", NULL);
+	spelled = g_build_filename(ov->fx.tmpdir, "xdg", ".",
+		"gitctl", ".", "config.yaml", NULL);
 	names[0] = path;
 	names[1] = spelled;
 	again.second = "";
@@ -7697,6 +7890,127 @@ test_file_again(OverlayFixture *ov, gconstpointer data)
 	server_run(ov, &run, TRUE, NULL);
 	vis_assert_err(&ov->fx, "'forges.forgejo' has 'ssh_host', which");
 	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+/*
+ * LINK/../config.yaml is the file above the directory that LINK leads
+ * to, and not the default file beside LINK, which is what it looks like.
+ */
+static void
+test_file_parent(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *plain = data;
+	ServerCase named = *plain->c;
+	ServerRun run = { &named, OVERLAY_OPTION };
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *sub = NULL;
+	g_autofree gchar *target = NULL;
+	g_autofree gchar *link_path = NULL;
+	g_autofree gchar *through = NULL;
+	g_autofree gchar *nowhere = NULL;
+	g_autofree gchar *want = NULL;
+	guint way;
+
+	dir = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl", NULL);
+	sub = g_build_filename(ov->fx.tmpdir, "corp", "sub", NULL);
+	target = g_build_filename(ov->fx.tmpdir, "corp", "config.yaml", NULL);
+	link_path = g_build_filename(dir, "link", NULL);
+	through = g_build_filename(link_path, "..", "config.yaml", NULL);
+	nowhere = g_build_filename(dir, "nodir", "..", "config.yaml", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	g_assert_cmpint(symlink(sub, link_path), ==, 0);
+
+	named.second = "";
+	named.url = "https://git.corp.example/api/v1/user/repos";
+	for (way = 0; way < N_OVERLAY_WAYS; way++) {
+		run.way = (OverlayWay)way;
+		g_free(ov->second_path);
+		ov->second_path = g_strdup(through);
+
+		/* the file that was named counts */
+		overlay_write(ov, target,
+			FORGEJO("hosts: [git.corp.example]"));
+		server_run(ov, &run, TRUE, NULL);
+		server_check(ov, &named, "[dry-run]");
+
+		/* also if it is refused */
+		overlay_write(ov, target, FORGEJO("hosts: git.corp.example"));
+		server_run(ov, &run, FALSE, NULL);
+		g_assert_true(g_str_has_prefix(ov->fx.err,
+			overlay_errors[way]));
+		vis_assert_err(&ov->fx, "is not a list");
+		g_assert_null(strstr(ov->fx.err, "[http]"));
+		g_assert_cmpint(ov->fx.status, ==, 1);
+
+		/* the default file is there, but not under this name */
+		g_free(ov->second_path);
+		ov->second_path = g_strdup(nowhere);
+		server_run(ov, &run, FALSE, NULL);
+		g_free(want);
+		want = g_strdup_printf("%s%s': Configuration file does not "
+			"exist: %s\n", overlay_errors[way], nowhere, nowhere);
+		g_assert_cmpstr(ov->fx.err, ==, want);
+		g_assert_cmpint(ov->fx.status, ==, 1);
+	}
+}
+
+/* A locale whose character set is ISO-8859-1, or NULL. */
+static const gchar *
+latin1_locale(void)
+{
+	static const gchar * const names[] = {
+		"en_US.iso88591", "de_DE.iso88591", "fr_FR.iso88591"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		locale_t found;
+
+		found = newlocale(LC_ALL_MASK, names[i], (locale_t)0);
+		if (found == (locale_t)0)
+			continue;
+		freelocale(found);
+		return names[i];
+	}
+	return NULL;
+}
+
+/*
+ * In a Latin-1 locale the name of a file is still its bytes, and not
+ * their UTF-8 (VENTURE #994).  Skipped without such a locale.
+ */
+static void
+test_file_latin1(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *plain = data;
+	ServerCase named = *plain->c;
+	ServerRun run = { &named, OVERLAY_OPTION };
+	g_autofree gchar *path = NULL;
+	const gchar *found;
+	guint way;
+
+	found = latin1_locale();
+	path = g_strconcat(ov->fx.tmpdir, "/caf\xe9.yaml", NULL);
+	overlay_write(ov, path, FORGEJO("hosts: [git.corp.example]"));
+	g_free(ov->second_path);
+	ov->second_path = g_strdup(path);
+	named.second = "";
+	named.url = "https://git.corp.example/api/v1/user/repos";
+	for (way = 0; way < N_OVERLAY_WAYS; way++) {
+		run.way = (OverlayWay)way;
+		/* ASCII has no such character either */
+		ov->fx.locale = "C";
+		server_run(ov, &run, TRUE, NULL);
+		server_check(ov, &named, "[dry-run]");
+		if (found == NULL)
+			continue;
+		ov->fx.locale = found;
+		server_run(ov, &run, TRUE, NULL);
+		server_check(ov, &named, "[dry-run]");
+	}
+	ov->fx.locale = NULL;
+	if (found == NULL)
+		g_test_skip("no Latin-1 locale; only C was tested");
 }
 
 /* Default, another file, default: the last one is loaded. */
@@ -7757,11 +8071,75 @@ add_file_tests(void)
 	}
 	g_test_add("/cli/config-file/again", OverlayFixture, &again_run,
 		server_setup, test_file_again, overlay_teardown);
+	g_test_add("/cli/config-file/parent", OverlayFixture, &again_run,
+		server_setup, test_file_parent, overlay_teardown);
+	g_test_add("/cli/config-file/latin1", OverlayFixture, &again_run,
+		server_setup, test_file_latin1, overlay_teardown);
 	g_test_add("/cli/config-file/again-later", OverlayFixture, &later_run,
 		server_setup, test_file_again_later, overlay_teardown);
 	g_test_add("/cli/config-file/default-hidden", OverlayFixture,
 		&hidden, server_setup, test_file_default_hidden,
 		overlay_teardown);
+}
+
+/* ── status takes the global options after the noun (VENTURE #993) ── */
+
+typedef struct {
+	const gchar *name;
+	const gchar *args[6];
+	gint status;
+	gboolean asks;		/* whether the forge gets requests */
+	const gchar *out;	/* a part of stdout, or NULL for none at all */
+	const gchar *err;	/* a part of stderr, or NULL */
+} StatusCase;
+
+static const StatusCase status_cases[] = {
+	{ "plain", { "status", NULL }, 0, TRUE, "Host:       git.fake.test", NULL },
+	{ "dry-run", { "status", "--dry-run", NULL }, 0, FALSE,
+	  "Open PRs:   (dry run)", "[dry-run] GET http://127.0.0.1:" },
+	{ "dry-run-before", { "--dry-run", "status", NULL }, 0, FALSE,
+	  "Open Issues: (dry run)", "[dry-run] GET http://127.0.0.1:" },
+	{ "forge", { "status", "--dry-run", "--forge", "github", NULL }, 0,
+	  FALSE, "Host:       github.com", "https://api.github.com/" },
+	{ "repo", { "status", "-R", "other/thing", NULL }, 0, TRUE,
+	  "Repository: other/thing", NULL },
+	{ "config", { "status", "--config", "/nonexistent/x.yaml", NULL }, 1,
+	  FALSE, NULL, "error: --config: failed to load config" },
+	{ "unknown-option", { "status", "--nope", NULL }, 1, FALSE, NULL,
+	  "Unknown option --nope" },
+	{ "argument", { "status", "extra", NULL }, 1, FALSE, NULL,
+	  "status takes no argument, but 'extra' was given" }
+};
+
+static void
+test_status(Fixture *fx, gconstpointer data)
+{
+	const StatusCase *c = data;
+
+	run_gitctl_without_token(fx, c->args);
+	g_assert_cmpint(fx->status, ==, c->status);
+	if ((fx->requests->len > 0) != c->asks)
+		g_error("requests:\n%s\n%s", fx->requests->str, fx->err);
+	if (c->out == NULL)
+		g_assert_cmpstr(fx->out, ==, "");
+	else if (strstr(fx->out, c->out) == NULL)
+		g_error("not in stdout: %s\n%s", c->out, fx->out);
+	if (c->err != NULL && strstr(fx->err, c->err) == NULL)
+		g_error("not in stderr: %s\n%s", c->err, fx->err);
+}
+
+static void
+add_status_tests(void)
+{
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(status_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/status/", status_cases[i].name, NULL);
+		g_test_add(path, Fixture, &status_cases[i],
+			fixture_setup_forgejo, test_status, fixture_teardown);
+	}
 }
 
 int
@@ -7776,6 +8154,7 @@ main(
 
 	add_credential_tests();
 	add_forgejo_env_tests();
+	add_status_tests();
 	g_test_add("/cli/api/get-prints-body", Fixture, NULL,
 		fixture_setup, test_api_get_prints_body, fixture_teardown);
 	g_test_add("/cli/api/body-before-method", Fixture, NULL,
@@ -7838,6 +8217,7 @@ main(
 	add_repo_list_tests();
 	add_redirect_tests();
 	add_close_tests();
+	add_proxy_tests();
 	add_visibility_tests();
 	add_secret_tests();
 	add_pw_tests();
