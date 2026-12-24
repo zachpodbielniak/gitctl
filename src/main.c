@@ -19,12 +19,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "gitctl-types.h"
 #include "gitctl-enums.h"
 #include "gitctl-error.h"
 #include "gitctl-version.h"
 #include "core/gitctl-app.h"
+#include "core/gitctl-output-private.h"
 #include "core/gitctl-config.h"
 #include "core/gitctl-config-private.h"
 #include "core/gitctl-context-resolver.h"
@@ -685,10 +687,55 @@ print_error_text(const gchar *text)
 	fflush(stderr);
 }
 
-int
-main(
-	int     argc,
-	char  **argv
+/*
+ * print_output_text:
+ * @text: what g_print() was given
+ *
+ * g_print() does not tell of an error, so the output goes through
+ * gctl_output_write(), which remembers it.  As for g_printerr(), the
+ * handler has to convert to the locale's charset.
+ */
+static void
+print_output_text(const gchar *text)
+{
+	g_autofree gchar *converted = NULL;
+	const gchar *shown;
+	const gchar *charset;
+
+	if (!g_get_console_charset(&charset))
+		converted = convert_for_console(text, charset);
+	shown = converted != NULL ? converted : text;
+	gctl_output_write(shown, strlen(shown));
+}
+
+/*
+ * finish_at_exit:
+ *
+ * For the ways out that do not return to main(): GOption ends the
+ * program itself after the help of a verb.
+ */
+static void
+finish_at_exit(void)
+{
+	gint status;
+
+	status = gctl_output_finish(0);
+	if (status != 0)
+		_exit(status);
+}
+
+/*
+ * run_command_line:
+ * @argc: the argument count of main()
+ * @argv: the arguments of main()
+ *
+ * Returns: the exit status, without regard to whether the output could be
+ *     written
+ */
+static gint
+run_command_line(
+	gint    argc,
+	gchar **argv
 ){
 	g_autoptr(GOptionContext) context = NULL;
 	g_autoptr(GError) error = NULL;
@@ -700,16 +747,6 @@ main(
 	gint i;
 	gint sub_argc;
 	gchar **sub_argv;
-
-	/*
-	 * Take the character set from the user's locale before any
-	 * option is parsed.  GOption converts string values from the
-	 * locale charset to UTF-8; left at the "C" locale that charset
-	 * is ASCII and every multibyte character (an em dash in a
-	 * comment body) fails with "Invalid byte sequence".
-	 */
-	setlocale(LC_ALL, "");
-	g_set_printerr_handler(print_error_text);
 
 	/*
 	 * Parse the global options written before the noun.  Strict POSIX
@@ -882,4 +919,31 @@ main(
 			return 128 + SIGINT;
 		return ret;
 	}
+}
+
+int
+main(
+	int     argc,
+	char  **argv
+){
+	/*
+	 * Take the character set from the user's locale before any
+	 * option is parsed.  GOption converts string values from the
+	 * locale charset to UTF-8; left at the "C" locale that charset
+	 * is ASCII and every multibyte character (an em dash in a
+	 * comment body) fails with "Invalid byte sequence".
+	 */
+	setlocale(LC_ALL, "");
+	g_set_printerr_handler(print_error_text);
+	g_set_print_handler(print_output_text);
+
+	/*
+	 * A reader that goes away must not end gitctl in the middle of its
+	 * requests.  libsoup's sockets set this too, but only once there is
+	 * one.  GLib gives the programs it starts the default back.
+	 */
+	signal(SIGPIPE, SIG_IGN);
+	atexit(finish_at_exit);
+
+	return gctl_output_finish(run_command_line(argc, argv));
 }

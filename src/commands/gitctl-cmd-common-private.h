@@ -39,6 +39,7 @@
 #include "core/gitctl-config.h"
 #include "core/gitctl-api-util.h"
 #include "core/gitctl-output-formatter.h"
+#include "core/gitctl-output-private.h"
 #include "boxed/gitctl-command-result.h"
 #include "boxed/gitctl-forge-context.h"
 #include "boxed/gitctl-resource.h"
@@ -699,55 +700,29 @@ gctl_cmd_expand_endpoint(
 	return result;
 }
 
-/**
- * gctl_cmd_setup_pager:
+/*
+ * gctl_cmd_load_commits:
+ * @app: the #GctlApp instance
+ * @limit: the most commits to read
+ * @branch: (nullable): the revision to start at, or %NULL for HEAD
+ * @error: return location for a #GError
  *
- * If stdout is a TTY, spawns the user's preferred pager (from the
- * $PAGER environment variable, defaulting to "less -FRSX") and
- * redirects our stdout into its stdin via dup2.  This mirrors the
- * approach used by git itself.
+ * Reads commits of the local repository with `git log`.  Each is a
+ * resource of kind %GCTL_RESOURCE_KIND_COMMIT.  For the table format its
+ * hash is short and its date relative ("2 days ago"); for the others the
+ * hash is complete and the date is ISO 8601.  In a dry run the command is
+ * printed and the list is empty.
  *
- * If stdout is not a TTY (e.g. piped to another process) or the
- * pager cannot be spawned, this function is a no-op.
+ * Returns: (transfer full) (nullable) (element-type GctlResource): the
+ *     commits, or %NULL on error
  */
-static inline void
-gctl_cmd_setup_pager(void)
-{
-	const gchar *pager;
-	gint pager_stdin;
-	GPid pager_pid;
-	gchar *pager_argv[4];
-	GError *err = NULL;
-
-	if (!isatty(STDOUT_FILENO))
-		return;
-
-	pager = g_getenv("PAGER");
-	if (pager == NULL || *pager == '\0')
-		pager = "less -FRSX";
-
-	pager_argv[0] = (gchar *)"/bin/sh";
-	pager_argv[1] = (gchar *)"-c";
-	pager_argv[2] = (gchar *)pager;
-	pager_argv[3] = NULL;
-
-	if (!g_spawn_async_with_pipes(
-	        NULL, pager_argv, NULL,
-	        G_SPAWN_DO_NOT_REAP_CHILD,
-	        NULL, NULL,
-	        &pager_pid,
-	        &pager_stdin, NULL, NULL,
-	        &err))
-	{
-		g_clear_error(&err);
-		return;
-	}
-
-	/* Redirect our stdout into the pager's stdin */
-	dup2(pager_stdin, STDOUT_FILENO);
-	close(pager_stdin);
-}
-
+GPtrArray *
+gctl_cmd_load_commits(
+	GctlApp      *app,
+	gint          limit,
+	const gchar  *branch,
+	GError      **error
+);
 
 static inline GctlCommandResult *
 gctl_cmd_api_call(
