@@ -1231,6 +1231,16 @@ static const PrCheckoutCase pr_checkout_cases[] = {
 	{ "same-name-other-host", NULL, "git@github.com:x/y.git",
 	  { "-n", "-f", "forgejo", "-R", "x/y", "pr", "checkout", "5", NULL },
 	  "'git@fake-ssh-alias:x/y.git' 'pull/5/head:pr-5'" },
+	/* --forge says that another server is meant */
+	{ "forge-other-host", NULL, "https://github.com/x/y.git",
+	  { "-n", "-f", "forgejo", "pr", "checkout", "5", NULL },
+	  "'https://git.fake.test/x/y.git' 'pull/5/head:pr-5'" },
+	{ "forge-same-host", NULL, ALIAS_REMOTE,
+	  { "-n", "-f", "forgejo", "pr", "checkout", "5", NULL },
+	  "'origin' 'pull/5/head:pr-5'" },
+	{ "forge-unlisted-host", NULL, "ssh://git@own.fake.test:2222/x/y.git",
+	  { "-n", "-f", "forgejo", "pr", "checkout", "5", NULL },
+	  "'origin' 'pull/5/head:pr-5'" },
 	{ "gitlab-nested", "gitlab", ALIAS_REMOTE,
 	  { "-n", "-R", "group/sub/repo", "pr", "checkout", "5", NULL },
 	  "'git@fake-ssh-alias:group/sub/repo.git' "
@@ -9047,6 +9057,12 @@ test_hunt(Fixture *fx, gconstpointer data)
 /* "origin" is gone and the checkout has another remote */
 #define OTHER_REMOTE "git remote rename origin fork"
 
+#define ONE_COMMIT "git -c user.name=t -c user.email=t@fake.test commit -q " \
+	"--allow-empty -m mine"
+#define ON_GITHUB "git remote set-url origin https://github.com/o/r.git"
+#define STATUS_LOG "GET /repos/o/r/pulls?state=open&limit=50\n" \
+	"GET /repos/o/r/issues?type=issues&state=open&limit=50\n"
+
 static const HuntCase hunt_cases[] = {
 	/* #1004: what would reach another object or server is not sent */
 	{ .name = "target/webhook-dots", FJ_, { "webhook", "delete", "--yes", "..",
@@ -9071,10 +9087,12 @@ static const HuntCase hunt_cases[] = {
 	  OTHER_REMOTE },
 	{ .name = "target/no-origin-forced", FJ_, { "-f", "forgejo", "-R", "a/b",
 	  "issue", "close", "5", NULL }, NO_REPLY,
+	  "GET /repos/a/b/issues/5\n"
 	  "PATCH /repos/a/b/issues/5 {\"state\":\"closed\"}\n", 0, NULL,
 	  NULL, OTHER_REMOTE },
 	{ .name = "target/remote-env-empty", FJ_, { "issue", "close", "5", NULL },
-	  NO_REPLY, "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0,
+	  NO_REPLY, "GET /repos/o/r/issues/5\n"
+	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0,
 	  NULL, NULL, NULL, { "GITCTL_REMOTE=", NULL } },
 	{ .name = "target/not-owned", FJ_, { "repo", "create", "new", NULL },
 	  NO_REPLY, NULL, 1, NULL, "git cannot read this repository", NULL,
@@ -9257,10 +9275,13 @@ static const HuntCase hunt_cases[] = {
 	  "GET /orgs/o/labels?limit=50&page=1\n"
 	  "POST /repos/o/r/issues {\"title\":\"T\",\"labels\":[3]}\n", 0 },
 	{ .name = "edit/issue-create-gh", GH_, { "issue", "create", "-t", "T", "-a", "me", "-l", "a,b", NULL },
-	  NO_REPLY,
+	  { "GET *", "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]" },
+	  "GET /repos/o/r/labels?per_page=50&page=1\n"
 	  "POST /repos/o/r/issues {\"title\":\"T\",\"assignees\":[\"me\"],\"labels\":[\"a\",\"b\"]}\n", 0 },
 	{ .name = "edit/issue-create-gl", GL_, { "issue", "create", "-t", "T", "-a", "me", "-l", "a,b", NULL },
-	  { "GET *", "[{\"id\":4}]" },
+	  { "*labels*", "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]",
+	    "GET *", "[{\"id\":4}]" },
+	  "GET /projects/o%2Fr/labels?per_page=50&page=1\n"
 	  "GET /users?username=me\n"
 	  "POST /projects/o%2Fr/issues {\"title\":\"T\",\"labels\":\"a,b\",\"assignee_ids\":[4]}\n", 0 },
 	{ .name = "edit/no-user", GL_, { "issue", "create", "-t", "T", "-a", "me", NULL },
@@ -9268,15 +9289,18 @@ static const HuntCase hunt_cases[] = {
 	  "GET /users?username=me\n", 1, NULL, "there is no user 'me'" },
 	{ .name = "edit/issue-labels", FJ_, { "issue", "edit", "5", "-l", "bug", NULL },
 	  { "GET *", "[{\"id\":7,\"name\":\"bug\"},{\"id\":9,\"name\":\"7\"}]" },
+	  "GET /repos/o/r/issues/5\n"
 	  "GET /repos/o/r/labels?limit=50&page=1\n"
 	  "PUT /repos/o/r/issues/5/labels {\"labels\":[7]}\n", 0 },
 	{ .name = "edit/issue-labels-title", GT_, { "issue", "edit", "5", "-l", "bug", "-t", "T", NULL },
 	  { "GET *", "[{\"id\":7,\"name\":\"bug\"},{\"id\":9,\"name\":\"7\"}]" },
+	  "GET /repos/o/r/issues/5\n"
 	  "GET /repos/o/r/labels?limit=50&page=1\n"
 	  "PATCH /repos/o/r/issues/5 {\"title\":\"T\"}\n"
 	  "PUT /repos/o/r/issues/5/labels {\"labels\":[7]}\n", 0 },
 	{ .name = "edit/issue-labels-fail", GT_, { "issue", "edit", "5", "-l", "bug", "-t", "T", NULL },
 	  { "GET *", "[{\"id\":7,\"name\":\"bug\"},{\"id\":9,\"name\":\"7\"}]", "PUT *", "403 {}" },
+	  "GET /repos/o/r/issues/5\n"
 	  "GET /repos/o/r/labels?limit=50&page=1\n"
 	  "PATCH /repos/o/r/issues/5 {\"title\":\"T\"}\n"
 	  "PUT /repos/o/r/issues/5/labels {\"labels\":[7]}\n", 1, NULL, "but not its labels" },
@@ -9285,7 +9309,9 @@ static const HuntCase hunt_cases[] = {
 	  "GET /repos/o/r/labels?limit=50&page=1\n"
 	  "PATCH /repos/o/r/pulls/5 {\"assignees\":[\"me\"],\"labels\":[7]}\n", 0 },
 	{ .name = "edit/pr-gh", GH_, { "pr", "edit", "5", "-l", "bug", NULL },
-	  NO_REPLY, "GET /repos/o/r/pulls/5\n"
+	  { "*labels*", "[{\"id\":1,\"name\":\"Bug\"}]" },
+	  "GET /repos/o/r/pulls/5\n"
+	  "GET /repos/o/r/labels?per_page=50&page=1\n"
 	  "PATCH /repos/o/r/issues/5 {\"labels\":[\"bug\"]}\n", 0 },
 	{ .name = "edit/pr-gh-title", GH_, { "pr", "edit", "5", "-t", "T", NULL },
 	  NO_REPLY,
@@ -9538,12 +9564,15 @@ static const HuntCase hunt_cases[] = {
 	  "GET /user/repos?limit=30\n", 0, "\na,,internal\n", NULL },
 	{ .name = "answer/write-html", FJ_, { "issue", "close", "5", NULL },
 	  { "PATCH *", "<html>Sign in" },
+	  "GET /repos/o/r/issues/5\n"
 	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 1, "", "the answer is not JSON" },
 	{ .name = "answer/write-empty", FJ_, { "issue", "close", "5", NULL },
 	  { "PATCH *", "" },
+	  "GET /repos/o/r/issues/5\n"
 	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0, NULL, NULL },
 	{ .name = "answer/empty-error", FJ_, { "issue", "close", "5", NULL },
 	  { "PATCH *", "502 " },
+	  "GET /repos/o/r/issues/5\n"
 	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 1, NULL, "error: HTTP 502 Bad Gateway" },
 	/* review of #1004 to #1012 */
 	{ .name = "review/url-login", GL_, { "mirror", "add", "--url",
@@ -9612,7 +9641,8 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "review/commit-path", FJ_, { "commit", "get", "nosuch*", NULL },
 	  NO_REPLY, NULL, 1, NULL, "error:" },
 	{ .name = "review/empty-env", FJ_, { "issue", "close", "5", NULL },
-	  NO_REPLY, "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0,
+	  NO_REPLY, "GET /repos/o/r/issues/5\n"
+	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0,
 	  NULL, NULL, NULL,
 	  { "GITCTL_FORGE=", "GITCTL_OUTPUT=", "GITCTL_REPO=", NULL } },
 	/* the v0.5.0 bug hunt */
@@ -9711,6 +9741,128 @@ static const HuntCase hunt_cases[] = {
 	  "\"https://git.fake.test/a/new.git\",\"remote_username\":\"a\","
 	  "\"interval\":\"8h0m0s\",\"sync_on_commit\":false}\n", 1, NULL,
 	  "the answer is not JSON" },
+	{ .name = "two/create-output", FJ_, { "-o", "json", "repo", "create",
+	  "acme/tools", NULL }, { "POST *",
+	  "201 {\"name\":\"tools\",\"full_name\":\"acme/tools\",\"empty\":true}" },
+	  "POST /orgs/acme/repos {\"name\":\"tools\"}\n", 0, "\"title\"" },
+	{ .name = "two/create-runners-token", GL_, { "repo", "create", "tools",
+	  NULL }, { "POST *", "201 {\"path_with_namespace\":\"me/tools\","
+	  "\"runners_token\":\"not-shown\"}" },
+	  "POST /projects {\"name\":\"tools\",\"path\":\"tools\"}\n", 0,
+	  "{\"path_with_namespace\":\"me/tools\"}" },
+	/* the hunt in 0.5.0 */
+	{ .name = "second/issue-is-pr", GH_, { "issue", "close", "5", NULL },
+	  { "GET *", "{\"number\":5,\"pull_request\":{\"url\":\"x\"}}" },
+	  "GET /repos/o/r/issues/5\n", 1, NULL, "5 is a pull request and not an "
+	  "issue; nothing was changed. Use 'gitctl pr close 5'" },
+	{ .name = "second/issue-edit-is-pr", FJ_, { "issue", "edit", "5", "-l",
+	  "bug", NULL }, { "GET *", "{\"number\":5,\"pull_request\":{}}" },
+	  "GET /repos/o/r/issues/5\n", 1, NULL, "Use 'gitctl pr edit 5'" },
+	{ .name = "second/issue-reopen", GT_, { "issue", "reopen", "5", NULL },
+	  { "GET *", "{\"number\":5,\"pull_request\":null}" },
+	  "GET /repos/o/r/issues/5\n"
+	  "PATCH /repos/o/r/issues/5 {\"state\":\"open\"}\n", 0 },
+	{ .name = "second/pr-is-issue", GT_, { "pr", "comment", "5", "-b", "x",
+	  NULL }, { "GET *", "{\"number\":5,\"pull_request\":null}" },
+	  "GET /repos/o/r/issues/5\n", 1, NULL, "5 is an issue and not a pull "
+	  "request; nothing was changed. Use 'gitctl issue comment 5'" },
+	{ .name = "second/pr-comment", GH_, { "pr", "comment", "5", "-b", "x",
+	  NULL }, { "GET *", "{\"number\":5,\"pull_request\":{}}" },
+	  "GET /repos/o/r/issues/5\n"
+	  "POST /repos/o/r/issues/5/comments {\"body\":\"x\"}\n", 0 },
+	{ .name = "second/kind-unknown", FJ_, { "issue", "comment", "5", "-b", "x",
+	  NULL }, { "GET *", "403 {}" },
+	  "GET /repos/o/r/issues/5\n"
+	  "POST /repos/o/r/issues/5/comments {\"body\":\"x\"}\n", 0 },
+	{ .name = "second/kind-gitlab", GL_, { "issue", "close", "5", NULL },
+	  NO_REPLY,
+	  "PUT /projects/o%2Fr/issues/5 {\"state_event\":\"close\"}\n", 0 },
+	{ .name = "second/no-label-gh", GH_, { "issue", "create", "-t", "T", "-l",
+	  "bug,bugg", NULL }, { "*page=1", "[{\"id\":1,\"name\":\"bug\"}]",
+	  "GET *", "[]" },
+	  "GET /repos/o/r/labels?per_page=50&page=1\n"
+	  "GET /repos/o/r/labels?per_page=50&page=2\n", 1, NULL,
+	  "there is no label 'bugg'; nothing was changed" },
+	{ .name = "second/no-label-gl", GL_, { "pr", "edit", "5", "-l", "bugg",
+	  NULL }, { "GET *", "[]" },
+	  "GET /projects/o%2Fr/labels?per_page=50&page=1\n", 1, NULL,
+	  "there is no label 'bugg'" },
+	{ .name = "second/label-next-page", GL_, { "issue", "edit", "5", "-l",
+	  "ui", NULL }, { "*page=1", "[{\"id\":1,\"name\":\"bug\"}]",
+	  "*page=2", "[{\"id\":2,\"name\":\"ui\"}]" },
+	  "GET /projects/o%2Fr/labels?per_page=50&page=1\n"
+	  "GET /projects/o%2Fr/labels?per_page=50&page=2\n"
+	  "PUT /projects/o%2Fr/issues/5 {\"labels\":\"ui\"}\n", 0 },
+	{ .name = "second/label-none-gh", GH_, { "issue", "edit", "5", "-l", "",
+	  NULL }, NO_REPLY, "GET /repos/o/r/issues/5\n"
+	  "PATCH /repos/o/r/issues/5 {\"labels\":[]}\n", 0 },
+	/* GitLab would read a 3 in these */
+	{ .name = "second/label-digit", GL_, { "label", "delete", "--yes",
+	  "3d printing", NULL }, { "*labels?*",
+	  "[{\"id\":3,\"name\":\"vital\"},{\"id\":8,\"name\":\"3d printing\"}]" },
+	  "GET /projects/o%2Fr/labels?per_page=50&page=1\n"
+	  "DELETE /projects/o%2Fr/labels/8\n", 0 },
+	{ .name = "second/label-plus", GL_, { "label", "delete", "--yes", "+3",
+	  NULL }, { "*page=1", "[{\"id\":3,\"name\":\"vital\"}]", "GET *", "[]" },
+	  "GET /projects/o%2Fr/labels?per_page=50&page=1\n"
+	  "GET /projects/o%2Fr/labels?per_page=50&page=2\n", 1, NULL,
+	  "there is no label '+3'" },
+	{ .name = "second/label-word", GL_, { "label", "delete", "--yes", "bug",
+	  NULL }, NO_REPLY, "DELETE /projects/o%2Fr/labels/bug\n", 0 },
+	{ .name = "second/color-gh", GH_, { "label", "create", "-n", "x", "-c",
+	  "#f0a", NULL }, NO_REPLY,
+	  "POST /repos/o/r/labels {\"name\":\"x\",\"color\":\"ff00aa\"}\n", 0 },
+	{ .name = "second/color-fj", FJ_, { "label", "create", "-n", "x", "-c",
+	  "f0a", NULL }, NO_REPLY,
+	  "POST /repos/o/r/labels {\"name\":\"x\",\"color\":\"#ff00aa\"}\n", 0 },
+	{ .name = "second/log-cancelled", GH_, { "ci", "log", "7", NULL },
+	  { "*page=1", "{\"total_count\":2,\"jobs\":[{\"id\":1,\"name\":\"a\","
+	    "\"conclusion\":\"success\"},{\"id\":2,\"name\":\"late\","
+	    "\"conclusion\":\"cancelled\"}]}",
+	    "*/1/logs", "one\n", "*/2/logs", "404 gone" },
+	  "GET /repos/o/r/actions/runs/7/jobs?per_page=100&page=1\n"
+	  "GET /repos/o/r/actions/jobs/1/logs\n"
+	  "GET /repos/o/r/actions/jobs/2/logs\n", 0, "==> a <==\none\n",
+	  "note: no log of the job 'late': it was cancelled" },
+	{ .name = "second/log-cancelled-has-one", GL_, { "ci", "log", "7", NULL },
+	  { "*page=1", "[{\"id\":2,\"name\":\"late\",\"status\":\"canceled\"}]",
+	    "*trace", "begun\n" },
+	  "GET /projects/o%2Fr/pipelines/7/jobs?per_page=100&page=1\n"
+	  "GET /projects/o%2Fr/jobs/2/trace\n", 0, "begun\n" },
+	{ .name = "second/log-cancelled-error", GL_, { "ci", "log", "7", NULL },
+	  { "*page=1", "[{\"id\":2,\"name\":\"late\",\"status\":\"canceled\"}]",
+	    "*trace", "403 refused" },
+	  "GET /projects/o%2Fr/pipelines/7/jobs?per_page=100&page=1\n"
+	  "GET /projects/o%2Fr/jobs/2/trace\n", 1, NULL, "refused" },
+	{ .name = "second/log-job-dots", GL_, { "ci", "log", "--job", "..",
+	  NULL }, NO_REPLY, NULL, 1, "", "'..' is not" },
+	{ .name = "second/log-job-missing", GL_, { "ci", "log", "--job", "5",
+	  NULL }, { "GET *", "404 gone" }, "GET /projects/o%2Fr/jobs/5/trace\n",
+	  1, "", "error: gone" },
+	{ .name = "second/commit-note", FJ_, { "-R", "a/b", "commit", "list",
+	  NULL }, NO_REPLY, NULL, 0, "mine", "--repo and GITCTL_REPO have no "
+	  "effect", ONE_COMMIT },
+	{ .name = "second/commit-limit", FJ_, { "commit", "list", "--limit", "-1",
+	  NULL }, NO_REPLY, NULL, 1, "", "--limit must be 1 or more",
+	  ONE_COMMIT },
+	{ .name = "second/commit-limit-0", FJ_, { "commit", "list", "--limit",
+	  "0", NULL }, NO_REPLY, NULL, 1, "", "--limit must be 1 or more",
+	  ONE_COMMIT },
+	/* the remote is o/r on another server */
+	{ .name = "second/status-other-host", FJ_, { "-f", "forgejo", "-R", "o/r",
+	  "-o", "json", "status", NULL }, { "GET *", "[]" }, STATUS_LOG, 0,
+	  "\"recent_commits\" : null", NULL, ONE_COMMIT " && " ON_GITHUB },
+	{ .name = "second/status-other-host-no-repo", FJ_, { "-f", "forgejo",
+	  "-o", "json", "status", NULL }, { "GET *", "[]" }, STATUS_LOG, 0,
+	  "\"recent_commits\" : null", NULL, ONE_COMMIT " && " ON_GITHUB },
+	{ .name = "second/status-same", FJ_, { "-R", "O/R", "-o", "json",
+	  "status", NULL }, { "GET *", "[]" },
+	  "GET /repos/O/R/pulls?state=open&limit=50\n"
+	  "GET /repos/O/R/issues?type=issues&state=open&limit=50\n", 0, "mine",
+	  NULL, ONE_COMMIT },
+	{ .name = "second/checkout-no-repo", FJ_, { "-f", "forgejo", "-n", "pr",
+	  "checkout", "5", NULL }, NO_REPLY, NULL, 1, "", "no repository given",
+	  OTHER_REMOTE },
 	/* #1012: signals and long runs of git */
 	{ .name = "signal/int", FJ_, { "repo", "create", "new", "--mirror-to",
 	  "https://git.fake.test/a/new.git", NULL }, NO_REPLY,

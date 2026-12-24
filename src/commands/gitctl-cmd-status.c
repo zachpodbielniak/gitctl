@@ -80,29 +80,6 @@ count_open_resources(
 	return resources != NULL ? (gint)resources->len : -1;
 }
 
-/*
- * is_checkout:
- * @context: the context, whose repository is one from --repo
- *
- * Returns: whether that is the repository of the checkout's remote
- */
-static gboolean
-is_checkout(GctlForgeContext *context)
-{
-	g_autofree gchar *host = NULL;
-	g_autofree gchar *owner = NULL;
-	g_autofree gchar *repo = NULL;
-	const gchar *url;
-
-	url = gctl_forge_context_get_remote_url(context);
-	return url != NULL &&
-	       gctl_cmd_parse_mirror_url(url, &host, &owner, &repo) &&
-	       g_ascii_strcasecmp(owner,
-	           gctl_forge_context_get_owner(context)) == 0 &&
-	       g_ascii_strcasecmp(repo,
-	           gctl_forge_context_get_repo_name(context)) == 0;
-}
-
 /* ── Output ──────────────────────────────────────────────────────────── */
 
 /*
@@ -503,9 +480,13 @@ gctl_cmd_status(
 		g_print("─────────────────────────────────────\n");
 	}
 
-	/* git has the commits of the checkout only */
-	if (!gctl_context_resolver_get_forced_repo(resolver, NULL, NULL) ||
-	    is_checkout(context))
+	/*
+	 * git has the commits of the checkout only.  One without a remote is
+	 * no other repository, unless --repo names it.
+	 */
+	if (gctl_cmd_remote_is_context_repo(config, context) ||
+	    (gctl_forge_context_get_remote_url(context) == NULL &&
+	     !gctl_context_resolver_get_forced_repo(resolver, NULL, NULL)))
 		commits = gctl_cmd_load_commits(app, RECENT_COMMITS, NULL,
 		                                NULL);
 	report.commits = commits;

@@ -1844,9 +1844,9 @@ gctl_cmd_remote_is_context_repo(
  * @context: forge context
  *
  * What `git fetch` must read a pull request from: the configured
- * remote (--remote), unless -R names another repository, whose own URL
- * is used then.  A pull request number means nothing in any other
- * repository (VENTURE #942).
+ * remote (--remote), unless -R names another repository or --forge
+ * another server, whose own URL is used then.  A pull request number
+ * means nothing in any other repository (VENTURE #942).
  *
  * Returns: (transfer full) (nullable): a remote name or URL, or %NULL
  *     when the forge has no known host
@@ -1860,9 +1860,7 @@ checkout_fetch_source(
 	const gchar *host;
 
 	config = gctl_app_get_config(app);
-	if (!gctl_context_resolver_get_forced_repo(
-	        gctl_app_get_resolver(app), NULL, NULL) ||
-	    gctl_cmd_remote_is_context_repo(config, context))
+	if (gctl_cmd_remote_is_context_repo(config, context))
 		return g_strdup(gctl_config_get_default_remote(config));
 
 	host = gctl_forge_context_get_host(context);
@@ -2057,9 +2055,14 @@ handle_local_verb(
 		g_autofree gchar *source = NULL;
 		const gchar *fetch[5];
 		const gchar *checkout[4];
+		g_autoptr(GError) error = NULL;
 
 		if (id == NULL) {
 			g_printerr("error: checkout requires a pull request number\n");
+			return 1;
+		}
+		if (!gctl_cmd_check_target(context, kind, verb, NULL, &error)) {
+			g_printerr("error: %s\n", error->message);
 			return 1;
 		}
 

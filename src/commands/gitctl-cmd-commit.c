@@ -200,6 +200,14 @@ cmd_commit_list(
 		return 1;
 	}
 
+	note_repo(app);
+	/* git takes a negative number for no limit */
+	if (limit < 1)
+	{
+		g_printerr("error: --limit must be 1 or more\n");
+		return 1;
+	}
+
 	if (use_pager)
 		gctl_output_use_pager();
 
