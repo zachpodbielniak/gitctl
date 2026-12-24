@@ -136,6 +136,28 @@ object_member(
 }
 
 /*
+ * is_same_in_any_case:
+ * @wanted: a label name from the command line
+ * @found: one from the forge
+ *
+ * Returns: %TRUE if both are the same but for upper and lower case
+ */
+static gboolean
+is_same_in_any_case(
+	const gchar *wanted,
+	const gchar *found
+){
+	g_autofree gchar *a = NULL;
+	g_autofree gchar *b = NULL;
+
+	if (!g_utf8_validate(wanted, -1, NULL))
+		return FALSE;
+	a = g_utf8_casefold(wanted, -1);
+	b = g_utf8_casefold(found, -1);
+	return strcmp(a, b) == 0;
+}
+
+/*
  * find_labels:
  * @forge_type: the forge; GitHub's labels are the same in any case
  * @list: a page of labels
@@ -171,7 +193,7 @@ find_labels(
 			found = json_node_get_string(name);
 			if (ids[n] == 0 && (strcmp(names[n], found) == 0 ||
 			    (forge_type == GCTL_FORGE_TYPE_GITHUB &&
-			     g_ascii_strcasecmp(names[n], found) == 0)))
+			     is_same_in_any_case(names[n], found))))
 				ids[n] = json_node_get_int(id);
 		}
 	}

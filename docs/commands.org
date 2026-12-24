@@ -150,7 +150,7 @@ A change (=create=, =edit=, =close= and so on) that is answered with anything bu
 
 What such a verb prints depends on whether =--output= or =GITCTL_OUTPUT= is given; the =output= of a configuration file does not count here:
 
-- *Given*, also as =table=: the answer is printed as =get= prints that resource, with the same fields on every forge: =gitctl -o json issue create --title Bug=. =json= is a list with one entry, as for =get=. An answer that is no such resource, because it is empty or only a message, prints nothing. So does the answer to a comment or a review; a note on stderr says that there was one.
+- *Given*, also as =table=: the answer is printed as =get= prints that resource, with the same fields on every forge: =gitctl -o json issue create --title Bug=. =json= is a list with one entry, as for =get=, and with one for each =--url= of =mirror add=. An answer that is no such resource, because it is empty or only a message, prints nothing. So does the answer to a comment or a review; a note on stderr says that there was one.
 - *Not given*: the answer as the forge sent it, which is JSON with the names of that forge. Only the =runners_token= of a GitLab project is left out, because it is a secret. =gitctl api= leaves nothing out.
 
 If the output cannot be written, for example because the disk is full, gitctl says so on stderr and exits with status 1. The command itself may have been done by then. A reader that stops early, as in =gitctl pr list | head -1=, is no error.

@@ -9087,6 +9087,15 @@ test_hunt(Fixture *fx, gconstpointer data)
 #define STATUS_LOG "GET /repos/o/r/pulls?state=open&limit=50\n" \
 	"GET /repos/o/r/issues?type=issues&state=open&limit=50\n"
 
+#define LABELS_LOG "GET /repos/o/r/issues/5\n" \
+	"GET /repos/o/r/labels?limit=50&page=1\n" \
+	"PUT /repos/o/r/issues/5/labels {\"labels\":[1]}\n" \
+	"GET /repos/o/r/issues/5\n"
+#define MIRROR_SENT(name) \
+	"POST /repos/o/r/push_mirrors {\"remote_address\":" \
+	"\"https://git.fake.test/a/" name "\",\"remote_username\":\"a\"," \
+	"\"interval\":\"8h0m0s\",\"sync_on_commit\":false}\n"
+
 static const HuntCase hunt_cases[] = {
 	/* #1004: what would reach another object or server is not sent */
 	{ .name = "target/webhook-dots", FJ_, { "webhook", "delete", "--yes", "..",
@@ -9804,6 +9813,48 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "three/back-blank", GL_, { "repo", "migrate",
 	  "https://git.fake.test/a/old", "--to", "gitlab", "--mirror-back",
 	  NULL }, NO_REPLY, NULL, 1, NULL, "of the source" },
+	{ .name = "three/migrate-empty", FJ_, { "repo", "migrate",
+	  "https://git.fake.test/s/new", "--to", "forgejo", "--owner", "me",
+	  "--public", "--mirror-to", "https://git.fake.test/a/old", NULL },
+	  { "POST */migrate",
+	    "201 {\"full_name\":\"me/new\",\"private\":false,\"empty\":true}",
+	    "POST /orgs/a/repos", "409 {}",
+	    "GET */me/new", "{\"full_name\":\"me/new\",\"empty\":true}" },
+	  "POST /repos/migrate {\"clone_addr\":\"https://git.fake.test/s/new\","
+	  "\"repo_name\":\"new\",\"repo_owner\":\"me\",\"service\":\"forgejo\","
+	  "\"private\":false,\"mirror\":false,\"lfs\":false,\"wiki\":false,"
+	  "\"issues\":false,\"pull_requests\":false,\"milestones\":false,"
+	  "\"labels\":false,\"releases\":false}\n"
+	  "POST /orgs/a/repos {\"name\":\"old\"}\n"
+	  "GET /repos/me/new\n", 1, NULL, "would delete its branches and tags" },
+	{ .name = "three/labels-output", FJ_, { "-o", "csv", "issue", "edit",
+	  "5", "--label", "bug", NULL },
+	  { "GET */issues/5", "{\"number\":5,\"title\":\"the issue\"}",
+	    "GET */labels?*", "[{\"id\":1,\"name\":\"bug\"}]",
+	    "PUT *", "[{\"id\":1,\"name\":\"bug\"}]", "GET *", "[]" },
+	  LABELS_LOG, 0, "5,the issue" },
+	{ .name = "three/two-mirrors", FJ_, { "-o", "csv", "mirror", "add",
+	  "--no-create-repo", "--url", "https://git.fake.test/a/one", "--url",
+	  "https://git.fake.test/a/two", NULL },
+	  { "POST *", "201 {\"remote_name\":\"m\",\"remote_address\":"
+	    "\"https://git.fake.test/a/x\"}" },
+	  MIRROR_SENT("one") MIRROR_SENT("two"), 0,
+	  "m,https://git.fake.test/a/x,push,,(all)\nm,https" },
+	{ .name = "three/label-case", GH_, { "issue", "create", "-t", "T", "-l",
+	  "\303\274n", NULL }, { "GET *", "[{\"id\":1,\"name\":\"\303\234N\"}]" },
+	  "GET /repos/o/r/labels?per_page=50&page=1\n"
+	  "POST /repos/o/r/issues {\"title\":\"T\",\"labels\":"
+	  "[\"\303\274n\"]}\n", 0 },
+	{ .name = "three/hook-parts", GT_, { "webhook", "create", "--url",
+	  "https://x.test/", "--events", "pull_request_review", NULL },
+	  { "POST *", "{\"id\":1,\"events\":[\"pull_request_review_approved\"]}" },
+	  "POST /repos/o/r/hooks {\"type\":\"gitea\",\"active\":true,"
+	  "\"events\":[\"pull_request_review\"],\"config\":{\"url\":"
+	  "\"https://x.test/\",\"content_type\":\"json\"}}\n", 0, "{" },
+	{ .name = "three/config-utf8", FJ_, { "-o", "json", "config", "get",
+	  "default.branch", NULL }, NO_REPLY, NULL, 0,
+	  "m\303\244in", NULL, "sed -i '1i default_branch: m\303\244in' "
+	  "../xdg/gitctl/config.yaml", { "LC_ALL=C", NULL } },
 	/* the hunt in 0.5.0 */
 	{ .name = "second/issue-is-pr", GH_, { "issue", "close", "5", NULL },
 	  { "GET *", "{\"number\":5,\"pull_request\":{\"url\":\"x\"}}" },

@@ -855,6 +855,29 @@ void
 gctl_cmd_set_output_chosen(void);
 
 /*
+ * gctl_cmd_collect_change_answers:
+ *
+ * With an --output, gctl_cmd_print_change_answer() keeps the resources from
+ * here on for gctl_cmd_print_collected_answers(), so that the answers to
+ * several requests are one list.
+ */
+void
+gctl_cmd_collect_change_answers(void);
+
+/*
+ * gctl_cmd_print_collected_answers:
+ * @app: the #GctlApp instance
+ * @kind: the kind of what was changed
+ *
+ * Prints what gctl_cmd_collect_change_answers() has kept, if anything.
+ */
+void
+gctl_cmd_print_collected_answers(
+	GctlApp          *app,
+	GctlResourceKind  kind
+);
+
+/*
  * gctl_cmd_print_change_answer:
  * @app: the #GctlApp instance
  * @forge: the forge module

@@ -318,7 +318,10 @@ print_settings(
 	}
 	if (format == GCTL_OUTPUT_FORMAT_JSON)
 		g_string_append(out, "}\n");
+	/* data is UTF-8 in every locale */
+	gctl_output_set_data(format != GCTL_OUTPUT_FORMAT_TABLE);
 	g_print("%s", out->str);
+	gctl_output_set_data(FALSE);
 }
 
 /* ── config list ─────────────────────────────────────────────────────── */

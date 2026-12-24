@@ -434,6 +434,7 @@ cmd_mirror_add(
 	 * A destination that is refused does not stop the ones after it.
 	 */
 	ret = 0;
+	gctl_cmd_collect_change_answers();
 	for (url_idx = 0; mirror_urls[url_idx] != NULL; url_idx++)
 	{
 		const gchar *cur_url;
@@ -509,6 +510,7 @@ cmd_mirror_add(
 	}
 
 out:
+	gctl_cmd_print_collected_answers(app, GCTL_RESOURCE_KIND_MIRROR);
 	g_strfreev(mirror_urls);
 	g_strfreev(opt_branches);
 	g_free(direction);

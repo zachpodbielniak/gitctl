@@ -2382,6 +2382,31 @@ gctl_cmd_check_change_answer(const GctlCommandResult *result)
 }
 
 /*
+ * is_same_event:
+ * @taken: (nullable): an event of the forge's answer
+ * @wanted: an event that was asked for
+ *
+ * A forge can make several events of one, or name a part by the whole:
+ * pull_request_review becomes pull_request_review_approved and more.
+ *
+ * Returns: %TRUE if one name is the other, or its beginning up to a '_'
+ */
+static gboolean
+is_same_event(
+	const gchar *taken,
+	const gchar *wanted
+){
+	gsize n;
+
+	if (taken == NULL || *taken == '\0')
+		return FALSE;
+	n = MIN(strlen(taken), strlen(wanted));
+	return strncmp(taken, wanted, n) == 0 &&
+	       (taken[n] == '\0' || taken[n] == '_') &&
+	       (wanted[n] == '\0' || wanted[n] == '_');
+}
+
+/*
  * check_hook_events:
  * @forge_type: the forge
  * @params: the parameters of the request, with its events
@@ -2444,8 +2469,8 @@ check_hook_events(
 
 			node = json_array_get_element(taken, j);
 			found = JSON_NODE_HOLDS_VALUE(node) &&
-				g_strcmp0(json_node_get_string(node),
-				          wanted[i]) == 0;
+				is_same_event(json_node_get_string(node),
+				              wanted[i]);
 		}
 		if (found)
 			continue;
@@ -2463,6 +2488,21 @@ void
 gctl_cmd_set_output_chosen(void)
 {
 	output_chosen = TRUE;
+}
+
+/*
+ * answer_is_list:
+ * @result: the answer to a request
+ *
+ * Returns: %TRUE if it is a JSON array
+ */
+static gboolean
+answer_is_list(const GctlCommandResult *result)
+{
+	const gchar *text;
+
+	text = gctl_command_result_get_stdout(result);
+	return text != NULL && text[strspn(text, " \t\r\n")] == '[';
 }
 
 /*
@@ -2486,6 +2526,30 @@ is_of_kind(
 	       json_object_has_member(obj, "iid");
 }
 
+/* The answers to print together, or %NULL to print each at once */
+static GPtrArray *collected = NULL;
+
+void
+gctl_cmd_collect_change_answers(void)
+{
+	if (output_chosen && collected == NULL)
+		collected = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)gctl_resource_free);
+}
+
+void
+gctl_cmd_print_collected_answers(
+	GctlApp          *app,
+	GctlResourceKind  kind
+){
+	g_autoptr(GPtrArray) resources = NULL;
+
+	resources = (GPtrArray *)g_steal_pointer(&collected);
+	if (resources != NULL && resources->len > 0)
+		gctl_output_formatter_print_list(gctl_app_get_formatter(app),
+		                                 kind, resources);
+}
+
 /*
  * print_as_chosen:
  * @app: the #GctlApp instance
@@ -2504,13 +2568,20 @@ print_as_chosen(
 	const gchar      *text,
 	JsonNode         *root
 ){
-	static gboolean printed = FALSE;
-	GctlOutputFormatter *formatter;
 	g_autoptr(GPtrArray) resources = NULL;
 
 	if (root != NULL && JSON_NODE_HOLDS_ARRAY(root)) {
-		resources = gctl_forge_parse_list_output(forge, kind, text,
-		                                         NULL);
+		JsonArray *list;
+		JsonNode *first;
+
+		/* a list of labels or reviewers is no list of issues */
+		list = json_node_get_array(root);
+		first = json_array_get_length(list) > 0
+			? json_array_get_element(list, 0) : NULL;
+		if (first != NULL && JSON_NODE_HOLDS_OBJECT(first) &&
+		    is_of_kind(json_node_get_object(first), kind))
+			resources = gctl_forge_parse_list_output(forge, kind,
+				text, NULL);
 	} else if (root != NULL && JSON_NODE_HOLDS_OBJECT(root)) {
 		JsonObject *obj;
 		GctlResource *resource;
@@ -2532,13 +2603,13 @@ print_as_chosen(
 	if (resources == NULL || resources->len == 0)
 		return;
 
-	/* `mirror add` with two URLs has two answers */
-	formatter = gctl_app_get_formatter(app);
-	if (printed && gctl_app_get_output_format(app) ==
-	               GCTL_OUTPUT_FORMAT_YAML)
-		g_print("---\n");
-	gctl_output_formatter_print_list(formatter, kind, resources);
-	printed = TRUE;
+	if (collected != NULL) {
+		g_ptr_array_extend_and_steal(collected,
+			(GPtrArray *)g_steal_pointer(&resources));
+		return;
+	}
+	gctl_output_formatter_print_list(gctl_app_get_formatter(app), kind,
+	                                 resources);
 }
 
 void
@@ -2714,6 +2785,21 @@ gctl_cmd_execute_verb(
 		    !check_hook_events(
 		        gctl_forge_get_forge_type(forge), params, result))
 			return 1;
+		/*
+		 * Forgejo and Gitea answer a change of only the labels with
+		 * the labels.  The issue has to be read for --output.
+		 */
+		if (output_chosen && kind == GCTL_RESOURCE_KIND_ISSUE &&
+		    verb == GCTL_VERB_EDIT && answer_is_list(result)) {
+			g_clear_pointer(&result, gctl_command_result_free);
+			result = gctl_cmd_send_verb(app, forge, context, kind,
+			                            GCTL_VERB_GET, params);
+			if (result == NULL) {
+				g_printerr("note: the labels WERE changed, but "
+				           "the issue could not be read\n");
+				return 1;
+			}
+		}
 		gctl_cmd_print_change_answer(app, forge, kind, result);
 	}
 
