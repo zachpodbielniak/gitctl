@@ -49,7 +49,14 @@ gctl_url_for_message(const gchar *url)
 	scheme_end = find_scheme_end(url);
 	rest = (scheme_end != NULL) ? scheme_end : url;
 	at = strrchr(rest, '@');
-	/* the '@' of a password comes first: it may have a '?' or '#' */
+	/*
+	 * A '?' or '#' before the last '@' is either a part of a password,
+	 * or it starts a query or fragment that has an '@' in it.  Nobody
+	 * can tell which part is the secret then.
+	 */
+	if (at != NULL && strcspn(rest, "?#") < (gsize)(at - rest))
+		return g_strdup_printf("%.*s***",
+			scheme_end != NULL ? (int)(scheme_end - url) : 0, url);
 	if (at != NULL)
 		rest = at + 1;
 
@@ -122,8 +129,9 @@ gctl_arg_for_message(const gchar *arg)
 	if (at != NULL && at - start == 3 && strncmp(start, "git", 3) == 0)
 		at = NULL;
 
+	/* all of it: a '?' before the '@' must be seen */
 	if (at != NULL)
-		return gctl_url_for_message(at + 1);
+		return gctl_url_for_message(arg);
 
 	query = strchr(arg, '?');
 	if (query != NULL && strchr(query, '=') != NULL)
@@ -197,6 +205,7 @@ gctl_text_for_message(
 	GString *out;
 	const gchar *word_end;
 	const gchar *last_at;
+	const gchar *mark;
 	const gchar *p;
 
 	if (text == NULL)
@@ -205,6 +214,7 @@ gctl_text_for_message(
 	out = g_string_sized_new(strlen(text));
 	word_end = NULL;
 	last_at = NULL;
+	mark = NULL;
 	for (p = text; *p != '\0'; ) {
 		const gchar *colon;
 		gsize sep;
@@ -225,15 +235,31 @@ gctl_text_for_message(
 
 		/* the word that @p is in, if it is not the one before */
 		if (word_end == NULL || p > word_end) {
+			const gchar *seen;
+
+			/* @mark: the last '?' or '#' before @last_at */
 			last_at = NULL;
+			mark = NULL;
+			seen = NULL;
 			for (word_end = p; *word_end != '\0' &&
 			     strchr(" \t\r\n\"", *word_end) == NULL; word_end++) {
-				if (*word_end == '@')
+				if (*word_end == '@') {
 					last_at = word_end;
+					mark = seen;
+				} else if (*word_end == '?' || *word_end == '#') {
+					seen = word_end;
+				}
 			}
 		}
-		if (last_at != NULL && last_at >= p)
+		if (last_at != NULL && last_at >= p) {
+			/* as in gctl_url_for_message(): all of it goes */
+			if (mark != NULL && mark >= p) {
+				g_string_append(out, "***");
+				p = word_end;
+				continue;
+			}
 			p = last_at + 1;
+		}
 		if (!hide_query)
 			continue;
 
@@ -328,7 +354,10 @@ gctl_name_is_secret(const gchar *name)
 {
 	static const gchar *words[] = {
 		"secret", "token", "password", "passwd", "passphrase",
-		"credential", "private_key", "api_key", "apikey"
+		"credential", "private_key", "api_key", "apikey",
+		"authorization",
+		/* where a token is often given instead of a password */
+		"auth_username"
 	};
 	g_autofree gchar *lower = NULL;
 	guint i;
@@ -544,15 +573,44 @@ append_path(
 	}
 }
 
+/*
+ * find_colon:
+ * @text: a part of a URL, still encoded
+ * @len: its length
+ *
+ * One before a '/' is that of a scheme, and does not count.
+ *
+ * Returns: (nullable): the first ':' in @text, encoded or not
+ */
+static const gchar *
+find_colon(
+	const gchar *text,
+	gsize        len
+){
+	gsize i;
+
+	for (i = 0; i < len; i++) {
+		if (text[i] == ':' && (i + 1 == len || text[i + 1] != '/'))
+			return text + i;
+		if (i + 2 < len && g_ascii_strncasecmp(text + i, "%3a", 3) == 0)
+			return text + i;
+	}
+	return NULL;
+}
+
 gchar *
 gctl_request_url_for_message(const gchar *url)
 {
 	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *decoded = NULL;
 	g_autofree gchar *target = NULL;
+	g_autofree gchar *sent = NULL;
 	const gchar *rest;
 	const gchar *at;
 	const gchar *inner;
+	const gchar *fragment;
+	const gchar *start;
+	const gchar *ends;
 	GString *out;
 	gsize authority;
 
@@ -593,24 +651,51 @@ gctl_request_url_for_message(const gchar *url)
 	at = find_path_user_info(decoded);
 	if (at != NULL) {
 		g_autofree gchar *shown = NULL;
-		const gchar *start;
 
 		/* up to the part of the path that has the first ':' */
 		start = strchr(decoded, ':');
 		while (start > decoded && start[-1] != '/')
 			start--;
 		target = g_strndup(decoded, (gsize)(start - decoded));
-		shown = gctl_url_for_message(at + 1);
+		/* from @start: a '?' before the '@' must be seen */
+		shown = gctl_url_for_message(start);
 		g_string_append_uri_escaped(out, target, SHOWN_CHARS, TRUE);
 		g_string_append_uri_escaped(out, shown, SHOWN_CHARS, TRUE);
 		return g_string_free(out, FALSE);
 	}
 
+	/*
+	 * The '#' may be a part of a password: the '@' of the user info is
+	 * behind it then, and a ':' before it (VENTURE #987).  Only the text
+	 * before the part with that ':' is certain to be none of it.
+	 */
+	fragment = strchr(rest, '#');
+	if (fragment != NULL) {
+		g_autofree gchar *hidden = NULL;
+
+		hidden = decode_part(fragment, strlen(fragment));
+		at = strchr(hidden, '@');
+		start = find_colon(rest, (gsize)(fragment - rest));
+		if (at != NULL && start != NULL) {
+			/* a query value goes as a whole: it may be a URL */
+			ends = memchr(rest, '?', (gsize)(start - rest)) != NULL
+				? "?&;=" : "/";
+			while (start > rest && strchr(ends, start[-1]) == NULL)
+				start--;
+			target = g_strndup(rest, (gsize)(start - rest));
+			append_path(out, target, strcspn(target, "?"));
+			append_query(out, target + strcspn(target, "?"));
+			g_string_append(out, "***");
+			return g_string_free(out, FALSE);
+		}
+	}
+
 	/* the fragment is never sent */
 	target = g_strndup(rest, strcspn(rest, "#"));
-	if ((inner != NULL || has_http_value(decoded)) &&
+	sent = decode_part(target, strlen(target));
+	if ((strstr(sent, "://") != NULL || has_http_value(sent)) &&
 	    strrchr(rest, '@') > rest + strlen(target)) {
-		/* that '#' is a part of a password */
+		/* that '#' is a part of the password of a URL before it */
 		g_free(target);
 		target = g_strdup(rest);
 	}

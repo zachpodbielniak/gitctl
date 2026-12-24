@@ -566,11 +566,16 @@ gitlab_forge_build_request(
 
 				/* group/sub is one path segment: group%2Fsub */
 				group = gctl_api_percent_encode(owner);
-				g_string_append_printf(path, "/groups/%s/projects", group);
+				/* an account is no group */
+				g_string_append_printf(path, "/%s/%s/projects",
+					g_strcmp0(gctl_api_param(params, "is_user"),
+						"true") == 0 ? "users" : "groups",
+					group);
 			}
 			else
 				g_string_append(path, "/projects");
 			gctl_api_append_query(path, "per_page", gctl_api_param(params, "limit"));
+			gctl_api_append_query(path, "page", gctl_api_param(params, "page"));
 			request = req(context, "GET", path->str, params, NULL);
 			g_string_free(path, TRUE);
 			return request;

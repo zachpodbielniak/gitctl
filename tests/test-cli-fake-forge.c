@@ -10,6 +10,7 @@
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
+#include <locale.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -134,6 +135,7 @@ handle(
 	} else if (g_strcmp0(method, "POST") == 0 &&
 	           fx->create_reply != NULL &&
 	           (g_strcmp0(path, "/api/v1/user/repos") == 0 ||
+	            g_strcmp0(path, "/api/v1/repos/migrate") == 0 ||
 	            g_strcmp0(path, "/api/v1/orgs/acme/repos") == 0 ||
 	            g_strcmp0(path, "/api/v1/orgs/src/repos") == 0 ||
 	            g_strcmp0(path, "/api/v1/projects") == 0)) {
@@ -1671,6 +1673,38 @@ static const NamespaceCase gitlab_create_cases[] = {
 	    "/api/v1/projects\n", NULL }, 0 }
 };
 
+/* the owner of a mirror's destination (VENTURE #969) */
+#define DST_URL "https://127.0.0.1/dst/copy.git"
+#define ADD_MIRROR { "-R", "acme/tools", "mirror", "add", "--private", "--url", DST_URL, NULL }
+#define TO_DST "POST /api/v1/repos/acme/tools/push_mirrors\n"
+
+static const NamespaceCase mirror_owner_cases[] = {
+	{ "user", NULL, "dst", "{\"full_name\":\"dst/copy\"}", NULL, NULL,
+	  ADD_MIRROR, "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL }, { NULL }, 0 },
+	/* another name on each forge */
+	{ "one-of-several", NULL, "me, Dst", "{\"full_name\":\"dst/copy\"}",
+	  NULL, NULL, ADD_MIRROR, "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL }, { NULL }, 0 },
+	{ "organization", NULL, "me", "{\"full_name\":\"dst/copy\"}", NULL,
+	  NULL, ADD_MIRROR, "POST /api/v1/orgs/dst/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL },
+	  { "note: 'dst' was taken as an organization. If it is your own "
+	    "account, add it to GITCTL_USER.\n", NULL }, 0 },
+	/* the token is another account's */
+	{ "not-that-user", NULL, "dst", "{\"full_name\":\"bot/copy\"}",
+	  NULL, NULL, ADD_MIRROR, "POST /api/v1/user/repos\n", { NULL },
+	  { "error: GITCTL_USER has dst, but the token for 127.0.0.1 is of "
+	    "another account", NULL }, 1 },
+	{ "gitlab-user", "gitlab", "dst",
+	  "{\"path_with_namespace\":\"dst/copy\"}",
+	  "{\"id\":7,\"full_path\":\"dst\"}", NULL,
+	  ADD_MIRROR, "GET /api/v1/namespaces/dst\nPOST /api/v1/projects\n"
+	  "PUT /api/v1/projects/dst/copy\n"
+	  "POST /api/v1/projects/acme/tools/remote_mirrors\n",
+	  { NULL }, { NULL }, 0 }
+};
+
 #define SRC_URL "https://git.fake.test/src/tools"
 
 /* with every step after the create: visibility, back and to */
@@ -1681,7 +1715,7 @@ static const NamespaceCase gitlab_create_cases[] = {
 static const NamespaceCase repo_migrate_cases[] = {
 	{ "owner", NULL, NULL, "{\"full_name\":\"acme/tools\"}", NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/tools\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n"
 	  "POST /api/v1/orgs/dst/repos\n"
@@ -1694,7 +1728,7 @@ static const NamespaceCase repo_migrate_cases[] = {
 	{ "source-owner", NULL, NULL, "{\"full_name\":\"src/tools\"}",
 	  NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), NULL },
-	  "POST /api/v1/orgs/src/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/src/tools\n"
 	  "POST /api/v1/repos/src/tools/push_mirrors\n"
 	  "POST /api/v1/orgs/dst/repos\n"
@@ -1705,14 +1739,14 @@ static const NamespaceCase repo_migrate_cases[] = {
 	  NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=me",
 	    "--private", "--mirror-back", NULL },
-	  "POST /api/v1/user/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/me/tools\n"
 	  "POST /api/v1/repos/me/tools/push_mirrors\n", { NULL },
 	  { NULL }, 0 },
 	{ "source-owner-is-user", NULL, "src",
 	  "{\"full_name\":\"src/tools\"}", NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--private", NULL },
-	  "POST /api/v1/user/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/src/tools\n", { NULL },
 	  { NULL }, 0 },
 	/* the forge may change the name */
@@ -1720,42 +1754,98 @@ static const NamespaceCase repo_migrate_cases[] = {
 	  NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=acme",
 	    "--name=my tools", "--private", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/my-tools\n", { NULL },
 	  { NULL }, 0 },
 	{ "response-other-owner", NULL, "acme",
 	  "{\"full_name\":\"me/tools\"}", NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
-	  "POST /api/v1/user/repos\n", { NULL },
+	  "POST /api/v1/repos/migrate\n", { NULL },
 	  { "WAS created, but as 'me/tools' and not under 'acme'. Not done: "
-	    "visibility, mirror back, push mirrors, clone and push", NULL },
+	    "visibility, mirror back, push mirrors\n", NULL },
 	  1 },
-	{ "response-no-owner", NULL, "me", "{\"id\":1}", NULL, NULL,
-	  { MIGRATE_ALL("forgejo"), "--owner=me", NULL },
-	  "POST /api/v1/user/repos\n", { NULL },
-	  { "repository 'tools' WAS created, but the response does not say "
-	    "under which owner. Not done: visibility, ", NULL }, 1 },
-	/* the request itself was addressed to acme */
+	/* the request always names the owner */
 	{ "response-no-owner-organization", NULL, NULL, "{\"id\":1}",
 	  NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=acme",
 	    "--private", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/tools\n", { NULL },
 	  { NULL }, 0 },
 	{ "create-refused", NULL, NULL, NULL, NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
-	  "POST /api/v1/orgs/acme/repos\n", { NULL },
-	  { "error: ", "note: 'acme' was taken as an organization or group. "
-	    "For your own account set GITCTL_USER to it", NULL }, 1 },
+	  "POST /api/v1/repos/migrate\n", { NULL },
+	  { "error: ", "note: 'acme/tools' was not migrated. The owner must "
+	    "exist on git.fake.test", NULL }, 1 },
 	{ "mirror-back-refused", NULL, NULL,
 	  "{\"full_name\":\"acme/tools\"}", NULL, "/push_mirrors",
 	  { "--verbose", "repo", "migrate", SRC_URL, "--to=forgejo",
 	    "--owner=acme", "--mirror-back", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/repos/src/tools\n"
+	  "POST /api/v1/repos/migrate\n"
+	  "PATCH /api/v1/repos/acme/tools\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n", { NULL },
 	  { "warning: push mirror setup failed for " SRC_URL
 	    ": {\"message\":\"refused by the test\"}", NULL }, 0 },
+	/* everything the options say is sent (VENTURE #950) */
+	{ "options", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\",\"private\":true}", NULL, NULL,
+	  { "--verbose", "repo", "migrate", SRC_URL, "--to=forgejo",
+	    "--owner=acme", "--private", "--mirror", "--service=gogs",
+	    "--include=issues, prs", "--token=lightsite-src", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "{\"clone_addr\":\"" SRC_URL "\",\"repo_name\":\"tools\","
+	    "\"repo_owner\":\"acme\",\"service\":\"gogs\","
+	    "\"auth_token\":\"lightsite-src\",\"private\":true,"
+	    "\"mirror\":true,\"lfs\":false,\"wiki\":false,"
+	    "\"issues\":true,\"pull_requests\":true,"
+	    "\"milestones\":false,\"labels\":false,\"releases\":false}",
+	    NULL },
+	  { "\"auth_token\":\"***\"", NULL }, 0 },
+	/* a public source gives a public copy */
+	{ "public-source", NULL, NULL,
+	  "{\"full_name\":\"acme/thing\",\"private\":false}", NULL, NULL,
+	  { "repo", "migrate", "https://git.fake.test/other/thing",
+	    "--to=forgejo", "--owner=acme", NULL },
+	  "GET /api/v1/repos/other/thing\n"
+	  "POST /api/v1/repos/migrate\n",
+	  { "\"private\":false,", NULL },
+	  { "note: migrated to acme/thing on git.fake.test\n", NULL }, 0 },
+	{ "ipv6-source", NULL, NULL,
+	  "{\"full_name\":\"acme/x\",\"private\":true}", NULL, NULL,
+	  { "repo", "migrate", "http://[::1]:8/o/x", "--to=forgejo",
+	    "--owner=acme", "--private", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "{\"clone_addr\":\"http://[::1]:8/o/x\",", NULL }, { NULL }, 0 },
+	/* a user name can be a token */
+	{ "user-is-token", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\",\"private\":true}", NULL, NULL,
+	  { "--verbose", "repo", "migrate",
+	    "https://lightsite-tok@git.fake.test/src/tools", "--to=forgejo",
+	    "--owner=acme", "--private", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "\"auth_username\":\"lightsite-tok\"", NULL },
+	  { "\"auth_username\":\"***\"", NULL }, 0 },
+	/* the destination has no ssh key */
+	{ "ssh-source", NULL, NULL,
+	  "{\"full_name\":\"acme/thing\",\"private\":true}", NULL, NULL,
+	  { "repo", "migrate", "git@fake-ssh-alias:other/thing.git",
+	    "--to=forgejo", "--owner=acme", "--private", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "{\"clone_addr\":\"https://git.fake.test/other/thing.git\",",
+	    NULL }, { NULL }, 0 },
+	{ "ssh-unknown-host", NULL, NULL, NULL, NULL, NULL,
+	  { "repo", "migrate", "git@else.fake.test:other/thing.git",
+	    "--to=forgejo", NULL }, "", { NULL },
+	  { "the destination cannot use ssh", NULL }, 1 },
+	{ "include-of-git", NULL, NULL, NULL, NULL, NULL,
+	  { "repo", "migrate", "https://else.fake.test/other/thing",
+	    "--to=forgejo", "--include=issues", NULL }, "", { NULL },
+	  { "--include issues needs to know what software", NULL }, 1 },
+	{ "options-to-gitlab", "gitlab", NULL, NULL, NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=gitlab", "--mirror", NULL },
+	  "", { NULL },
+	  { "error: --mirror needs a destination that copies", NULL }, 1 },
 	{ "gitlab-owner", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"group/sub/tools\"}", GROUP_SUB, NULL,
 	  { "--verbose", "repo", "migrate", SRC_URL, "--to=gitlab",
@@ -1793,7 +1883,7 @@ static const NamespaceCase repo_migrate_cases[] = {
 	{ "dry-run", NULL, NULL, NULL, NULL, NULL,
 	  { "-n", MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
 	  "", { NULL },
-	  { "/orgs/acme/repos\n", "/repos/acme/tools\n",
+	  { "/repos/migrate\n",
 	    "/repos/acme/tools/push_mirrors\n", NULL }, 0 }
 };
 
@@ -1975,7 +2065,7 @@ typedef struct {
 	const gchar *env[4];
 	const gchar *remote;		/* origin's URL */
 	const gchar *args[14];
-	const gchar *requests;		/* exactly what the server must see */
+	const gchar *requests;		/* exactly what the server must see, or NULL */
 	const gchar *raw[3];		/* parts of the requests' text */
 	gboolean shared;		/* a request carries SHARED */
 	const gchar *err[4];
@@ -2002,6 +2092,27 @@ typedef struct {
 	{ "[dry-run] GET https://", "auth: none (forge token withheld", \
 	  NULL }, 0
 
+#define DEFAULT_ENTRY(entry) \
+	"forges:\n  forgejo:\n    hosts:\n" \
+	"      - { host: git.fake.test, " entry " }\n" \
+	"    api_url: \"@API@\"\n"
+/* git.fake.test with an api_url, and more keys of the forge */
+#define WITH_URL(keys) TWO_HOSTS "    api_url: \"@API@\"\n" keys
+#define MOVED_ENV \
+	{ "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=second.fake.test", NULL }
+#define MOVED_LIST \
+	{ "-n", "repo", "list", "https://second.fake.test/acme", NULL }
+#define LIST_NEW { "-n", "repo", "list", "https://new.fake.test/acme", NULL }
+#define DRY_FORGEJO \
+	{ "-n", "--forge", "forgejo", "api", "GET", "/version", NULL }
+#define MOVED_TO(remote, args, url, source) \
+	remote, args, "", { NULL }, FALSE, \
+	{ "[dry-run] GET " url "\n", "auth: " source, NULL }, 0
+/* the request goes out as it is, without a token */
+#define DOTS_SENT \
+	NULL, { NULL }, FALSE, { "note: sending no token to ", "'..' in it", \
+	  NULL }, 1
+
 static const CredentialCase shared_token_cases[] = {
 	/* the default host is the first one, or the one named */
 	{ "first-host", TWO_HOSTS, FORGEJO_ENV,
@@ -2020,6 +2131,99 @@ static const CredentialCase shared_token_cases[] = {
 	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=second.fake.test",
 	    NULL },
 	  DRY_WITHHELD(GIT_REMOTE) },
+
+	/*
+	 * With an api_url, which is of the config's default_host: the host
+	 * in the variable has its own address and the variables' token
+	 * (VENTURE #956).
+	 */
+	{ "moved/checkout", WITH_URL(""), MOVED_ENV,
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "FORGEJO_TOKEN") },
+	{ "moved/url", WITH_URL(""), MOVED_ENV,
+	  MOVED_TO(GIT_REMOTE, MOVED_LIST,
+	           "https://second.fake.test/api/v1/users/acme/repos?limit=30",
+	           "FORGEJO_TOKEN") },
+	{ "moved/url-no-api-url", TWO_HOSTS, MOVED_ENV,
+	  MOVED_TO(GIT_REMOTE, MOVED_LIST,
+	           "https://second.fake.test/api/v1/users/acme/repos?limit=30",
+	           "FORGEJO_TOKEN") },
+	{ "moved/own-api-url",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"https://api.fake.test/x"
+	  "\" }\n    api_url: \"@API@\"\n", MOVED_ENV,
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://api.fake.test/x/version",
+	           "FORGEJO_TOKEN") },
+	{ "moved/not-in-config", WITH_URL(""),
+	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=new.fake.test",
+	    NULL },
+	  MOVED_TO(GIT_REMOTE, LIST_NEW,
+	           "https://new.fake.test/api/v1/users/acme/repos?limit=30",
+	           "FORGEJO_TOKEN") },
+	/* the config's own token does not follow */
+	{ "moved/config-token", WITH_URL("    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "none (forge token withheld") },
+	/* the config names its server only by ssh_host */
+	{ "moved/config-token-ssh-host", "forges:\n  forgejo:\n    ssh_host: git.example.test\n    token: " SHARED "\n",
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  MOVED_TO(SECOND_REMOTE, DRY_FORGEJO, "https://second.fake.test/api/v1/version",
+	           "none (forge token withheld") },
+	{ "moved/config-token-and-variable",
+	  WITH_URL("    token: " OWN "\n"), MOVED_ENV,
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "FORGEJO_TOKEN") },
+	{ "moved/config-token-stays", WITH_URL("    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	{ "moved/variable-does-not-stay", WITH_URL(""), MOVED_ENV,
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { NULL }, FALSE,
+	  { "note: sending no token to git.fake.test: ", "GITCTL_HOST_*",
+	    NULL }, 0 },
+	/* the ssh_host is the config's server */
+	{ "moved/alias", WITH_URL("    ssh_host: git-ssh\n    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  "git@git-ssh:acme/tools.git", { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	/* the variable names the config's server: nothing moves */
+	{ "moved/same-host", WITH_URL("    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=Git.fake.test", NULL },
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	{ "moved/host-of-api-url",
+	  "forges:\n  forgejo:\n    api_url: \"https://git.fake.test/x/api/v1\"\n"
+	  "    token: " SHARED "\n",
+	  { "GITCTL_HOST_FORGEJO=git.fake.test", NULL },
+	  MOVED_TO(GIT_REMOTE, DRY_FORGEJO, "https://git.fake.test/x/api/v1/version",
+	           "forge config token") },
+
+	/* a path that a gateway could read as another (VENTURE #955) */
+	{ "dots/api-encoded", WITH_URL(""), FORGEJO_ENV, GIT_REMOTE,
+	  { "api", "GET", "/..%2f..%2F..%2fb/x", NULL }, DOTS_SENT },
+	{ "dots/api-encoded-dots", WITH_URL(""), FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "api", "GET", "/%2e%2E/b/x", NULL }, "", { NULL }, FALSE,
+	  { "auth: none (forge token withheld", NULL }, 0 },
+	{ "dots/api-own-token", DEFAULT_ENTRY("token: " OWN), { NULL },
+	  GIT_REMOTE, { "api", "GET", "/..%2f..%2fb/x", NULL }, NULL, { NULL },
+	  FALSE, { NULL }, 1 },
+	{ "dots/not-a-component", WITH_URL(""), FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "api", "GET", "/repos/o/r/compare/a...b%2F..c", NULL },
+	  "", { NULL }, FALSE, { "auth: FORGEJO_TOKEN\n", NULL }, 0 },
+	{ "dots/remote-scp", WITH_URL("    ssh_host: git-ssh\n"), FORGEJO_ENV,
+	  "git@git-ssh:../../../../b/x/r.git", { "repo", "get", NULL },
+	  "", { NULL }, FALSE, { "'.' and '..' cannot name an owner", NULL }, 1 },
+	{ "dots/remote-name", WITH_URL("    ssh_host: git-ssh\n"), FORGEJO_ENV,
+	  "git@git-ssh:acme/...git", { "repo", "get", NULL },
+	  "", { NULL }, FALSE, { "'.' and '..' cannot name an owner", NULL }, 1 },
+	{ "dots/remote-https", WITH_URL(""), FORGEJO_ENV,
+	  "https://git.fake.test/a%2F..%2F..%2Fb/r.git", { "repo", "get", NULL },
+	  "", { NULL }, FALSE, { "'.' and '..' cannot name an owner", NULL }, 1 },
 
 	/* the token may also come from the config */
 	{ "config-token",
@@ -2099,10 +2303,6 @@ static const CredentialCase shared_token_cases[] = {
 	"forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n" \
 	"      - { host: second.fake.test, " entry " }\n" \
 	"    api_url: \"@API@\"\n"
-#define DEFAULT_ENTRY(entry) \
-	"forges:\n  forgejo:\n    hosts:\n" \
-	"      - { host: git.fake.test, " entry " }\n" \
-	"    api_url: \"@API@\"\n"
 #define SENDS_OWN(remote) \
 	remote, { "api", "GET", "/version", NULL }, \
 	"GET /api/v1/version\n", { "Authorization: token " OWN "\n", NULL }, \
@@ -2179,7 +2379,8 @@ static const CredentialCase own_token_cases[] = {
 	GIT_REMOTE, { "repo", "migrate", url, "--to=forgejo", \
 	"--owner=acme", "--mirror-back", NULL }
 #define MIGRATE_POSTS \
-	"POST /api/v1/orgs/acme/repos\n" \
+	"POST /api/v1/repos/migrate\n" \
+	"PATCH /api/v1/repos/acme/tools\n" \
 	"POST /api/v1/repos/acme/tools/push_mirrors\n"
 #define CREATE_WITH_MIRROR \
 	GIT_REMOTE, { "repo", "create", "acme/tools", \
@@ -2192,6 +2393,15 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "add-ssh-alias", PLAIN_TWO, GITLAB_ENV,
 	  MIRROR_ADD("git@one-ssh:dst/copy.git"),
 	  MIRROR_POST, { PASSWORD(SHARED), NULL }, TRUE, { NULL }, 0 },
+	/* the config names its server only by api_url (VENTURE #990) */
+	{ "add-builtin-host",
+	  "forges:\n  gitea:\n    hosts: [git.fake.test]\n"
+	  "    api_url: \"@API@\"\n  forgejo:\n"
+	  "    api_url: \"https://private.fake.test/api/v1\"\n",
+	  FORGEJO_ENV, MIRROR_ADD("https://codeberg.org/o/r.git"),
+	  MIRROR_POST, { NULL }, FALSE,
+	  { "note: using no token for codeberg.org: FORGEJO_TOKEN belongs to ",
+	    "the server of its api_url", NULL }, 0 },
 	{ "add-second-host", PLAIN_TWO, GITLAB_ENV, MIRROR_ADD(TWO_URL),
 	  MIRROR_POST, { "\"remote_address\":\"" TWO_URL "\"", NULL }, FALSE,
 	  NO_TOKEN_NOTE, 0 },
@@ -2262,9 +2472,12 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "migrate-to-second-host", TWO_WITH("api_url: \"@API@\""),
 	  GITLAB_ENV, GIT_REMOTE, { "repo", "migrate",
 	  "https://git.fake.test/src/tools", "--to=forgejo", "--owner=acme",
+	  "--private",
 	  "--mirror-to=" TWO_URL, NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
+	  "PATCH /api/v1/repos/acme/tools\n"
 	  "GET /api/v1/namespaces/dst\n"
+	  "PUT /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
 	  { NULL }, FALSE, { NULL }, 0 },
 	{ "migrate-to-missing-file",
@@ -2276,7 +2489,8 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "migrate-destination-own-token", DEFAULT_ENTRY("token: " OWN),
 	  FORGEJO_ENV, GIT_REMOTE, { "repo", "migrate",
 	  "https://elsewhere.fake.test/src/tools", "--to=forgejo",
-	  "--owner=acme", NULL }, "POST /api/v1/orgs/acme/repos\n",
+	  "--owner=acme", NULL }, "POST /api/v1/repos/migrate\n"
+	  "PATCH /api/v1/repos/acme/tools\n",
 	  { "Authorization: token " OWN "\n", NULL }, FALSE, { NULL }, 0 },
 	{ "migrate-destination-missing-file",
 	  DEFAULT_ENTRY("token_file: \"@DIR@/missing\""), FORGEJO_ENV,
@@ -2361,8 +2575,7 @@ static const CredentialCase host_record_cases[] = {
 	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
 	{ "own-token-no-api-url-override", SECOND_NO_URL("token: " OWN),
 	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
-	  SECOND_REMOTE, GET_VERSION,
-	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
+	  DRY_SENT(SECOND_REMOTE, "host entry token") },
 	/* found before the source's repository is created */
 	{ "own-token-no-api-url-mirror-to",
 	  SECOND_NO_URL("token: " OWN), FORGEJO_ENV, GIT_REMOTE,
@@ -2628,7 +2841,11 @@ test_credential_case(Fixture *fx, gconstpointer data)
 		if (strstr(fx->err, part) == NULL)
 			g_error("not in stderr: %s\n%s", part, fx->err);
 	}
-	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	/* NULL: only that there was one */
+	if (c->requests != NULL)
+		g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	else
+		g_assert_cmpuint(fx->requests->len, >, 0);
 	g_assert_cmpint(fx->status, ==, c->status);
 
 	g_assert_null(strstr(fx->err, SHARED));
@@ -2670,6 +2887,123 @@ add_credential_tests(void)
 		G_N_ELEMENTS(bad_token_cases));
 	add_credential_cases("/cli/verbose-token/", verbose_mirror_cases,
 		G_N_ELEMENTS(verbose_mirror_cases));
+}
+
+/* ── which variable is for Forgejo (VENTURE #991) ─────────────────── */
+
+/* SHARED is a Gitea server's token here, OWN a Forgejo server's */
+typedef struct {
+	CredentialCase run;		/* first: credential_setup() reads it */
+	guint refuse;			/* status of .../version, 0 is 200 */
+	gboolean bare;			/* no request has Authorization */
+	const gchar *whole_err;		/* exactly stderr, or NULL */
+} ForgejoEnvCase;
+
+#define BOTH_FORGES \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
+	"    api_url: \"@API@\"\n" \
+	"  gitea:\n    hosts: [tea.fake.test]\n" \
+	"    api_url: \"@API@\"\n"
+#define TEA_REMOTE "https://tea.fake.test/acme/tools.git"
+#define GITEA_ENV { "GITEA_TOKEN=" SHARED, NULL }
+#define BOTH_ENV { "GITEA_TOKEN=" SHARED, "FORGEJO_TOKEN=" OWN, NULL }
+#define VERSION_ASKED "GET /api/v1/version\n"
+#define NO_TOKEN_TEXT(status) \
+	"error: {\"message\":\"refused by the test\"}\n" \
+	"note: no token was sent, and a forge answers " status " for a " \
+	"private repository without one. Set one of GITCTL_FORGEJO_TOKEN, " \
+	"FORGEJO_TOKEN, or token or token_file under forges.forgejo in " \
+	"the config."
+#define RENAME_HINT \
+	" GITEA_TOKEN is not used for Forgejo, set FORGEJO_TOKEN."
+#define FORGEJO_MIRROR \
+	MIRROR_ADD("https://git.fake.test/dst/copy.git")
+
+static const ForgejoEnvCase forgejo_env_cases[] = {
+	{ { "gitea-only-401", BOTH_FORGES, GITEA_ENV, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 1 },
+	  401, TRUE, NO_TOKEN_TEXT("401") RENAME_HINT "\n" },
+	{ { "gitea-only-403", BOTH_FORGES, GITEA_ENV, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 1 },
+	  403, TRUE, NO_TOKEN_TEXT("403") RENAME_HINT "\n" },
+	/* nothing to say about a request that works */
+	{ { "gitea-only-success", BOTH_FORGES, GITEA_ENV, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 0 },
+	  0, TRUE, "" },
+	{ { "no-gitea-401", BOTH_FORGES, { NULL }, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 1 },
+	  401, TRUE, NO_TOKEN_TEXT("401") "\n" },
+	{ { "empty-gitea-401", BOTH_FORGES, { "GITEA_TOKEN=", NULL },
+	    GIT_REMOTE, GET_VERSION, VERSION_ASKED, { NULL }, FALSE,
+	    { NULL }, 1 },
+	  401, TRUE, NO_TOKEN_TEXT("401") "\n" },
+	{ { "gitea-only-mirror", BOTH_FORGES, GITEA_ENV, FORGEJO_MIRROR,
+	    MIRROR_POST, { NULL }, FALSE, { NULL }, 0 },
+	  0, TRUE, NULL },
+	/* the same mirror does get a password from Forgejo's variable */
+	{ { "both-mirror", BOTH_FORGES, BOTH_ENV, FORGEJO_MIRROR,
+	    MIRROR_POST,
+	    { "Authorization: token " OWN "\n", PASSWORD(OWN), NULL },
+	    FALSE, { NULL }, 0 },
+	  0, FALSE, NULL },
+	/* one run, two forges, each with its own */
+	{ { "both-gitea-to-forgejo", BOTH_FORGES, BOTH_ENV, TEA_REMOTE,
+	    { "mirror", "add", "--no-create-repo", "--url",
+	      "https://git.fake.test/dst/copy.git", NULL }, MIRROR_POST,
+	    { "Authorization: token " SHARED "\n", PASSWORD(OWN), NULL },
+	    TRUE, { NULL }, 0 },
+	  0, FALSE, NULL },
+	{ { "gitea-host", BOTH_FORGES, GITEA_ENV, TEA_REMOTE, GET_VERSION,
+	    VERSION_ASKED, { "Authorization: token " SHARED "\n", NULL },
+	    TRUE, { NULL }, 0 },
+	  0, FALSE, "" },
+	{ { "gitea-host-gitctl-wins", BOTH_FORGES,
+	    { "GITEA_TOKEN=" SHARED, "GITCTL_GITEA_TOKEN=" OWN, NULL },
+	    TEA_REMOTE, GET_VERSION, VERSION_ASKED,
+	    { "Authorization: token " OWN "\n", NULL }, FALSE, { NULL }, 0 },
+	  0, FALSE, "" }
+};
+
+static void
+forgejo_env_setup(Fixture *fx, gconstpointer data)
+{
+	const ForgejoEnvCase *c = data;
+
+	credential_setup(fx, &c->run);
+	if (c->refuse != 0) {
+		fx->refuse = "/version";
+		fx->refuse_status = c->refuse;
+	}
+}
+
+static void
+test_forgejo_env_case(Fixture *fx, gconstpointer data)
+{
+	const ForgejoEnvCase *c = data;
+
+	test_credential_case(fx, &c->run);
+	if (c->bare) {
+		g_assert_null(strstr(fx->raw->str, "Authorization"));
+		g_assert_null(strstr(fx->raw->str, "remote_password"));
+	}
+	if (c->whole_err != NULL)
+		g_assert_cmpstr(fx->err, ==, c->whole_err);
+}
+
+static void
+add_forgejo_env_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(forgejo_env_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/forgejo-env/",
+			forgejo_env_cases[i].run.name, NULL);
+		g_test_add(path, Fixture, &forgejo_env_cases[i],
+			forgejo_env_setup, test_forgejo_env_case,
+			fixture_teardown);
+	}
 }
 
 /* ── repo list URL (VENTURE #947) ────────────────────────────────── */
@@ -3014,28 +3348,28 @@ static const CredentialCase repo_list_token_cases[] = {
 };
 
 /* An owner is one path segment, whatever is in it. */
-#define OWNER_CASE(forge, name, arg, decoded, encoded) \
+#define OWNER_CASE(forge, limit, name, arg, decoded, encoded) \
 	{ forge "-" name, \
 	  "forges:\n  " forge ":\n    hosts: [git.fake.test]\n" \
 	  "    api_url: \"@API@\"\n", { NULL }, GIT_REMOTE, \
 	  { "repo", "list", arg, NULL }, \
 	  "GET /api/v1/users/" decoded "/repos\n", \
-	  { "/api/v1/users/" encoded "/repos?per_page=30", NULL }, FALSE, \
+	  { "/api/v1/users/" encoded "/repos?" limit "=30", NULL }, FALSE, \
 	  { NULL }, 0 }
-#define OWNER_CASES(forge) \
-	OWNER_CASE(forge, "query", "https://git.fake.test/a%3Fx=1", \
+#define OWNER_CASES(forge, limit) \
+	OWNER_CASE(forge, limit, "query", "https://git.fake.test/a%3Fx=1", \
 		"a?x=1", "a%3Fx%3D1"), \
-	OWNER_CASE(forge, "fragment", "https://git.fake.test/a%23b", \
+	OWNER_CASE(forge, limit, "fragment", "https://git.fake.test/a%23b", \
 		"a#b", "a%23b"), \
-	OWNER_CASE(forge, "slash", "https://git.fake.test/a%2Fb/tools", \
+	OWNER_CASE(forge, limit, "slash", "https://git.fake.test/a%2Fb/tools", \
 		"a/b", "a%2Fb"), \
-	OWNER_CASE(forge, "plain-query", "a?x=1", "a?x=1", "a%3Fx%3D1"), \
-	OWNER_CASE(forge, "plain-slash", "a/b", "a/b", "a%2Fb")
+	OWNER_CASE(forge, limit, "plain-query", "a?x=1", "a?x=1", "a%3Fx%3D1"), \
+	OWNER_CASE(forge, limit, "plain-slash", "a/b", "a/b", "a%2Fb")
 
 static const CredentialCase repo_list_owner_cases[] = {
-	OWNER_CASES("github"),
-	OWNER_CASES("forgejo"),
-	OWNER_CASES("gitea")
+	OWNER_CASES("github", "per_page"),
+	OWNER_CASES("forgejo", "limit"),
+	OWNER_CASES("gitea", "limit")
 };
 
 /* Refused with exit status 1 and no request; @err_part names why. */
@@ -4008,13 +4342,18 @@ static const CloseCase close_cases[] = {
  * @in: the connection
  * @path: (out): the path
  * @has_auth: (out): whether it has an Authorization header
+ * @proxy_auth: (out) (optional) (nullable): its Proxy-Authorization
  *
  * Returns: (transfer full) (nullable): the request as in @CloseCase, or
  *     %NULL at the end of the connection
  */
 static gchar *
-read_request(GDataInputStream *in, gchar **path, gboolean *has_auth)
-{
+read_request(
+	GDataInputStream  *in,
+	gchar            **path,
+	gboolean          *has_auth,
+	gchar            **proxy_auth
+){
 	g_autofree gchar *line = NULL;
 	g_autofree gchar *body = NULL;
 	g_auto(GStrv) words = NULL;
@@ -4041,6 +4380,9 @@ read_request(GDataInputStream *in, gchar **path, gboolean *has_auth)
 			length = g_ascii_strtoull(header + 15, NULL, 10);
 		if (g_ascii_strncasecmp(header, "Authorization:", 14) == 0)
 			*has_auth = TRUE;
+		if (proxy_auth != NULL && g_ascii_strncasecmp(header,
+		        "Proxy-Authorization:", 20) == 0)
+			*proxy_auth = g_strdup(header + 20);
 	}
 
 	/* a body that never comes ends with the client */
@@ -4077,7 +4419,7 @@ close_serve(
 		gboolean has_auth;
 		gboolean is_start;
 
-		request = read_request(in, &path, &has_auth);
+		request = read_request(in, &path, &has_auth, NULL);
 		if (request == NULL)
 			break;
 		g_mutex_lock(&server->lock);
@@ -4186,6 +4528,194 @@ add_close_tests(void)
 		path = g_strconcat("/cli/close/", close_cases[i].name, NULL);
 		g_test_add(path, Fixture, &close_cases[i],
 			fixture_setup_gitlab, test_close, fixture_teardown);
+	}
+}
+
+/* ── a proxy that asks for a password (VENTURE #965) ────────────────── */
+
+#define PROXY_USER "alice:" USER_SECRET
+#define PROXY_API "http://api.fake.test/api/v1"
+
+typedef struct {
+	const gchar *name;
+	const gchar *method;
+	const gchar *api_url;
+	const gchar *password;		/* user info of the proxy's URL */
+	const gchar *requests;		/* what the proxy sees; NULL: no 200 */
+	gint status;
+} ProxyCase;
+
+#define TWICE_TO(method, to, body) \
+	method " " to " " body "\n" method " " to " " body " auth\n"
+
+static const ProxyCase proxy_cases[] = {
+	{ "put", "PUT", PROXY_API, PROXY_USER,
+	  TWICE_TO("PUT", PROXY_API "/x", SECRET_BODY), 0 },
+	{ "get", "GET", PROXY_API, PROXY_USER,
+	  TWICE_TO("GET", PROXY_API "/x", SECRET_BODY), 0 },
+	/* the tunnel is refused in the end: no TLS here */
+	{ "https", "PUT", "https://api.fake.test/api/v1", PROXY_USER,
+	  TWICE_TO("CONNECT", "api.fake.test:443", "-"), 1 },
+	{ "wrong", "PUT", PROXY_API, "alice:wrong", NULL, 1 },
+	{ "none", "PUT", PROXY_API, NULL,
+	  "PUT " PROXY_API "/x " SECRET_BODY "\n", 1 }
+};
+
+typedef struct {
+	GMutex lock;
+	GString *requests;
+	gchar *address;			/* its own, which nobody may ask for */
+	gboolean asked_itself;
+} ProxyServer;
+
+static gboolean
+proxy_serve(
+	GThreadedSocketService *service,
+	GSocketConnection      *connection,
+	GObject                *source,
+	gpointer                user_data
+){
+	ProxyServer *server = user_data;
+	g_autoptr(GDataInputStream) in = NULL;
+	g_autofree gchar *encoded = NULL;
+	GOutputStream *out;
+
+	encoded = g_base64_encode((const guchar *)PROXY_USER,
+		strlen(PROXY_USER));
+	in = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+	g_data_input_stream_set_newline_type(in,
+		G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
+	out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+
+	for (;;) {
+		g_autofree gchar *request = NULL;
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *auth = NULL;
+		const gchar *reply;
+		gboolean has_auth;
+		gboolean is_right;
+
+		request = read_request(in, &path, &has_auth, &auth);
+		if (request == NULL)
+			break;
+		is_right = auth != NULL && g_str_has_suffix(auth, encoded);
+		g_strchomp(request);
+		g_mutex_lock(&server->lock);
+		g_string_append_printf(server->requests, "%s%s\n", request,
+			auth != NULL ? " auth" : "");
+		if (strstr(path, server->address) != NULL)
+			server->asked_itself = TRUE;
+		g_mutex_unlock(&server->lock);
+
+		if (!is_right)
+			reply = "HTTP/1.1 407 Proxy Authentication Required\r\n"
+			        "Proxy-Authenticate: Basic realm=\"fake\"\r\n"
+			        "Content-Length: 0\r\n\r\n";
+		else if (g_str_has_prefix(request, "CONNECT"))
+			reply = "HTTP/1.1 502 Bad Gateway\r\n"
+			        "Content-Length: 0\r\n\r\n";
+		else
+			reply = "HTTP/1.1 200 OK\r\n"
+			        "Content-Type: application/json\r\n"
+			        "Content-Length: 2\r\n\r\n[]";
+		if (!g_output_stream_write_all(out, reply, strlen(reply),
+		                               NULL, NULL, NULL))
+			break;
+	}
+	g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+	return TRUE;
+}
+
+/*
+ * The request with the password goes to the forge's address, not to the
+ * proxy's own, and gitctl only succeeds if the forge answered.
+ */
+static void
+test_proxy(Fixture *fx, gconstpointer data)
+{
+	const ProxyCase *c = data;
+	const gchar *args[] = { "api", c->method, "/x", "--body", SECRET_BODY,
+		NULL };
+	/* a desktop session has its own proxy settings, not the variables */
+	const gchar *env[] = { "GITLAB_TOKEN=" SHARED,
+		"XDG_CURRENT_DESKTOP=", "no_proxy=", NULL, NULL,
+		NULL };
+	g_autoptr(GSocketService) service = NULL;
+	g_autoptr(GInetAddress) loopback = NULL;
+	g_autoptr(GSocketAddress) any_port = NULL;
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *http_proxy = NULL;
+	g_autofree gchar *https_proxy = NULL;
+	ProxyServer server;
+
+	server.requests = g_string_new(NULL);
+	server.asked_itself = FALSE;
+	g_mutex_init(&server.lock);
+
+	service = g_threaded_socket_service_new(-1);
+	loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	any_port = g_inet_socket_address_new(loopback, 0);
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(service), any_port, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_TCP, NULL, &bound, &err));
+	g_assert_no_error(err);
+	server.address = g_strdup_printf("127.0.0.1:%u",
+		g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound)));
+	g_signal_connect(service, "run", G_CALLBACK(proxy_serve), &server);
+
+	yaml = g_strdup_printf("forges:\n  gitlab:\n    hosts: [git.fake.test]\n"
+		"    ssh_host: fake-ssh-alias\n    api_url: \"%s\"\n",
+		c->api_url);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, &err));
+	g_assert_no_error(err);
+
+	http_proxy = g_strdup_printf("http_proxy=http://%s%s%s",
+		c->password != NULL ? c->password : "",
+		c->password != NULL ? "@" : "", server.address);
+	https_proxy = g_strconcat("https_proxy", strchr(http_proxy, '='), NULL);
+	env[3] = http_proxy;
+	env[4] = https_proxy;
+	fx->env = env;
+	run_gitctl_without_token(fx, args);
+	fx->env = NULL;
+
+	g_socket_service_stop(service);
+	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	g_mutex_lock(&server.lock);
+	if (c->requests != NULL)
+		g_assert_cmpstr(server.requests->str, ==, c->requests);
+	g_assert_false(server.asked_itself);
+	g_mutex_unlock(&server.lock);
+	g_assert_cmpint(fx->status, ==, c->status);
+	g_assert_cmpstr(fx->out, ==, c->status == 0 ? "[]" : "");
+	g_assert_null(strstr(fx->err, USER_SECRET));
+	g_assert_null(strstr(fx->err, SHARED));
+	g_assert_null(strstr(fx->err, "CRITICAL"));
+
+	/* this waits for the threads, which use @server */
+	g_clear_object(&service);
+	g_string_free(server.requests, TRUE);
+	g_free(server.address);
+	g_mutex_clear(&server.lock);
+}
+
+static void
+add_proxy_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(proxy_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/proxy/", proxy_cases[i].name, NULL);
+		g_test_add(path, Fixture, &proxy_cases[i],
+			fixture_setup_gitlab, test_proxy, fixture_teardown);
 	}
 }
 
@@ -4814,7 +5344,7 @@ static const VisCase vis_cases[] = {
 	  "--owner=me", "--private", "--mirror-to", VIS_URL,
 	  "--mirror-to=https://dest.fake.test/dst/two.git", NULL },
 	  P, P, EXISTS, FAILS, PUB,
-	  "POST /src/orgs/me/repos\nPATCH /src/repos/me/tools\n"
+	  "POST /src/repos/migrate\nPATCH /src/repos/me/tools\n"
 	  DEST_CREATE DEST_CHANGE DEST_GET TWO_ALL OWN_MIRROR,
 	  { NOT_CONFIRMED, "WAS created. Not done: push mirror to " VIS_URL
 	    "\n", NULL }, NULL, 1 },
@@ -4842,10 +5372,11 @@ static const VisCase vis_cases[] = {
 	  "--to=forgejo", "--owner=me", "--private", "--mirror-back",
 	  "--mirror-to", VIS_URL, NULL },
 	  P, PUB, EXISTS, P, P,
-	  "POST /src/orgs/me/repos\nPATCH /src/repos/me/tools\n" OWN_GET,
+	  "POST /src/repos/migrate\nPATCH /src/repos/me/tools\n" OWN_GET,
 	  { "error: repository 'me/tools' on git.fake.test WAS created, but "
 	    "is not confirmed private", "Not done: mirror back, push "
-	    "mirrors, clone and push\n", NULL }, "git push", 1 },
+	    "mirrors\n", "error: the code is there already", NULL },
+	  "note: migrated", 1 },
 
 	/* a forge that the config does not know */
 	{ "unknown-forge-private", 0, ADD("--private", "--url", ELSEWHERE),
@@ -4931,8 +5462,9 @@ static const VisCase vis_cases[] = {
 	{ "secret-source", 0, { "repo", "migrate",
 	  "https://bob:" TARGET_SECRET "@git.fake.test/src/tools",
 	  "--to=forgejo", "--owner=me", NULL },
-	  P, P, EXISTS, P, P, "POST /src/orgs/me/repos\n",
-	  { "git clone --bare https://git.fake.test/src/tools ", NULL },
+	  P, P, EXISTS, P, P, "GET /src/repos/src/tools\n"
+	  "POST /src/repos/migrate\nPATCH /src/repos/me/tools\n",
+	  { "note: migrated to me/tools on git.fake.test\n", NULL },
 	  NULL, 0 }
 };
 
@@ -4993,10 +5525,10 @@ two_handle(
 		g_autofree gchar *repo = NULL;
 		const gchar *start;
 
-		/* POST /orgs/me/repos {"name":"x",...} */
-		start = strstr(text, "\"name\":\"");
+		/* POST /orgs/me/repos {"name":"x",...}, or "repo_name" */
+		start = strstr(text, "name\":\"");
 		g_assert_nonnull(start);
-		start += strlen("\"name\":\"");
+		start += strlen("name\":\"");
 		repo = g_strndup(start, strcspn(start, "\""));
 		name = g_strconcat("me/", repo, NULL);
 		if (g_hash_table_contains(two->repos[i], name)) {
@@ -5158,6 +5690,11 @@ test_two_servers(TwoFixture *two, gconstpointer data)
 	  "api_url", "No mirror to it was added. Set api_url on the entry of " \
 	  "'dest.fake.test' under forges.forgejo.hosts", \
 	  "--no-create-repo", NULL }
+#define NOT_PRIVATE \
+	{ "error: me/x on dest.fake.test is not confirmed private", \
+	  "dest.fake.test", NULL }
+#define NOT_MADE \
+	{ "warning: repo creation on forgejo failed: ", "dest.fake.test", NULL }
 #define OTHER_PORT(port) \
 	{ "error: cannot ask for me/x on 127.0.0.1: the URL has port " port, \
 	  "No mirror to it was added", NULL }
@@ -5191,8 +5728,8 @@ static const TwoCase two_cases[] = {
 	  NO_ADDRESS, 1 },
 	{ "no-address/migrate", PLAIN_HOST, { "repo", "migrate",
 	  "https://git.fake.test/src/y", "--to=forgejo", "--owner=me",
-	  "--mirror-to", X_URL, NULL }, FALSE,
-	  "POST /api/orgs/me/repos\n", "", NO_ADDRESS, 1 },
+	  "--public", "--mirror-to", X_URL, NULL }, FALSE,
+	  "POST /api/repos/migrate\n", "", NO_ADDRESS, 1 },
 	{ "no-address/next-url", PLAIN_HOST ON_B, TWO_ADD("--private",
 	  "--url", X_URL, "--url=http://127.0.0.1:@B@/me/x.git"), FALSE,
 	  X_MIRROR, ALL_OF("x"), NO_ADDRESS, 1 },
@@ -5210,26 +5747,34 @@ static const TwoCase two_cases[] = {
 	  "git@fake-ssh-alias:me/copy.git"), FALSE,
 	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
 
-	/* GITCTL_HOST_FORGEJO=dest.fake.test does not move the api_url */
+	/*
+	 * GITCTL_HOST_FORGEJO=dest.fake.test: that host is asked at its own
+	 * address, which is not there, and never the config's server.
+	 */
 	{ "override/private", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
-	  X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	  X_URL), FALSE, "", "", NOT_PRIVATE, 1 },
 	{ "override/public", PLAIN_HOST, OVERRIDE_ADD("--public", "--url", X_URL),
-	  FALSE, "", "", NO_ADDRESS, 1 },
+	  FALSE, X_MIRROR, "", NOT_MADE, 0 },
 	{ "override/match", PLAIN_HOST, OVERRIDE_ADD("--url", X_URL), FALSE,
-	  X_GET, "", NO_ADDRESS, 1 },
+	  X_GET, "", NOT_PRIVATE, 1 },
 	{ "override/not-in-hosts", "", OVERRIDE_ADD("--public", "--url", X_URL),
 	  TRUE, X_MIRROR, "", { NULL }, 0 },
 	{ "override/create-private", PLAIN_HOST, { OVERRIDE, "repo",
 	  "create", "me/y",
 	  "--private", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
-	  NO_ADDRESS, 1 },
+	  NOT_PRIVATE, 1 },
 	{ "override/create-public", PLAIN_HOST, { OVERRIDE, "repo",
 	  "create", "me/y",
-	  "--public", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
-	  NO_ADDRESS, 1 },
+	  "--public", "--mirror-to", X_URL, NULL }, FALSE,
+	  ALL_OF("y") "POST /api/repos/me/y/push_mirrors\n", "", NOT_MADE, 0 },
 	/* without an ssh_host in the config, its getter has the override */
 	{ "override/no-ssh-host", PLAIN_HOST "      - fake-ssh-alias\n",
-	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, X_MIRROR, "", NOT_MADE,
+	  0 },
+	/* its own api_url counts */
+	{ "override/own-api-url", HOST_ON("dest.fake.test",
+	  "http://127.0.0.1:@B@/api"), OVERRIDE_ADD("--private", "--url",
+	  X_URL), FALSE, X_MIRROR, ALL_OF("x"), { NULL }, 0 },
 	{ "override/default-host", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
 	  "https://git.fake.test/me/copy.git"), FALSE,
 	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
@@ -5239,9 +5784,7 @@ static const TwoCase two_cases[] = {
 	{ "override/list", PLAIN_HOST, { OVERRIDE, "repo",
 	  "list",
 	  "https://dest.fake.test/acme", NULL }, FALSE, "", "",
-	  { "error: host 'dest.fake.test' has no api_url, and forges.forgejo."
-	    "api_url is the address of the configured default_host", NULL },
-	  1 },
+	  { "error: HTTP request failed: ", "dest.fake.test", NULL }, 1 },
 	{ "override/list-default-host", PLAIN_HOST, { OVERRIDE, "repo",
 	  "list",
 	  "https://git.fake.test/acme", NULL }, FALSE,
@@ -5466,6 +6009,17 @@ static const SecretCase secret_cases[] = {
 	  { NULL }, NULL, { "api", "GET", "/version", NULL }, { NULL },
 	  "error: ", NULL, NULL, 1 },
 
+	/* a CI secret's value has a common name (VENTURE #980) */
+	{ "ci-secret", NULL, { NULL }, NULL,
+	  { "api", "PUT", "/repos/lightsite/journeys/actions/secrets/KEY",
+	    "--body", "{\"data\":\"" HUSH "data\"}", NULL },
+	  { "{\"data\":\"" HUSH "data\"}", NULL }, "{\"data\":\"***\"}",
+	  NULL, NULL, 0 },
+	{ "ci-variable", NULL, { NULL }, NULL,
+	  { "api", "PUT", "/projects/1/variables/K", "--body",
+	    "{\"key\":\"K\",\"value\":\"" HUSH "value\"}", NULL },
+	  { HUSH "value", NULL }, "{\"key\":\"K\",\"value\":\"***\"}",
+	  NULL, NULL, 0 },
 	/* the request body */
 	{ "body-url", NULL, { NULL }, NULL,
 	  { "api", "POST", "/repos/lightsite/journeys/releases", "--body",
@@ -5523,7 +6077,7 @@ static const SecretCase secret_cases[] = {
 	  { "repo", "migrate", HUSH_URL("source"), "--to=forgejo",
 	    "--owner=acme", NULL },
 	  { "POST http://127.0.0.1", NULL },
-	  "git clone --bare https://git.fake.test/acme/copy.git ", NULL, NULL,
+	  "note: migrating https://git.fake.test/acme/copy.git -> ", NULL, NULL,
 	  0 },
 	{ "migrate-to", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools", "--to",
@@ -5590,7 +6144,7 @@ static const SecretCase secret_cases[] = {
 	{ "global-config", NULL, { NULL }, NULL,
 	  { "--config=" HUSH_FULL("config"), "pr", "list", NULL }, { NULL },
 	  "failed to load config 'https://git.fake.test/acme/copy.git'", NULL,
-	  NULL, 0 },
+	  NULL, 1 },
 	{ "completion", NULL, { NULL }, NULL,
 	  { "completion", HUSH_FULL("shell"), NULL }, { NULL },
 	  "'https://git.fake.test/acme/copy.git'", NULL, NULL, 1 },
@@ -5706,7 +6260,7 @@ static const SecretCase secret_cases[] = {
 	{ "owner-query", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools",
 	    "--to=forgejo", "--owner=" HUSH_FULL("owner"), "--private",
-	    NULL }, { NULL }, "note: '" HUSH_SHOWN "' was taken as an ",
+	    NULL }, { NULL }, "nested groups like '" HUSH_SHOWN "'",
 	  NULL, NULL, 1 },
 	{ "owner-query-gitlab", SECRET_FORGE("gitlab"), { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools",
@@ -5716,8 +6270,8 @@ static const SecretCase secret_cases[] = {
 	{ "service", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools",
 	    "--to=forgejo", "--service=" HUSH_FULL("service"),
-	    "--owner=acme", NULL }, { NULL }, "service: " HUSH_SHOWN "\n",
-	  NULL, NULL, 0 },
+	    "--owner=acme", NULL }, { NULL }, "unknown --service '" HUSH_SHOWN "'",
+	  NULL, NULL, 1 },
 	{ "create-query", NULL, { NULL }, NULL,
 	  { "repo", "create", "acme/tools?token=" HUSH "arg", "--private",
 	    NULL }, { NULL }, "note: setting acme/tools visibility", NULL,
@@ -5744,6 +6298,50 @@ static const SecretCase secret_cases[] = {
 	{ "config-output", "output: \"" HUSH_FULL("output") "\"\n"
 	  SECRET_CONFIG, { NULL }, NULL, { "api", "GET", "/version", NULL },
 	  { NULL }, "unknown output format '" HUSH_SHOWN "'", NULL, NULL, 0 },
+
+	/* an '@' behind a '?': its end is not a host (VENTURE #983) */
+	{ "at-mirror-add", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url",
+	    "https://h.test/o/a?token=AB@" HUSH "query", NULL }, { NULL },
+	  "cannot check that 'https://***' is private", NULL, NULL, 1 },
+	{ "at-mirror-add-password", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url",
+	    "https://bob:" HUSH "pw?" HUSH "pw@h.test/a", NULL }, { NULL },
+	  "cannot check that 'https://***' is private", NULL, NULL, 1 },
+	{ "at-path-user-info", NULL, { NULL }, NULL,
+	  { "api", "GET", "/repos/a:b@c/issues?token=AB@" HUSH "query",
+	    NULL }, { NULL }, "/api/v1/repos/***", NULL, NULL, 1 },
+	{ "at-repo-option", NULL, { NULL }, NULL,
+	  { "-R", "git@h.test:/o/a?token=AB@" HUSH "query", "status", NULL },
+	  { NULL }, "--repo: '***' is a URL", NULL, NULL, 1 },
+	{ "at-path-one-slash", NULL, { NULL }, NULL,
+	  { "api", "GET", "/x/http:/h/a?token=AB@" HUSH "query", NULL },
+	  { NULL }, "/api/v1/x/***", NULL, NULL, 1 },
+	{ "at-fragment", NULL, { NULL }, NULL,
+	  { "api", "GET", "/x#token=http:/" HUSH "fragment@z", NULL },
+	  { NULL }, "/api/v1/x\n", NULL, NULL, 1 },
+
+	/* a refused URL says why (VENTURE #983) */
+	{ "why-mirror-to", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--private", "--mirror-to",
+	    "https://x.test/a", NULL }, { NULL },
+	  "could not parse mirror URL 'https://x.test/a', skipping: "
+	  "give it as ", NULL, NULL, 1 },
+	{ "why-mirror-to-any", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--mirror-to",
+	    "https://x.test/a", NULL }, { NULL },
+	  "none of []@:?# in the owner or name\n", NULL, NULL, 0 },
+	{ "why-migrate", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://x.test/a", "--to=forgejo", NULL },
+	  { NULL }, "could not parse source URL 'https://x.test/a': give it "
+	  "as ", NULL, NULL, 1 },
+
+	/* a body with a member twice is sent as it is (VENTURE #983) */
+	{ "body-twice", NULL, { NULL }, NULL,
+	  { "api", "POST", "/x", "--body",
+	    "{\"password\":\"" HUSH "pw\",\"password\":null}", NULL },
+	  { "{\"password\":\"" HUSH "pw\",\"password\":null}", NULL },
+	  "[http] body: {\"password\":null}", NULL, NULL, 1 },
 
 	/* a URL with a slash missing, which git reads as the scp form */
 	{ "slash-mirror-add", NULL, { NULL }, NULL,
@@ -6398,11 +6996,43 @@ test_big_answer(Fixture *fx, gconstpointer data)
 	}
 }
 
+/*
+ * A character the console does not have is a '?' behind the end of the
+ * two-byte mode, not a byte inside of it (VENTURE #983).
+ */
+static void
+test_console_shift_state(Fixture *fx, gconstpointer data)
+{
+	static const gchar *env[] = { "CHARSET=ISO-2022-JP", NULL };
+	const gchar *args[] = { "api", "GET", "/big", NULL };
+	GIConv probe;
+
+	probe = g_iconv_open("ISO-2022-JP", "UTF-8");
+	if (probe == (GIConv)-1) {
+		g_test_skip("no ISO-2022-JP converter");
+		return;
+	}
+	g_iconv_close(probe);
+
+	fx->refuse = "/big";
+	fx->refuse_status = 404;
+	/* HIRAGANA A, a face that ISO-2022-JP has not */
+	fx->refuse_body = "\343\201\202\360\237\230\200\343\201\202";
+	fx->env = env;
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	vis_assert_err(fx, "\033$B$\"\033(B?\033$B$\"\033(B");
+}
+
 static void
 add_big_tests(void)
 {
 	gsize i;
 
+	g_test_add("/cli/console/shift-state", Fixture, NULL, fixture_setup,
+		test_console_shift_state, fixture_teardown);
 	for (i = 0; i < G_N_ELEMENTS(big_cases); i++) {
 		g_autofree gchar *path = NULL;
 
@@ -6411,6 +7041,1727 @@ add_big_tests(void)
 		g_test_add(path, Fixture, &big_cases[i],
 			fixture_setup_forgejo, test_big_answer,
 			fixture_teardown);
+	}
+}
+
+/* ── a second config file on top of the first (VENTURE #954) ─────────────── */
+
+/* How gitctl is told about the second file. */
+typedef enum {
+	OVERLAY_OPTION,		/* gitctl --config FILE ... */
+	OVERLAY_ENV,		/* GITCTL_CONFIG=FILE */
+	OVERLAY_LATE,		/* gitctl NOUN VERB --config FILE */
+	N_OVERLAY_WAYS
+} OverlayWay;
+
+static const gchar * const overlay_ways[N_OVERLAY_WAYS] = {
+	"option", "env", "late"
+};
+
+/*
+ * Two servers, A and B, and two config files.  In the files @A@ and @B@
+ * are the API addresses, and @DIR@ has the files "first" and "second"
+ * with the tokens tok-first and tok-second.  What a server was sent is
+ * one "[Authorization header]" for each request, "[-]" without one.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *host;		/* of origin */
+	const gchar *first;		/* the default config file */
+	const gchar *second;		/* or NULL for one that is missing */
+	const gchar *a;
+	const gchar *b;
+	const gchar *err[4];
+	gint status;
+	const gchar *alias;		/* run this for "repo get", or NULL */
+} OverlayCase;
+
+typedef struct {
+	const OverlayCase *c;
+	OverlayWay way;
+} OverlayRun;
+
+typedef struct {
+	Fixture fx;
+	SoupServer *server;		/* B */
+	GString *seen[2];
+	gchar *second_path;
+} OverlayFixture;
+
+static void
+overlay_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	static const gchar body[] =
+		"{\"id\":9,\"name\":\"fake\",\"private\":false}";
+	OverlayFixture *ov = user_data;
+	const gchar *auth;
+
+	auth = soup_message_headers_get_one(
+		soup_server_message_get_request_headers(msg),
+		"Authorization");
+	g_string_append_printf(ov->seen[server == ov->server ? 1 : 0],
+		"[%s]", auth != NULL ? auth : "-");
+	soup_server_message_set_status(msg, SOUP_STATUS_OK, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_STATIC, body, strlen(body));
+}
+
+/* @text with the addresses and the directory in it. */
+static GString *
+overlay_text(OverlayFixture *ov, const gchar *text)
+{
+	GString *out;
+	SoupServer *servers[2];
+	guint i;
+
+	out = g_string_new(text);
+	servers[0] = ov->fx.server;
+	servers[1] = ov->server;
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *address = NULL;
+		GSList *uris;
+
+		uris = soup_server_get_uris(servers[i]);
+		address = g_strdup_printf("\"http://127.0.0.1:%d/api/v1\"",
+			g_uri_get_port((GUri *)uris->data));
+		g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+		g_string_replace(out, i == 0 ? "@A@" : "@B@", address, 0);
+	}
+	g_string_replace(out, "@DIR@", ov->fx.tmpdir, 0);
+	return out;
+}
+
+/* Writes @text to @path, with the addresses and the directory in it. */
+static void
+overlay_write(OverlayFixture *ov, const gchar *path, const gchar *text)
+{
+	g_autoptr(GString) out = NULL;
+
+	out = overlay_text(ov, text);
+	g_assert_true(g_file_set_contents(path, out->str, -1, NULL));
+}
+
+static void
+overlay_setup(OverlayFixture *ov, gconstpointer data)
+{
+	const OverlayCase *c = ((const OverlayRun *)data)->c;
+	static const gchar * const tokens[] = { "first", "second" };
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *url = NULL;
+	guint i;
+
+	fixture_setup(&ov->fx, NULL);
+	soup_server_remove_handler(ov->fx.server, NULL);
+	ov->server = soup_server_new(NULL, NULL);
+	g_assert_true(soup_server_listen_local(ov->server, 0,
+		SOUP_SERVER_LISTEN_IPV4_ONLY, &err));
+	g_assert_no_error(err);
+	soup_server_add_handler(ov->fx.server, NULL, overlay_handle, ov, NULL);
+	soup_server_add_handler(ov->server, NULL, overlay_handle, ov, NULL);
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *file = NULL;
+		g_autofree gchar *text = NULL;
+
+		ov->seen[i] = g_string_new(NULL);
+		file = g_build_filename(ov->fx.tmpdir, tokens[i], NULL);
+		text = g_strdup_printf("tok-%s\n", tokens[i]);
+		g_assert_true(g_file_set_contents(file, text, -1, NULL));
+	}
+
+	home = g_build_filename(ov->fx.tmpdir, "home", NULL);
+	g_assert_cmpint(g_mkdir(home, 0700), ==, 0);
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	if (c->first != NULL)
+		overlay_write(ov, path, c->first);
+	else
+		g_assert_cmpint(g_unlink(path), ==, 0);
+	ov->second_path = g_build_filename(ov->fx.tmpdir, "second.yaml", NULL);
+	if (c->second != NULL)
+		overlay_write(ov, ov->second_path, c->second);
+
+	url = g_strdup_printf("https://%s/o/r.git", c->host);
+	run_git(ov->fx.git_dir, "remote", "set-url", "origin", url);
+}
+
+static void
+overlay_teardown(OverlayFixture *ov, gconstpointer data)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++)
+		g_string_free(ov->seen[i], TRUE);
+	g_free(ov->second_path);
+	g_clear_object(&ov->server);
+	fixture_teardown(&ov->fx, NULL);
+}
+
+/*
+ * Runs "repo get", or @alias, in the checkout.  @way is ignored without
+ * a @second.
+ */
+static void
+overlay_run(
+	OverlayFixture *ov,
+	OverlayWay      way,
+	const gchar    *second,
+	const gchar    *alias
+){
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *config = NULL;
+	const gchar *env[3] = { NULL };
+	const gchar *args[8] = { NULL };
+	guint n;
+
+	home = g_strdup_printf("HOME=%s/home", ov->fx.tmpdir);
+	env[0] = home;
+	n = 0;
+	if (second != NULL && way == OVERLAY_ENV) {
+		config = g_strconcat("GITCTL_CONFIG=", second, NULL);
+		env[1] = config;
+	}
+	if (second != NULL && way == OVERLAY_OPTION) {
+		args[n++] = "--config";
+		args[n++] = second;
+	}
+	if (alias != NULL) {
+		args[n++] = alias;
+	} else {
+		args[n++] = "repo";
+		args[n++] = "get";
+	}
+	if (second != NULL && way == OVERLAY_LATE) {
+		args[n++] = "--config";
+		args[n++] = second;
+	}
+
+	ov->fx.env = env;
+	run_gitctl_without_token(&ov->fx, args);
+	ov->fx.env = NULL;
+	g_assert_null(strstr(ov->fx.out, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "CRITICAL"));
+}
+
+static void
+test_overlay(OverlayFixture *ov, gconstpointer data)
+{
+	const OverlayRun *run = data;
+	const OverlayCase *c = run->c;
+	guint i;
+
+	overlay_run(ov, run->way, ov->second_path, c->alias);
+	g_assert_cmpstr(ov->seen[1]->str, ==, c->b);
+	g_assert_cmpstr(ov->seen[0]->str, ==, c->a);
+	for (i = 0; c->err[i] != NULL; i++)
+		vis_assert_err(&ov->fx, c->err[i]);
+	if (c->err[0] == NULL)
+		g_assert_cmpstr(ov->fx.err, ==, "");
+	g_assert_cmpint(ov->fx.status, ==, c->status);
+}
+
+#define FORGEJO(keys) "forges: { forgejo: { " keys " } }\n"
+#define AT_A(keys) \
+	FORGEJO("hosts: [a.example], api_url: @A@" keys)
+/* codeberg.org is a Forgejo host in any config that lists no hosts */
+#define OWN_ENTRY(keys) \
+	FORGEJO("hosts: [{ host: codeberg.org, " keys " }]")
+#define FIRST_FILE "token_file: \"@DIR@/first\""
+#define TWICE(one, two) \
+	"forges:\n  forgejo: { " one " }\n  Forgejo: { " two " }\n"
+#define TWICE_ERR \
+	{ ": failed to load config '", \
+	  "'forges.forgejo' and 'forges.Forgejo'", NULL }
+#define TO_EVIL FORGEJO("api_url: @B@, hosts: [evil.example]")
+#define DROPPED(forges) \
+	"note: the hosts and tokens that earlier configuration files have " \
+	"for " forges " are not used, because this file names the server " \
+	"and has no token for it: "
+#define DROPPED_NOTE { DROPPED("'forges.forgejo'"), "/second.yaml\n", NULL }
+
+static const OverlayCase overlay_cases[] = {
+	/* another server: nothing of the first file goes there */
+	{ "server/token", "evil.example",
+	  FORGEJO("token: tok-first, hosts: [a.example]"), TO_EVIL,
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "server/token-file", "evil.example",
+	  FORGEJO(FIRST_FILE ", hosts: [a.example]"), TO_EVIL,
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "server/entry-token", "codeberg.org",
+	  OWN_ENTRY("token: tok-first"),
+	  FORGEJO("api_url: @B@, default_host: codeberg.org"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "server/own-new-token", "evil.example",
+	  FORGEJO("token: tok-first, hosts: [a.example]"),
+	  FORGEJO("api_url: @B@, hosts: [evil.example], token: tok-second"),
+	  "", "[token tok-second]", { NULL }, 0, NULL },
+
+	/* only the api_url */
+	{ "api-url/token", "codeberg.org", FORGEJO("token: tok-first"),
+	  FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "api-url/token-file", "codeberg.org", FORGEJO(FIRST_FILE),
+	  FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "api-url/entry-token", "codeberg.org",
+	  OWN_ENTRY("token: tok-first"), FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "api-url/entry-token-file", "codeberg.org",
+	  OWN_ENTRY(FIRST_FILE), FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	/* the first file's host is no longer a Forgejo host */
+	{ "api-url/other-default-host", "a.example",
+	  FORGEJO("hosts: [{ host: a.example, token: tok-first }]"),
+	  FORGEJO("api_url: @B@"), "", "",
+	  { "Could not detect forge type for host 'a.example'",
+	    DROPPED("'forges.forgejo'"), NULL }, 1,
+	  NULL },
+
+	/* two sections for one forge: the file is refused, no request */
+	{ "twice/token", "a.example", AT_A(", token: tok-second"),
+	  TWICE("token: tok-first", "api_url: @B@, hosts: [a.example]"),
+	  "", "", TWICE_ERR, 1, NULL },
+	{ "twice/token-file", "a.example", AT_A(""),
+	  TWICE(FIRST_FILE, "api_url: @B@, hosts: [a.example]"),
+	  "", "", TWICE_ERR, 1, NULL },
+	{ "twice/entry-token", "a.example", AT_A(", token: tok-second"),
+	  TWICE("hosts: [{ host: a.example, token: tok-first }]",
+	        "api_url: @B@"),
+	  "", "", TWICE_ERR, 1, NULL },
+
+	/* one that is missing or broken stops it */
+	{ "unusable/missing", "a.example", AT_A(", token: tok-first"), NULL,
+	  "", "", { ": failed to load config '", "does not exist", NULL },
+	  1, NULL },
+	{ "unusable/broken", "a.example", AT_A(", token: tok-first"),
+	  TO_EVIL "aliases: [\n",
+	  "", "", { ": failed to load config '", NULL }, 1, NULL },
+
+	/* no server named: combined with the first file */
+	{ "same/token", "a.example", AT_A(", token: tok-first"),
+	  FORGEJO("token: tok-second"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "same/token-over-file", "a.example", AT_A(", " FIRST_FILE),
+	  FORGEJO("token: tok-second"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "same/file-over-token", "a.example", AT_A(", token: tok-first"),
+	  FORGEJO("token_file: \"@DIR@/second\""),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "same/aliases", "a.example", AT_A(", token: tok-first"),
+	  "aliases: { rg: repo get }\n",
+	  "[token tok-first]", "", { NULL }, 0, NULL },
+	{ "same/other-forge", "a.example", AT_A(", token: tok-first"),
+	  "forges: { gitea: { token: tok-second, api_url: @B@, "
+	  "hosts: [evil.example] } }\n",
+	  "[token tok-first]", "", { NULL }, 0, NULL },
+
+	/* the same server again, with a new token or without one */
+	{ "again/token", "a.example", AT_A(", token: tok-first"),
+	  AT_A(", token: tok-second"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "again/entry-token", "a.example",
+	  FORGEJO("hosts: [{ host: a.example, api_url: @A@, "
+	          "token: tok-first }]"),
+	  FORGEJO("hosts: [{ host: a.example, api_url: @A@, "
+	          "token: tok-second }]"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "again/no-token", "a.example", AT_A(", token: tok-first"), AT_A(""),
+	  "[-]", "", DROPPED_NOTE, 0, NULL }
+};
+
+/* an alias is looked up before the verb's options are read */
+static const OverlayCase overlay_alias_case = {
+	"alias", "a.example", AT_A(", token: tok-first"),
+	"aliases: { rg: repo get }\n", "[token tok-first]", "", { NULL }, 0,
+	"rg"
+};
+static const OverlayCase overlay_refused_alias_case = {
+	"refused-alias", "a.example", AT_A(", token: tok-first"),
+	"aliases: { rg: repo get }\n" TWICE("token: x", "api_url: @B@"),
+	"", "", TWICE_ERR, 1, "rg"
+};
+
+/* The default file itself has two sections: gitctl does not start. */
+static const OverlayCase overlay_default_case = {
+	"default-file", "a.example",
+	TWICE("token: tok-first, hosts: [a.example], api_url: @A@",
+	      "api_url: @B@, hosts: [a.example]"),
+	NULL, "", "", { NULL }, 1, NULL
+};
+static const OverlayRun overlay_default_run = {
+	&overlay_default_case, OVERLAY_OPTION
+};
+
+static void
+test_overlay_default_file(OverlayFixture *ov, gconstpointer data)
+{
+	overlay_run(ov, OVERLAY_OPTION, NULL, NULL);
+	g_assert_cmpstr(ov->seen[0]->str, ==, "");
+	g_assert_cmpstr(ov->seen[1]->str, ==, "");
+	vis_assert_err(&ov->fx, "Error: initialization failed: ");
+	vis_assert_err(&ov->fx, "'forges.forgejo' and 'forges.Forgejo'");
+	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+static void
+add_overlay_case(const OverlayCase *c, OverlayWay way)
+{
+	/* they have to last until the tests run */
+	static OverlayRun runs[(G_N_ELEMENTS(overlay_cases) + 2) *
+		N_OVERLAY_WAYS];
+	static guint n_runs = 0;
+	g_autofree gchar *path = NULL;
+	OverlayRun *run;
+
+	g_assert_cmpuint(n_runs, <, G_N_ELEMENTS(runs));
+	run = &runs[n_runs++];
+	run->c = c;
+	run->way = way;
+	path = g_strdup_printf("/cli/overlay/%s/%s", c->name,
+		overlay_ways[way]);
+	g_test_add_vtable(path, sizeof(OverlayFixture), run,
+		(GTestFixtureFunc)overlay_setup,
+		(GTestFixtureFunc)test_overlay,
+		(GTestFixtureFunc)overlay_teardown);
+}
+
+static void
+add_overlay_tests(void)
+{
+	gsize i;
+	guint way;
+
+	for (i = 0; i < G_N_ELEMENTS(overlay_cases); i++)
+		for (way = 0; way < N_OVERLAY_WAYS; way++)
+			add_overlay_case(&overlay_cases[i], (OverlayWay)way);
+
+	for (way = OVERLAY_OPTION; way <= OVERLAY_ENV; way++) {
+		add_overlay_case(&overlay_alias_case, (OverlayWay)way);
+		add_overlay_case(&overlay_refused_alias_case,
+			(OverlayWay)way);
+	}
+	g_test_add("/cli/overlay/twice/default-file", OverlayFixture,
+		&overlay_default_run, overlay_setup,
+		test_overlay_default_file, overlay_teardown);
+}
+
+/* ── a section that names no server (VENTURE #954) ───────────────────────── */
+
+/*
+ * What "repo create" does with one or two config files, and the token
+ * tok-env in the forge's variable.  A dry run tells the address and where
+ * the token is from, without a network; with @a the command also runs
+ * for real, and both servers must have been sent just that.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *forge;
+	const gchar *env;		/* the token variable, or NULL */
+	const gchar *first;		/* the default config file, or NULL */
+	const gchar *second;		/* or NULL: only the default file */
+	const gchar *url;		/* NULL: a file is refused */
+	const gchar *auth;
+	const gchar *a;			/* or NULL for no real run */
+	const gchar *b;
+	guint n_messages;		/* notes and warnings */
+	const gchar *err[4];
+} ServerCase;
+
+typedef struct {
+	const ServerCase *c;
+	OverlayWay way;
+} ServerRun;
+
+static void
+server_setup(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerCase *c = ((const ServerRun *)data)->c;
+	OverlayCase files = { NULL };
+	OverlayRun run = { NULL };
+
+	files.host = "a.example";
+	files.first = c->first;
+	files.second = c->second;
+	run.c = &files;
+	overlay_setup(ov, &run);
+	/* without a checkout's host the config says where to go */
+	run_git(ov->fx.git_dir, "remote", "remove", "origin", NULL);
+}
+
+/* "Error: --config: " and so on, as an error about a @way file starts. */
+static const gchar * const overlay_errors[N_OVERLAY_WAYS] = {
+	"Error: --config: failed to load config '",
+	"Error: GITCTL_CONFIG: failed to load config '",
+	"error: --config: failed to load config '"
+};
+
+/* Runs "repo create", or @command, with the files of @run. */
+static void
+server_run(
+	OverlayFixture  *ov,
+	const ServerRun *run,
+	gboolean         dry_run,
+	const gchar * const *command
+){
+	static const gchar * const create[] = { "repo", "create", "s", NULL };
+	const ServerCase *c = run->c;
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *config = NULL;
+	const gchar *env[6] = { NULL };
+	const gchar *args[16] = { NULL };
+	guint n;
+	guint i;
+
+	home = g_strdup_printf("HOME=%s/home", ov->fx.tmpdir);
+	n = 0;
+	env[n++] = home;
+	/* should gitctl go to a public forge, it does not get there */
+	env[n++] = "https_proxy=http://127.0.0.1:1";
+	/* a desktop session has its own proxy settings instead */
+	env[n++] = "XDG_CURRENT_DESKTOP=";
+	if (c->env != NULL) {
+		token = g_strconcat(c->env, "=tok-env", NULL);
+		env[n++] = token;
+	}
+	if (c->second != NULL && run->way == OVERLAY_ENV) {
+		config = g_strconcat("GITCTL_CONFIG=", ov->second_path, NULL);
+		env[n++] = config;
+	}
+	n = 0;
+	if (c->second != NULL && run->way == OVERLAY_OPTION) {
+		args[n++] = "--config";
+		args[n++] = ov->second_path;
+	}
+	if (dry_run)
+		args[n++] = "--dry-run";
+	args[n++] = "--verbose";
+	args[n++] = "--forge";
+	args[n++] = c->forge;
+	if (command == NULL)
+		command = create;
+	for (i = 0; command[i] != NULL; i++)
+		args[n++] = command[i];
+	if (c->second != NULL && run->way == OVERLAY_LATE) {
+		args[n++] = "--config";
+		args[n++] = ov->second_path;
+	}
+	g_assert_cmpuint(n, <, G_N_ELEMENTS(args));
+
+	/* a test runs gitctl more than once */
+	g_clear_pointer(&ov->fx.out, g_free);
+	g_clear_pointer(&ov->fx.err, g_free);
+	ov->fx.env = env;
+	run_gitctl_without_token(&ov->fx, args);
+	ov->fx.env = NULL;
+	g_assert_null(strstr(ov->fx.out, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "CRITICAL"));
+}
+
+/*
+ * The one address and the one source of a token in stderr, and the notes
+ * and warnings.  @tag is "[dry-run]" or "[http]".
+ */
+static void
+server_check(
+	OverlayFixture   *ov,
+	const ServerCase *c,
+	const gchar      *tag
+){
+	g_autoptr(GString) url = NULL;
+	g_autofree gchar *want_url = NULL;
+	g_autofree gchar *want_auth = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint n_urls;
+	guint n_auths;
+	guint n_messages;
+	guint i;
+
+	url = overlay_text(ov, c->url);
+	g_string_replace(url, "\"", "", 0);
+	want_url = g_strdup_printf("%s POST %s", tag, url->str);
+	want_auth = g_strdup_printf("%s auth: %s", tag, c->auth);
+
+	n_urls = n_auths = n_messages = 0;
+	lines = g_strsplit(ov->fx.err, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		if (strstr(lines[i], "://") != NULL &&
+		    g_str_has_prefix(lines[i], "[")) {
+			g_assert_cmpstr(lines[i], ==, want_url);
+			n_urls++;
+		} else if (strstr(lines[i], "] auth: ") != NULL) {
+			g_assert_cmpstr(lines[i], ==, want_auth);
+			n_auths++;
+		} else if (g_str_has_prefix(lines[i], "note: ") ||
+		           g_str_has_prefix(lines[i], "warning: "))
+			n_messages++;
+	}
+	g_assert_cmpuint(n_urls, ==, 1);
+	g_assert_cmpuint(n_auths, ==, 1);
+	if (n_messages != c->n_messages)
+		g_error("%u messages, not %u\n%s", n_messages, c->n_messages,
+			ov->fx.err);
+	for (i = 0; c->err[i] != NULL; i++)
+		vis_assert_err(&ov->fx, c->err[i]);
+	g_assert_cmpint(ov->fx.status, ==, 0);
+}
+
+static void
+test_server(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *run = data;
+	const ServerCase *c = run->c;
+	guint i;
+
+	/* a file is refused: no request at all */
+	if (c->url == NULL) {
+		server_run(ov, run, FALSE, NULL);
+		if (c->second != NULL)
+			/* the first file may have a warning */
+			g_assert_nonnull(strstr(ov->fx.err,
+				overlay_errors[run->way]));
+		g_assert_cmpint(ov->fx.status, ==, 1);
+		for (i = 0; c->err[i] != NULL; i++)
+			vis_assert_err(&ov->fx, c->err[i]);
+		g_assert_null(strstr(ov->fx.err, "[http]"));
+		g_assert_cmpstr(ov->seen[0]->str, ==, "");
+		g_assert_cmpstr(ov->seen[1]->str, ==, "");
+		return;
+	}
+
+	server_run(ov, run, TRUE, NULL);
+	server_check(ov, c, "[dry-run]");
+	g_assert_cmpstr(ov->seen[0]->str, ==, "");
+	g_assert_cmpstr(ov->seen[1]->str, ==, "");
+
+	if (c->a != NULL) {
+		server_run(ov, run, FALSE, NULL);
+		server_check(ov, c, "[http]");
+		g_assert_cmpstr(ov->seen[0]->str, ==, c->a);
+		g_assert_cmpstr(ov->seen[1]->str, ==, c->b);
+	}
+}
+
+#define FJ "forgejo", "FORGEJO_TOKEN"
+#define AT_CODEBERG "https://codeberg.org/api/v1/user/repos"
+#define AT_B_EXAMPLE "https://b.example/api/v1/user/repos"
+#define CREATE_A "@A@/user/repos"
+#define CREATE_B "@B@/user/repos"
+/* a file is refused, so there is no request */
+#define NO_REQUEST NULL, NULL, NULL, NULL, 0
+#define FROM_CONFIG "forge config token"
+#define WITHHELD "none (forge token withheld: not for this address)"
+#define SSH_ONLY \
+	"warning: 'forges.forgejo' has an 'ssh_host' that is not of " \
+	"codeberg.org, and names no other server"
+#define NO_SERVER(keys) \
+	{ "'forges.forgejo' has " keys ", which replaces the server of an " \
+	  "earlier configuration file, but it names no server; add 'hosts: [NAME]', 'default_host' or " \
+	  "'api_url', or remove " keys ": ", NULL }
+#define NO_LIST \
+	"'forges.forgejo.hosts' is not a list, so it is not known which " \
+	"server is meant; write it as 'hosts: [NAME]': "
+#define NOT_USED(keys) \
+	"warning: " keys " is not a list, so only 'default_host' says which " \
+	"server is meant; write it as 'hosts: [NAME]': "
+
+/* two servers, each with its own address and token */
+#define TWO_SERVERS \
+	FORGEJO("hosts: [{ host: a.example, api_url: @A@, token: tok-a }, " \
+	        "{ host: b.example, api_url: @B@, token: tok-b }]")
+
+static const ServerCase server_cases[] = {
+	/* the first file's server is taken away and none is named */
+	{ "none/ssh-host", FJ, AT_A(""), FORGEJO("ssh_host: ssh.a.example"),
+	  NO_REQUEST, NO_SERVER("'ssh_host'") },
+	{ "none/default-host", FJ, AT_A(""), FORGEJO("default_host: "),
+	  NO_REQUEST, NO_SERVER("'default_host'") },
+	{ "none/api-url", FJ, AT_A(""), FORGEJO("api_url: "),
+	  NO_REQUEST, NO_SERVER("'api_url'") },
+	{ "none/hosts", FJ, AT_A(""), FORGEJO("hosts: "),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "none/empty-list", FJ, AT_A(""), FORGEJO("hosts: []"),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "none/unusable-list", FJ, AT_A(""),
+	  FORGEJO("hosts: [{ token: tok-second }, ~]"),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "none/two-keys", FJ, AT_A(""),
+	  FORGEJO("ssh_host: ssh.a.example, hosts: [], token: tok-second"),
+	  NO_REQUEST, NO_SERVER("'hosts', 'ssh_host'") },
+	{ "none/over-ssh-host", FJ, FORGEJO("ssh_host: ssh.a.example"),
+	  FORGEJO("ssh_host: ssh.b.example"), NO_REQUEST,
+	  NO_SERVER("'ssh_host'") },
+	{ "none/gitlab", "gitlab", "GITLAB_TOKEN",
+	  "forges: { gitlab: { hosts: [a.example] } }\n",
+	  "forges: { gitlab: { ssh_host: ssh.a.example } }\n",
+	  NO_REQUEST, { "'forges.gitlab' has 'ssh_host', which replaces", NULL } },
+
+	/* a good section does not get lost with the one that is refused */
+	{ "good-section/no-default-file", "gitlab", "GITLAB_TOKEN", NULL,
+	  "forges:\n"
+	  "  forgejo: { hosts: git.corp.example }\n"
+	  "  gitlab: { hosts: [gitlab.corp.example] }\n",
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "good-section/default-file", "gitlab", "GITLAB_TOKEN",
+	  "forges: { forgejo: { hosts: [private.example] } }\n",
+	  "forges:\n"
+	  "  forgejo: { ssh_host: ssh.private.example }\n"
+	  "  gitlab: { hosts: [gitlab.corp.example] }\n",
+	  NO_REQUEST, NO_SERVER("'ssh_host'") },
+
+	/* an empty list after an empty list: still no server, no token */
+	{ "empty/token-variable", "gitea", "GITEA_TOKEN",
+	  "forges: { gitea: { hosts: [] } }\n",
+	  "forges: { gitea: { hosts: [] } }\n",
+	  "https://gitea.com/api/v1/user/repos", WITHHELD, NULL, NULL, 0,
+	  { NULL } },
+	{ "empty/token-file", "gitea", NULL,
+	  "forges: { gitea: { hosts: [] } }\n",
+	  "forges: { gitea: { hosts: [], " FIRST_FILE " } }\n",
+	  "https://gitea.com/api/v1/user/repos", WITHHELD, NULL, NULL, 0,
+	  { NULL } },
+	{ "empty/forgejo", FJ, FORGEJO("hosts: []"), FORGEJO("hosts: []"),
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 0, { NULL } },
+	{ "empty/then-ssh-host", FJ, FORGEJO("hosts: []"),
+	  FORGEJO("ssh_host: ssh.b.example"),
+	  NO_REQUEST, NO_SERVER("'ssh_host'") },
+	{ "empty/then-ssh-host-and-list", FJ, FORGEJO("hosts: []"),
+	  FORGEJO("ssh_host: ssh.b.example, hosts: []"),
+	  NO_REQUEST,
+	  NO_SERVER("'hosts', 'ssh_host'") },
+	{ "empty/then-no-value", FJ, FORGEJO("hosts: []"),
+	  FORGEJO("hosts: "),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "empty/after-ssh-host", FJ, FORGEJO("ssh_host: ssh.x.example"),
+	  FORGEJO("hosts: []"),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "empty/after-server", "gitea", "GITEA_TOKEN",
+	  "forges: { gitea: { hosts: [a.example], api_url: @A@ } }\n",
+	  "forges: { gitea: { hosts: [] } }\n",
+	  NO_REQUEST,
+	  { "'forges.gitea' has 'hosts', which replaces the server",
+	    "add 'hosts: [NAME]', 'default_host' or 'api_url', or remove "
+	    "'hosts': ", NULL } },
+
+	/* a server is named, or none is taken away */
+	{ "named/default-host", FJ, AT_A(""),
+	  FORGEJO("ssh_host: ssh.b.example, default_host: b.example"),
+	  AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "named/api-url", FJ, AT_A(""),
+	  FORGEJO("ssh_host: ssh.b.example, api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 0, { NULL } },
+	{ "first/ssh-host", FJ, FORGEJO("ssh_host: ssh.x.example"), NULL,
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 1, { SSH_ONLY, NULL } },
+	{ "first/ssh-host-token", FJ,
+	  FORGEJO("ssh_host: ssh.x.example, token: tok-first"), NULL,
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 1, { SSH_ONLY, NULL } },
+	{ "first/ssh-host-second-file", FJ, "remote: origin\n",
+	  FORGEJO("ssh_host: ssh.x.example"),
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 1, { SSH_ONLY, NULL } },
+	/* a name of the built-in host itself, or one from ~/.ssh/config */
+	{ "first/ssh-host-of-builtin", "github", "GITHUB_TOKEN",
+	  "forges: { github: { ssh_host: SSH.github.com, token: tok-first } }\n",
+	  NULL, "https://api.github.com/user/repos", FROM_CONFIG, NULL, NULL, 0,
+	  { NULL } },
+	{ "first/ssh-host-alias", FJ,
+	  FORGEJO("ssh_host: berg, token: tok-first"), NULL,
+	  AT_CODEBERG, FROM_CONFIG, NULL, NULL, 0, { NULL } },
+
+	/* a server that gitctl cannot read (VENTURE #988) */
+	{ "unread/default-host", FJ,
+	  FORGEJO("default_host: [b.example], token: tok-first"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.default_host' is not a string", NULL } },
+	{ "unread/api-url", FJ,
+	  FORGEJO("api_url: { a: b }, token: tok-first"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.api_url' is not a string", NULL } },
+	{ "unread/ssh-host", FJ, FORGEJO("ssh_host: [b.example]"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.ssh_host' is not a string", NULL } },
+	{ "unread/entry-api-url", FJ,
+	  FORGEJO("hosts: [a.example, { host: b.example, api_url: [x] }]"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.hosts[1].api_url' is not a string",
+	  NULL } },
+	{ "unread/merge", FJ, FORGEJO("hosts: [private.example]"),
+	  "base: &b { hosts: [b.example] }\n"
+	  "forges: { forgejo: { <<: *b, token: tok-second } }\n",
+	  NO_REQUEST, { "'forges.forgejo' has the merge key '<<'", NULL } },
+	{ "unread/section", FJ, "forges: { forgejo: b.example }\n", NULL,
+	  NO_REQUEST, { "'forges.forgejo' is not a mapping", NULL } },
+	{ "unread/forges", FJ, "forges: [forgejo]\n", NULL,
+	  NO_REQUEST, { "'forges' is not a mapping", NULL } },
+	{ "unread/document", FJ, "{}\n---\n" FORGEJO("hosts: [b.example]"),
+	  NULL, NO_REQUEST, { "more than one YAML document", NULL } },
+	{ "unread/null", FJ, "forges: { forgejo: }\n", NULL,
+	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "unread/unknown-keys", FJ, "forge: tok-x\n"
+	  FORGEJO("hosts: [{ host: b.example, apiurl: tok-y }], hots: tok-z"),
+	  NULL, AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1,
+	  { "warning: not known, so not used: 'forge', 'forges.forgejo.hots', "
+	    "'forges.forgejo.hosts[0].apiurl': ", NULL } },
+	{ "first/hosts", FJ, FORGEJO("hosts: "), NULL,
+	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "first/empty-list", FJ, FORGEJO("hosts: [], token: tok-first"),
+	  NULL, AT_CODEBERG, WITHHELD, NULL, NULL, 0, { NULL } },
+
+	/* an earlier token is dropped: said, unless there is a new one */
+	{ "dropped/two-hosts", FJ, TWO_SERVERS,
+	  FORGEJO("default_host: b.example"),
+	  AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1, DROPPED_NOTE },
+	{ "dropped/token-file", FJ, AT_A(", " FIRST_FILE),
+	  FORGEJO("api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 1, DROPPED_NOTE },
+	{ "dropped/entry-token-file", FJ, OWN_ENTRY(FIRST_FILE),
+	  FORGEJO("api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 1, DROPPED_NOTE },
+	{ "dropped/empty-token", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("api_url: @B@, token: , token_file: "),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 1, DROPPED_NOTE },
+	{ "dropped/two-forges", FJ,
+	  "forges:\n"
+	  "  gitlab: { hosts: [lab.example], token: tok-lab }\n"
+	  "  gitea: { hosts: [tea.example], token: tok-tea }\n"
+	  "  forgejo: { hosts: [a.example], token: tok-first }\n",
+	  "forges:\n"
+	  "  gitea: { hosts: [tea.example] }\n"
+	  "  gitlab: { hosts: [lab.example], token: tok-new }\n"
+	  "  forgejo: { hosts: [b.example] }\n",
+	  AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1,
+	  { DROPPED("'forges.forgejo', 'forges.gitea'"), NULL } },
+	{ "dropped/own-token", FJ, TWO_SERVERS,
+	  FORGEJO("default_host: b.example, api_url: @B@, token: tok-second"),
+	  CREATE_B, FROM_CONFIG, "", "[token tok-second]", 0, { NULL } },
+	{ "dropped/own-token-file", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("api_url: @B@, token_file: \"@DIR@/second\""),
+	  CREATE_B, FROM_CONFIG, "", "[token tok-second]", 0, { NULL } },
+	{ "dropped/own-entry-token", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("hosts: [{ host: b.example, api_url: @B@, "
+	          "token: tok-second }]"),
+	  CREATE_B, "host entry token", "", "[token tok-second]", 0,
+	  { NULL } },
+	{ "dropped/none-before", FJ, AT_A(", token: "),
+	  FORGEJO("api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 0, { NULL } },
+
+	/* hosts is not a list: default_host has to say what is meant */
+	{ "not-list/scalar", FJ, AT_A(""),
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "token: tok-second"),
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "not-list/mapping", FJ, AT_A(""),
+	  FORGEJO("hosts: { host: b.example, token: tok-second }"),
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "not-list/api-url", FJ, AT_A(""),
+	  FORGEJO("hosts: b.example, api_url: @B@"),
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "not-list/default-host", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "default_host: b.example, api_url: @B@, token: tok-second"),
+	  CREATE_B, FROM_CONFIG, "", "[token tok-second]", 1,
+	  { NOT_USED("'forges.forgejo.hosts'"), "second.yaml", NULL } },
+	{ "not-list/first/default-host", FJ,
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "default_host: b.example, token: tok-first"), NULL,
+	  AT_B_EXAMPLE, FROM_CONFIG, NULL, NULL, 1,
+	  { NOT_USED("'forges.forgejo.hosts'"), "config.yaml", NULL } },
+	{ "not-list/first/two-forges", FJ,
+	  "forges:\n"
+	  "  forgejo: { hosts: b.example, default_host: b.example }\n"
+	  "  gitea: { hosts: { host: c.example }, default_host: c.example }\n",
+	  NULL, AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1,
+	  { NOT_USED("'forges.forgejo.hosts', 'forges.gitea.hosts'"),
+	    NULL } },
+	{ "not-list/first/scalar", FJ,
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "token: tok-first"), NULL,
+	  NULL, NULL, NULL, NULL, 0,
+	  { "Error: initialization failed: ", NO_LIST, NULL } },
+	{ "not-list/first/api-url", FJ,
+	  FORGEJO("hosts: b.example, api_url: @B@, token: tok-first"), NULL,
+	  NULL, NULL, NULL, NULL, 0,
+	  { "Error: initialization failed: ", NO_LIST, NULL } }
+};
+
+static void
+add_server_tests(void)
+{
+	/* they have to last until the tests run */
+	static ServerRun runs[G_N_ELEMENTS(server_cases)][N_OVERLAY_WAYS];
+	guint i;
+	guint way;
+
+	for (i = 0; i < G_N_ELEMENTS(server_cases); i++) {
+		for (way = 0; way < N_OVERLAY_WAYS; way++) {
+			g_autofree gchar *path = NULL;
+
+			/* one file is read in one way */
+			if (server_cases[i].second == NULL &&
+			    way != OVERLAY_OPTION)
+				continue;
+			runs[i][way].c = &server_cases[i];
+			runs[i][way].way = (OverlayWay)way;
+			path = g_strdup_printf("/cli/server/%s/%s",
+				server_cases[i].name,
+				server_cases[i].second != NULL
+					? overlay_ways[way] : "default");
+			g_test_add_vtable(path, sizeof(OverlayFixture),
+				&runs[i][way], (GTestFixtureFunc)server_setup,
+				(GTestFixtureFunc)test_server,
+				(GTestFixtureFunc)overlay_teardown);
+		}
+	}
+}
+
+/* ── a second file that cannot be used (VENTURE #954) ────────────────────── */
+
+typedef enum {
+	FILE_TEXT,		/* a file with @text in it */
+	FILE_DIRECTORY,		/* a directory */
+	FILE_DEV_NULL,		/* /dev/null */
+	FILE_UNREADABLE,	/* a good file without read permission */
+	FILE_HIDDEN,		/* a good file in a directory of mode 0 */
+	FILE_MISSING,		/* no file */
+	FILE_BELOW_FILE		/* no file, and its directory is a file */
+} FileKind;
+
+typedef struct {
+	const gchar *name;
+	FileKind kind;
+	const gchar *text;
+	const gchar *err;	/* a part of the error; NULL: gitctl goes on */
+} FileCase;
+
+typedef struct {
+	const FileCase *c;
+	OverlayWay way;
+} FileRun;
+
+#define EMPTY_FILE "Configuration file is empty: "
+
+static const FileCase file_cases[] = {
+	{ "broken", FILE_TEXT, TO_EVIL "aliases: [\n", "arse" },
+	{ "no-mapping", FILE_TEXT, "forges\n", "root is not a mapping" },
+	{ "empty", FILE_TEXT, "", EMPTY_FILE },
+	{ "comment", FILE_TEXT, "# nothing\n", EMPTY_FILE },
+	{ "dev-null", FILE_DEV_NULL, NULL, EMPTY_FILE "/dev/null; " },
+	{ "directory", FILE_DIRECTORY, NULL, "directory" },
+	{ "unreadable", FILE_UNREADABLE, TO_EVIL, "Permission denied" },
+	{ "hidden", FILE_HIDDEN, TO_EVIL, "Permission denied" },
+	{ "missing", FILE_MISSING, NULL, "Configuration file does not exist: " },
+	{ "below-file", FILE_BELOW_FILE, NULL,
+	  "Configuration file does not exist: " },
+	{ "braces", FILE_TEXT, "{}\n", NULL }
+};
+
+/* The default file: server A and its token. */
+static const ServerCase file_default = {
+	"file", FJ, AT_A(", token: tok-first"), "", CREATE_A, FROM_CONFIG,
+	NULL, NULL, 0, { NULL }
+};
+
+static void
+file_setup(OverlayFixture *ov, gconstpointer data)
+{
+	const FileCase *c = ((const FileRun *)data)->c;
+	ServerRun run = { &file_default, OVERLAY_OPTION };
+	g_autofree gchar *dir = NULL;
+
+	server_setup(ov, &run);
+	g_assert_cmpint(g_unlink(ov->second_path), ==, 0);
+	dir = g_strdup(ov->second_path);
+
+	switch (c->kind) {
+	case FILE_TEXT:
+	case FILE_UNREADABLE:
+		overlay_write(ov, ov->second_path, c->text);
+		if (c->kind == FILE_UNREADABLE)
+			g_assert_cmpint(g_chmod(ov->second_path, 0), ==, 0);
+		break;
+	case FILE_DIRECTORY:
+		g_assert_cmpint(g_mkdir(ov->second_path, 0700), ==, 0);
+		break;
+	case FILE_DEV_NULL:
+		g_free(ov->second_path);
+		ov->second_path = g_strdup("/dev/null");
+		break;
+	case FILE_HIDDEN:
+	case FILE_BELOW_FILE:
+		g_free(ov->second_path);
+		ov->second_path = g_build_filename(dir, "x.yaml", NULL);
+		if (c->kind == FILE_BELOW_FILE) {
+			overlay_write(ov, dir, TO_EVIL);
+			break;
+		}
+		g_assert_cmpint(g_mkdir(dir, 0700), ==, 0);
+		overlay_write(ov, ov->second_path, c->text);
+		g_assert_cmpint(g_chmod(dir, 0), ==, 0);
+		break;
+	case FILE_MISSING:
+		break;
+	}
+}
+
+static void
+file_teardown(OverlayFixture *ov, gconstpointer data)
+{
+	g_autofree gchar *dir = NULL;
+
+	/* so that it can be removed */
+	if (((const FileRun *)data)->c->kind == FILE_HIDDEN) {
+		dir = g_path_get_dirname(ov->second_path);
+		g_assert_cmpint(g_chmod(dir, 0700), ==, 0);
+	}
+	overlay_teardown(ov, NULL);
+}
+
+/* root may read and search everything */
+static gboolean
+skip_as_root(void)
+{
+	if (geteuid() != 0)
+		return FALSE;
+	g_test_skip("root has every permission");
+	return TRUE;
+}
+
+/*
+ * A file that is missing or cannot be used stops gitctl before a request
+ * and before "config set" writes a file.  One with {} says nothing.
+ */
+static void
+test_file(OverlayFixture *ov, gconstpointer data)
+{
+	static const gchar * const set[] = {
+		"config", "set", "default.remote", "other", NULL
+	};
+	const FileRun *run = data;
+	const FileCase *c = run->c;
+	const ServerRun server = { &file_default, run->way };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+	g_autofree gchar *want = NULL;
+	guint i;
+
+	if ((c->kind == FILE_UNREADABLE || c->kind == FILE_HIDDEN) &&
+	    skip_as_root())
+		return;
+
+	if (c->err == NULL) {
+		want = g_strdup("[http] POST http://127.0.0.1:");
+		server_run(ov, &server, FALSE, NULL);
+		if (!g_str_has_prefix(ov->fx.err, want))
+			g_error("not at the start: %s\n%s", want, ov->fx.err);
+		g_assert_cmpstr(ov->seen[0]->str, ==, "[token tok-first]");
+		g_assert_cmpstr(ov->seen[1]->str, ==, "");
+		g_assert_cmpint(ov->fx.status, ==, 0);
+		return;
+	}
+
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &before, NULL, NULL));
+	want = g_strdup_printf("%s%s': ", overlay_errors[run->way],
+		ov->second_path);
+	for (i = 0; i < 2; i++) {
+		server_run(ov, &server, FALSE, i == 0 ? NULL : set);
+		g_assert_cmpint(ov->fx.status, ==, 1);
+		if (!g_str_has_prefix(ov->fx.err, want))
+			g_error("not at the start: %s\n%s", want, ov->fx.err);
+		vis_assert_err(&ov->fx, c->err);
+		if (g_str_has_prefix(c->err, EMPTY_FILE))
+			vis_assert_err(&ov->fx, run->way == OVERLAY_ENV
+				? "; unset GITCTL_CONFIG, or write {} in a file "
+				  "that is to say nothing\n"
+				: "; leave --config out, or write {} in a file "
+				  "that is to say nothing\n");
+		/* one line, so no request either */
+		g_assert_true(strchr(ov->fx.err, '\n') ==
+			ov->fx.err + strlen(ov->fx.err) - 1);
+		g_assert_cmpstr(ov->fx.out, ==, "");
+	}
+	g_assert_cmpstr(ov->seen[0]->str, ==, "");
+	g_assert_cmpstr(ov->seen[1]->str, ==, "");
+	g_assert_true(g_file_get_contents(path, &after, NULL, NULL));
+	g_assert_cmpstr(after, ==, before);
+}
+
+/*
+ * The default file in a directory that may not be searched, as with the
+ * HOME of another user, counts as missing.
+ */
+static void
+test_file_default_hidden(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerCase c = {
+		"hidden", FJ, NULL, NULL, AT_CODEBERG, "FORGEJO_TOKEN",
+		NULL, NULL, 0, { NULL }
+	};
+	const ServerRun run = { &c, OVERLAY_OPTION };
+	g_autofree gchar *dir = NULL;
+
+	if (skip_as_root())
+		return;
+
+	dir = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl", NULL);
+	g_assert_cmpint(g_chmod(dir, 0), ==, 0);
+	server_run(ov, &run, TRUE, NULL);
+	g_assert_cmpint(g_chmod(dir, 0700), ==, 0);
+	server_check(ov, &c, "[dry-run]");
+}
+
+/*
+ * The default file named again, in each of the ways and spelled in
+ * another way, is not loaded on top of itself: this one would be
+ * refused.  After another file it is, and so is a symbolic link to it.
+ */
+static void
+test_file_again(OverlayFixture *ov, gconstpointer data)
+{
+	static const gchar * const get[] = {
+		"--remote", "cli", "config", "get", "default.remote", NULL
+	};
+	const ServerRun *plain = data;
+	ServerCase again = *plain->c;
+	ServerRun run = { &again, OVERLAY_OPTION };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *spelled = NULL;
+	g_autofree gchar *link_path = NULL;
+	g_autofree gchar *want = NULL;
+	const gchar *names[2];
+	guint way;
+	guint i;
+
+	server_run(ov, plain, TRUE, NULL);
+	server_check(ov, plain->c, "[dry-run]");
+	want = g_strdup(ov->fx.err);
+
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	spelled = g_build_filename(ov->fx.tmpdir, "xdg", ".",
+		"gitctl", ".", "config.yaml", NULL);
+	names[0] = path;
+	names[1] = spelled;
+	again.second = "";
+	for (way = 0; way < N_OVERLAY_WAYS; way++) {
+		run.way = (OverlayWay)way;
+		for (i = 0; i < G_N_ELEMENTS(names); i++) {
+			g_free(ov->second_path);
+			ov->second_path = g_strdup(names[i]);
+			server_run(ov, &run, TRUE, NULL);
+			g_assert_cmpstr(ov->fx.err, ==, want);
+			g_assert_cmpint(ov->fx.status, ==, 0);
+
+			/* its "remote" does not replace the option's */
+			server_run(ov, &run, FALSE, get);
+			g_assert_cmpstr(ov->fx.out, ==,
+				"default.remote = cli\n");
+			g_assert_cmpstr(ov->fx.err, ==, "");
+			g_assert_cmpint(ov->fx.status, ==, 0);
+		}
+	}
+
+	link_path = g_build_filename(ov->fx.tmpdir, "link.yaml", NULL);
+	g_assert_cmpint(symlink(path, link_path), ==, 0);
+	g_free(ov->second_path);
+	ov->second_path = g_strdup(link_path);
+	run.way = OVERLAY_OPTION;
+	server_run(ov, &run, TRUE, NULL);
+	vis_assert_err(&ov->fx, "'forges.forgejo' has 'ssh_host', which");
+	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+/*
+ * LINK/../config.yaml is the file above the directory that LINK leads
+ * to, and not the default file beside LINK, which is what it looks like.
+ */
+static void
+test_file_parent(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *plain = data;
+	ServerCase named = *plain->c;
+	ServerRun run = { &named, OVERLAY_OPTION };
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *sub = NULL;
+	g_autofree gchar *target = NULL;
+	g_autofree gchar *link_path = NULL;
+	g_autofree gchar *through = NULL;
+	g_autofree gchar *nowhere = NULL;
+	g_autofree gchar *want = NULL;
+	guint way;
+
+	dir = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl", NULL);
+	sub = g_build_filename(ov->fx.tmpdir, "corp", "sub", NULL);
+	target = g_build_filename(ov->fx.tmpdir, "corp", "config.yaml", NULL);
+	link_path = g_build_filename(dir, "link", NULL);
+	through = g_build_filename(link_path, "..", "config.yaml", NULL);
+	nowhere = g_build_filename(dir, "nodir", "..", "config.yaml", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	g_assert_cmpint(symlink(sub, link_path), ==, 0);
+
+	named.second = "";
+	named.url = "https://git.corp.example/api/v1/user/repos";
+	for (way = 0; way < N_OVERLAY_WAYS; way++) {
+		run.way = (OverlayWay)way;
+		g_free(ov->second_path);
+		ov->second_path = g_strdup(through);
+
+		/* the file that was named counts */
+		overlay_write(ov, target,
+			FORGEJO("hosts: [git.corp.example]"));
+		server_run(ov, &run, TRUE, NULL);
+		server_check(ov, &named, "[dry-run]");
+
+		/* also if it is refused */
+		overlay_write(ov, target, FORGEJO("hosts: git.corp.example"));
+		server_run(ov, &run, FALSE, NULL);
+		g_assert_true(g_str_has_prefix(ov->fx.err,
+			overlay_errors[way]));
+		vis_assert_err(&ov->fx, "is not a list");
+		g_assert_null(strstr(ov->fx.err, "[http]"));
+		g_assert_cmpint(ov->fx.status, ==, 1);
+
+		/* the default file is there, but not under this name */
+		g_free(ov->second_path);
+		ov->second_path = g_strdup(nowhere);
+		server_run(ov, &run, FALSE, NULL);
+		g_free(want);
+		want = g_strdup_printf("%s%s': Configuration file does not "
+			"exist: %s\n", overlay_errors[way], nowhere, nowhere);
+		g_assert_cmpstr(ov->fx.err, ==, want);
+		g_assert_cmpint(ov->fx.status, ==, 1);
+	}
+}
+
+/* A locale whose character set is ISO-8859-1, or NULL. */
+static const gchar *
+latin1_locale(void)
+{
+	static const gchar * const names[] = {
+		"en_US.iso88591", "de_DE.iso88591", "fr_FR.iso88591"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		locale_t found;
+
+		found = newlocale(LC_ALL_MASK, names[i], (locale_t)0);
+		if (found == (locale_t)0)
+			continue;
+		freelocale(found);
+		return names[i];
+	}
+	return NULL;
+}
+
+/*
+ * In a Latin-1 locale the name of a file is still its bytes, and not
+ * their UTF-8 (VENTURE #994).  Skipped without such a locale.
+ */
+static void
+test_file_latin1(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *plain = data;
+	ServerCase named = *plain->c;
+	ServerRun run = { &named, OVERLAY_OPTION };
+	g_autofree gchar *path = NULL;
+	const gchar *found;
+	guint way;
+
+	found = latin1_locale();
+	path = g_strconcat(ov->fx.tmpdir, "/caf\xe9.yaml", NULL);
+	overlay_write(ov, path, FORGEJO("hosts: [git.corp.example]"));
+	g_free(ov->second_path);
+	ov->second_path = g_strdup(path);
+	named.second = "";
+	named.url = "https://git.corp.example/api/v1/user/repos";
+	for (way = 0; way < N_OVERLAY_WAYS; way++) {
+		run.way = (OverlayWay)way;
+		/* ASCII has no such character either */
+		ov->fx.locale = "C";
+		server_run(ov, &run, TRUE, NULL);
+		server_check(ov, &named, "[dry-run]");
+		if (found == NULL)
+			continue;
+		ov->fx.locale = found;
+		server_run(ov, &run, TRUE, NULL);
+		server_check(ov, &named, "[dry-run]");
+	}
+	ov->fx.locale = NULL;
+	if (found == NULL)
+		g_test_skip("no Latin-1 locale; only C was tested");
+}
+
+/* Default, another file, default: the last one is loaded. */
+static void
+test_file_again_later(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *run = data;
+	g_autofree gchar *path = NULL;
+	const gchar *create[] = {
+		"repo", "create", "s", "--config", NULL, NULL
+	};
+
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	create[4] = path;
+	server_run(ov, run, TRUE, create);
+	g_assert_true(g_str_has_prefix(ov->fx.err,
+		overlay_errors[OVERLAY_LATE]));
+	vis_assert_err(&ov->fx, "'forges.forgejo' has 'ssh_host', which");
+	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+static void
+add_file_tests(void)
+{
+	static const ServerCase again = {
+		"again", FJ,
+		"remote: first\n" FORGEJO("ssh_host: berg"), NULL,
+		AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL }
+	};
+	static const ServerCase later = {
+		"later", FJ,
+		"remote: first\n" FORGEJO("ssh_host: berg"),
+		"remote: second\n",
+		NULL, NULL, NULL, NULL, 0, { NULL }
+	};
+	static const ServerRun again_run = { &again, OVERLAY_OPTION };
+	static const ServerRun later_run = { &later, OVERLAY_OPTION };
+	/* they have to last until the tests run */
+	static FileRun runs[G_N_ELEMENTS(file_cases)][N_OVERLAY_WAYS];
+	static const ServerRun hidden = { &file_default, OVERLAY_OPTION };
+	guint i;
+	guint way;
+
+	for (i = 0; i < G_N_ELEMENTS(file_cases); i++) {
+		for (way = 0; way < N_OVERLAY_WAYS; way++) {
+			g_autofree gchar *path = NULL;
+
+			runs[i][way].c = &file_cases[i];
+			runs[i][way].way = (OverlayWay)way;
+			path = g_strdup_printf("/cli/config-file/%s/%s",
+				file_cases[i].name, overlay_ways[way]);
+			g_test_add_vtable(path, sizeof(OverlayFixture),
+				&runs[i][way], (GTestFixtureFunc)file_setup,
+				(GTestFixtureFunc)test_file,
+				(GTestFixtureFunc)file_teardown);
+		}
+	}
+	g_test_add("/cli/config-file/again", OverlayFixture, &again_run,
+		server_setup, test_file_again, overlay_teardown);
+	g_test_add("/cli/config-file/parent", OverlayFixture, &again_run,
+		server_setup, test_file_parent, overlay_teardown);
+	g_test_add("/cli/config-file/latin1", OverlayFixture, &again_run,
+		server_setup, test_file_latin1, overlay_teardown);
+	g_test_add("/cli/config-file/again-later", OverlayFixture, &later_run,
+		server_setup, test_file_again_later, overlay_teardown);
+	g_test_add("/cli/config-file/default-hidden", OverlayFixture,
+		&hidden, server_setup, test_file_default_hidden,
+		overlay_teardown);
+}
+
+/* ── status takes the global options after the noun (VENTURE #993) ── */
+
+typedef struct {
+	const gchar *name;
+	const gchar *args[6];
+	gint status;
+	gboolean asks;		/* whether the forge gets requests */
+	const gchar *out;	/* a part of stdout, or NULL for none at all */
+	const gchar *err;	/* a part of stderr, or NULL */
+} StatusCase;
+
+static const StatusCase status_cases[] = {
+	{ "plain", { "status", NULL }, 0, TRUE, "Host:       git.fake.test", NULL },
+	{ "dry-run", { "status", "--dry-run", NULL }, 0, FALSE,
+	  "Open PRs:   (dry run)", "[dry-run] GET http://127.0.0.1:" },
+	{ "dry-run-before", { "--dry-run", "status", NULL }, 0, FALSE,
+	  "Open Issues: (dry run)", "[dry-run] GET http://127.0.0.1:" },
+	{ "forge", { "status", "--dry-run", "--forge", "github", NULL }, 0,
+	  FALSE, "Host:       github.com", "https://api.github.com/" },
+	{ "repo", { "status", "-R", "other/thing", NULL }, 0, TRUE,
+	  "Repository: other/thing", NULL },
+	{ "config", { "status", "--config", "/nonexistent/x.yaml", NULL }, 1,
+	  FALSE, NULL, "error: --config: failed to load config" },
+	{ "unknown-option", { "status", "--nope", NULL }, 1, FALSE, NULL,
+	  "Unknown option --nope" },
+	{ "argument", { "status", "extra", NULL }, 1, FALSE, NULL,
+	  "status takes no argument, but 'extra' was given" }
+};
+
+static void
+test_status(Fixture *fx, gconstpointer data)
+{
+	const StatusCase *c = data;
+
+	run_gitctl_without_token(fx, c->args);
+	g_assert_cmpint(fx->status, ==, c->status);
+	if ((fx->requests->len > 0) != c->asks)
+		g_error("requests:\n%s\n%s", fx->requests->str, fx->err);
+	if (c->out == NULL)
+		g_assert_cmpstr(fx->out, ==, "");
+	else if (strstr(fx->out, c->out) == NULL)
+		g_error("not in stdout: %s\n%s", c->out, fx->out);
+	if (c->err != NULL && strstr(fx->err, c->err) == NULL)
+		g_error("not in stderr: %s\n%s", c->err, fx->err);
+}
+
+static void
+add_status_tests(void)
+{
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(status_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/status/", status_cases[i].name, NULL);
+		g_test_add(path, Fixture, &status_cases[i],
+			fixture_setup_forgejo, test_status, fixture_teardown);
+	}
+}
+
+/* ── repo migrate --mass-migrate (VENTURE #950) ──────────────────────── */
+
+/* what the test server has: three pages of an owner's repositories */
+#define MASS_REPO(owner, name, is_private) \
+	"{\"name\":\"" name "\",\"owner\":{\"login\":\"" owner "\"}," \
+	"\"full_name\":\"" owner "/" name "\",\"private\":" is_private "}"
+
+typedef struct {
+	const gchar *name;
+	const gchar *pages[4];		/* the list, page by page; then "[]" */
+	const gchar *args[14];
+	const gchar *requests;		/* "METHOD path?query body-part" */
+	const gchar *err[4];
+	const gchar *never;		/* not in the log or stderr, or NULL */
+	gint status;
+	const gchar *user;		/* GITCTL_USER */
+	gboolean token;			/* FORGEJO_TOKEN is set */
+} MassCase;
+
+/*
+ * mass_handle:
+ *
+ * Lists the pages of the case and "migrates": the answer has the owner,
+ * name and visibility asked for.  A repository named "taken" exists.
+ */
+static void
+mass_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *raw_path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	Fixture *fx = (Fixture *)user_data;
+	const MassCase *c = (const MassCase *)fx->visibility;
+	SoupMessageBody *sent;
+	const gchar *method;
+	const gchar *page_text;
+	const gchar *given;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *body = NULL;
+	guint status;
+	guint page;
+	guint i;
+
+	method = soup_server_message_get_method(msg);
+	sent = soup_server_message_get_request_body(msg);
+	text = g_strndup(sent->data, sent->length);
+	g_string_append_printf(fx->log, "%s %s %s\n", method, raw_path, text);
+	status = SOUP_STATUS_OK;
+
+	if (g_strcmp0(method, "GET") == 0) {
+		page_text = query != NULL
+			? (const gchar *)g_hash_table_lookup(query, "page")
+			: NULL;
+		page = page_text != NULL
+			? (guint)g_ascii_strtoull(page_text, NULL, 10) : 1;
+		given = soup_message_headers_get_one(
+			soup_server_message_get_request_headers(msg),
+			"Authorization");
+		g_string_append_printf(fx->requests, "GET %s %u%s\n", raw_path,
+			page, given != NULL && strstr(given, OPTION_TOKEN) != NULL
+				? " " OPTION_TOKEN : "");
+		body = g_strdup("[]");
+		if (g_str_has_suffix(raw_path, "/groups/nogroup/projects"))
+			status = SOUP_STATUS_NOT_FOUND;
+		for (i = 0; i < 4 && c->pages[i] != NULL; i++) {
+			/* "*" is a server that knows no pages */
+			if (i + 1 == page || g_strcmp0(c->pages[1], "*") == 0) {
+				g_free(body);
+				body = g_strdup(c->pages[i]);
+				break;
+			}
+		}
+	} else if (g_str_has_suffix(raw_path, "/repos/migrate")) {
+		given = soup_message_headers_get_one(
+			soup_server_message_get_request_headers(msg),
+			"Authorization");
+		g_assert_true(given == NULL ||
+			strstr(given, OPTION_TOKEN) == NULL);
+		g_autoptr(JsonParser) parser = NULL;
+		JsonObject *obj;
+		const gchar *name;
+		gboolean is_private;
+
+		parser = json_parser_new();
+		g_assert_true(json_parser_load_from_data(parser, text, -1,
+			NULL));
+		obj = json_node_get_object(json_parser_get_root(parser));
+		name = json_object_get_string_member(obj, "repo_name");
+		is_private = json_object_get_boolean_member(obj, "private");
+		g_string_append_printf(fx->requests, "migrate %s %s/%s %s\n",
+			json_object_get_string_member(obj, "clone_addr"),
+			json_object_get_string_member(obj, "repo_owner"),
+			name, is_private ? "private" : "public");
+		if (g_strcmp0(name, "taken") == 0) {
+			status = SOUP_STATUS_CONFLICT;
+			body = g_strdup("{\"message\":\"exists\"}");
+		} else {
+			status = SOUP_STATUS_CREATED;
+			body = g_strdup_printf("{\"full_name\":\"%s/%s\","
+				"\"private\":%s}",
+				json_object_get_string_member(obj,
+					"repo_owner"), name,
+				is_private ? "true" : "false");
+		}
+	} else {
+		g_string_append_printf(fx->requests, "%s %s\n", method,
+			raw_path);
+		status = SOUP_STATUS_CREATED;
+		body = g_strdup("{}");
+	}
+
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+mass_setup(Fixture *fx, gconstpointer data)
+{
+	const MassCase *c = (const MassCase *)data;
+	static const gchar *env[] = { "FORGEJO_TOKEN=" SHARED, NULL };
+	g_autoptr(GSList) uris = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *path = NULL;
+	guint port;
+
+	fixture_setup(fx, NULL);
+	fx->visibility = c;
+	soup_server_add_handler(fx->server, NULL, mass_handle, fx, NULL);
+	uris = soup_server_get_uris(fx->server);
+	port = (guint)g_uri_get_port((GUri *)uris->data);
+	g_slist_free_full((GSList *)g_steal_pointer(&uris),
+		(GDestroyNotify)g_uri_unref);
+	yaml = g_strdup_printf(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts: [git.fake.test]\n"
+		"    api_url: http://127.0.0.1:%u/fj\n"
+		"  gitlab:\n"
+		"    hosts: [lab.fake.test]\n"
+		"    api_url: http://127.0.0.1:%u/gl\n", port, port);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+	if (c->token)
+		fx->env = env;
+}
+
+static void
+test_mass_case(Fixture *fx, gconstpointer data)
+{
+	const MassCase *c = (const MassCase *)data;
+	guint i;
+
+	if (c->user != NULL)
+		g_setenv("GITCTL_USER", c->user, TRUE);
+	run_gitctl_without_token(fx, c->args);
+	g_unsetenv("GITCTL_USER");
+
+	for (i = 0; i < G_N_ELEMENTS(c->err) && c->err[i] != NULL; i++) {
+		if (strstr(fx->err, c->err[i]) == NULL)
+			g_error("not in stderr: %s\n%s", c->err[i], fx->err);
+	}
+	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	g_assert_cmpint(fx->status, ==, c->status);
+	g_assert_null(strstr(fx->err, SHARED));
+	if (c->never != NULL) {
+		g_assert_null(strstr(fx->err, c->never));
+		g_assert_null(strstr(fx->log->str, c->never));
+	}
+}
+
+#define MASS(url, ...) { "repo", "migrate", url, "--to=forgejo", \
+	"--mass-migrate", __VA_ARGS__ }
+#define MASS_ACME "https://git.fake.test/acme"
+#define USER_LIST(page) "GET /fj/users/acme/repos " page "\n"
+#define COPY(name, vis) \
+	"migrate " MASS_ACME "/" name ".git new/" name " " vis "\n"
+
+static const MassCase mass_cases[] = {
+	/* every page; what is not known to be public becomes private */
+	{ "pages", { "[" MASS_REPO("acme", "one", "false") ","
+	  MASS_REPO("acme", "two", "true") "]",
+	  "[{\"name\":\"three\",\"owner\":{\"login\":\"acme\"}}]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") USER_LIST("3")
+	  COPY("one", "public") COPY("two", "private")
+	  COPY("three", "private"),
+	  { "note: migrated 3 of 3 repositories", NULL }, "auth_token", 0,
+	  NULL, FALSE },
+	{ "private", { "[" MASS_REPO("acme", "one", "false") "]", NULL },
+	  MASS(MASS_ACME "/", "--owner=new", "--private", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "private"), { NULL },
+	  NULL, 0, NULL, FALSE },
+	/* one that fails does not stop the others */
+	{ "one-fails", { "[" MASS_REPO("acme", "taken", "false") ","
+	  MASS_REPO("acme", "two", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("taken", "public")
+	  COPY("two", "public"),
+	  { "note: 'new/taken' was not migrated", "note: migrated 1 of 2 "
+	    "repositories", NULL }, NULL, 1, NULL, FALSE },
+	/* a server that sends the same page again and again */
+	{ "no-pages", { "[" MASS_REPO("acme", "one", "false") "]", "*" },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "public"),
+	  { "note: migrated 1 of 1", NULL }, NULL, 0, NULL, FALSE },
+	/* the token's own account has private ones, and those of others */
+	{ "own", { "[" MASS_REPO("acme", "one", "true") ","
+	  MASS_REPO("other", "foreign", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  "GET /fj/user/repos 1\nGET /fj/user/repos 2\n"
+	  COPY("one", "private"),
+	  { "gets the token for git.fake.test, to read the source", NULL },
+	  "foreign", 0, "acme", TRUE },
+	/* GITCTL_USER is another account there */
+	{ "own-is-not", { "[" MASS_REPO("other", "one", "true") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  "GET /fj/user/repos 1\nGET /fj/user/repos 2\n"
+	  USER_LIST("1") USER_LIST("2"),
+	  { "note: no repositories of acme found", NULL }, NULL, 0, "acme",
+	  TRUE },
+	/* an account of GitLab is not a group (404), or is known to be ours */
+	{ "gitlab-user", { "[{\"path\":\"tool\",\"namespace\":"
+	  "{\"full_path\":\"nogroup\"},\"visibility\":\"public\"}]", NULL },
+	  MASS("https://lab.fake.test/nogroup", "--owner=new", NULL),
+	  "GET /gl/groups/nogroup/projects 1\n"
+	  "GET /gl/users/nogroup/projects 1\nGET /gl/users/nogroup/projects 2\n"
+	  "migrate https://lab.fake.test/nogroup/tool.git new/tool public\n",
+	  { NULL }, NULL, 0, NULL, FALSE },
+	/* not everybody can read these */
+	{ "limited", { "[{\"name\":\"one\",\"private\":false,\"internal\":false,"
+	  "\"owner\":{\"login\":\"acme\",\"visibility\":\"limited\"}}]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "private"), { NULL },
+	  NULL, 0, NULL, FALSE },
+	{ "gitlab-members", { "[{\"path\":\"tool\",\"namespace\":"
+	  "{\"full_path\":\"acme\"},\"visibility\":\"public\","
+	  "\"repository_access_level\":\"private\"}]", NULL },
+	  MASS("https://lab.fake.test/acme", "--owner=new", NULL),
+	  "GET /gl/users/acme/projects 1\nGET /gl/users/acme/projects 2\n"
+	  "migrate https://lab.fake.test/acme/tool.git new/tool private\n",
+	  { NULL }, NULL, 0, "acme", FALSE },
+	/* a public source gets no token of the config, but one that is given */
+	{ "include-public", { "[" MASS_REPO("acme", "one", "false") "]",
+	  NULL }, MASS(MASS_ACME, "--owner=new", "--include=all", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "public"), { NULL },
+	  "auth_token", 0, NULL, TRUE },
+	{ "include-given-token", { "[" MASS_REPO("acme", "one", "false") "]",
+	  NULL }, MASS(MASS_ACME, "--owner=new", "--include=all",
+	  "--token=" OPTION_TOKEN, NULL),
+	  "GET /fj/users/acme/repos 1 " OPTION_TOKEN "\n"
+	  "GET /fj/users/acme/repos 2 " OPTION_TOKEN "\n"
+	  COPY("one", "private"), { NULL }, NULL, 0, NULL, FALSE },
+	{ "gitlab-own", { "[]", NULL },
+	  MASS("https://lab.fake.test/acme", "--owner=new", NULL),
+	  "GET /gl/users/acme/projects 1\n",
+	  { "note: no repositories of acme found", NULL }, NULL, 0, "acme",
+	  FALSE },
+	/* --token is for the list too, and not for the destination */
+	{ "given-token", { "[" MASS_REPO("acme", "one", "true") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", "--token=" OPTION_TOKEN, NULL),
+	  "GET /fj/user/repos 1 " OPTION_TOKEN "\n"
+	  "GET /fj/user/repos 2 " OPTION_TOKEN "\n" COPY("one", "private"),
+	  { NULL }, NULL, 0, "acme", FALSE },
+	{ "other-port", { NULL }, MASS("https://git.fake.test:8443/acme",
+	  "--owner=new", NULL), "", { "cannot list the repositories on "
+	  "git.fake.test: the URL has port 8443", NULL }, NULL, 1, NULL,
+	  FALSE },
+	{ "gitlab-group", { "[{\"path\":\"tool\",\"name\":\"A Tool\","
+	  "\"namespace\":{\"full_path\":\"a/b\"},"
+	  "\"visibility\":\"internal\"}]", NULL },
+	  MASS("https://lab.fake.test/a/b", "--owner=new",
+	  "--include=all", NULL),
+	  "GET /gl/groups/a%2Fb/projects 1\nGET /gl/groups/a%2Fb/projects 2\n"
+	  "migrate https://lab.fake.test/a/b/tool.git new/tool private\n",
+	  { NULL }, NULL, 0, NULL, FALSE },
+	{ "mirrors", { "[" MASS_REPO("acme", "one", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", "--mirror-back", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "public")
+	  "POST /fj/repos/new/one/push_mirrors\n", { NULL }, NULL, 0, NULL,
+	  FALSE },
+	{ "dry-run", { NULL }, { "-n", "repo", "migrate", MASS_ACME,
+	  "--to=forgejo", "--mass-migrate", "--owner=new", NULL }, "",
+	  { "would migrate each repository of acme", NULL }, NULL, 0, NULL,
+	  FALSE },
+
+	/* nothing is migrated from a list that cannot be trusted */
+	{ "bad-name", { "[" MASS_REPO("acme", "one", "false") ","
+	  MASS_REPO("acme", "../x", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL), USER_LIST("1"),
+	  { "without a usable owner and name", NULL }, NULL, 1, NULL, FALSE },
+	{ "no-list", { "{\"message\":\"no\"}", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL), USER_LIST("1"),
+	  { "is not a list of repositories", NULL }, NULL, 1, NULL, FALSE },
+
+	/* refused before any request */
+	{ "repo-url", { NULL }, MASS(MASS_ACME "/one", "--owner=new", NULL),
+	  "", { "expects the URL of a user or organization", NULL }, NULL, 1,
+	  NULL, FALSE },
+	{ "nested-owner", { NULL }, MASS("https://lab.fake.test/a/b", NULL),
+	  "", { "has no nested groups like 'a/b'", NULL }, NULL, 1, NULL,
+	  FALSE },
+	{ "user-info", { NULL }, MASS("https://bob:pw-x@git.fake.test/acme",
+	  NULL), "", { "give a token with --token", NULL }, "pw-x", 1, NULL,
+	  FALSE },
+	{ "name", { NULL }, MASS(MASS_ACME, "--name=x", NULL), "",
+	  { "--name is for one repository", NULL }, NULL, 1, NULL, FALSE },
+	{ "to-gitlab", { NULL }, { "repo", "migrate", MASS_ACME,
+	  "--to=gitlab", "--mass-migrate", NULL }, "",
+	  { "error: --mass-migrate needs a destination that copies", NULL },
+	  NULL, 1, NULL, FALSE },
+	{ "include-unknown", { NULL }, MASS(MASS_ACME, "--include=lfs,stars",
+	  NULL), "", { "unknown --include item 'stars'", NULL }, NULL, 1,
+	  NULL, FALSE },
+	{ "both-directions", { NULL }, MASS(MASS_ACME, "--mirror",
+	  "--mirror-back", NULL), "", { "both directions", NULL }, NULL, 1,
+	  NULL, FALSE }
+};
+
+static void
+add_mass_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(mass_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/mass-migrate/", mass_cases[i].name,
+			NULL);
+		g_test_add(path, Fixture, &mass_cases[i], mass_setup,
+			test_mass_case, fixture_teardown);
 	}
 }
 
@@ -6425,6 +8776,8 @@ main(
 	g_unsetenv("GITCTL_USER");
 
 	add_credential_tests();
+	add_forgejo_env_tests();
+	add_status_tests();
 	g_test_add("/cli/api/get-prints-body", Fixture, NULL,
 		fixture_setup, test_api_get_prints_body, fixture_teardown);
 	g_test_add("/cli/api/body-before-method", Fixture, NULL,
@@ -6482,15 +8835,22 @@ main(
 	add_repo_target_tests();
 	add_namespace_tests("/cli/gitlab-create/", gitlab_create_cases,
 		G_N_ELEMENTS(gitlab_create_cases));
+	add_namespace_tests("/cli/mirror-owner/", mirror_owner_cases,
+		G_N_ELEMENTS(mirror_owner_cases));
+	add_mass_tests();
 	add_namespace_tests("/cli/repo-migrate/", repo_migrate_cases,
 		G_N_ELEMENTS(repo_migrate_cases));
 	add_repo_list_tests();
 	add_redirect_tests();
 	add_close_tests();
+	add_proxy_tests();
 	add_visibility_tests();
 	add_secret_tests();
 	add_pw_tests();
 	add_big_tests();
+	add_overlay_tests();
+	add_server_tests();
+	add_file_tests();
 
 	return g_test_run();
 }

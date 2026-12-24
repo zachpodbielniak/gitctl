@@ -383,7 +383,7 @@ parse_ssh_scheme_url(
 }
 
 /*
- * gctl_parse_remote_url:
+ * parse_any_url:
  * @url: the raw remote URL string
  * @out_host: (out) (transfer full): the hostname
  * @out_owner: (out) (transfer full): the repository owner
@@ -394,8 +394,8 @@ parse_ssh_scheme_url(
  *
  * Returns: %TRUE on success
  */
-gboolean
-gctl_parse_remote_url(
+static gboolean
+parse_any_url(
 	const gchar  *url,
 	gchar       **out_host,
 	gchar       **out_owner,
@@ -425,6 +425,60 @@ gctl_parse_remote_url(
 	g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
 	            "Unrecognized remote URL format: %s", shown);
 	return FALSE;
+}
+
+/*
+ * gctl_parse_remote_url:
+ * @url: the raw remote URL string
+ * @out_host: (out) (transfer full): the hostname
+ * @out_owner: (out) (transfer full): the repository owner
+ * @out_repo: (out) (transfer full): the repository name
+ * @error: return location for a #GError
+ *
+ * Takes a remote URL apart, whatever its form.  No forge has a repository
+ * or an owner named "." or "..", and in the path of a request they would
+ * lead to another address, so a URL with one is refused (VENTURE #955).
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+gctl_parse_remote_url(
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo,
+	GError      **error
+){
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *decoded = NULL;
+	g_auto(GStrv) parts = NULL;
+
+	if (!parse_any_url(url, &host, &owner, &repo, error))
+		return FALSE;
+
+	/* GUri has resolved those of a URL already, so look at @url as well */
+	decoded = g_uri_unescape_string(url, NULL);
+	path = g_strconcat(owner, "/", repo, "/",
+	                   decoded != NULL ? decoded : "", NULL);
+	parts = g_strsplit(path, "/", -1);
+	if (g_strv_contains((const gchar * const *)parts, ".") ||
+	    g_strv_contains((const gchar * const *)parts, "..")) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_url_for_message(url);
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "'.' and '..' cannot name an owner or a "
+		            "repository: %s", shown);
+		return FALSE;
+	}
+
+	*out_host = (gchar *)g_steal_pointer(&host);
+	*out_owner = (gchar *)g_steal_pointer(&owner);
+	*out_repo = (gchar *)g_steal_pointer(&repo);
+	return TRUE;
 }
 
 /* ── Public API ───────────────────────────────────────────────────── */
@@ -540,7 +594,6 @@ resolve_forced_host(
 	GctlForgeContext *ctx;
 	GctlForgeType forge_type;
 	const gchar *host;
-	const gchar *default_host;
 	const gchar *api_url;
 
 	host = self->forced_host;
@@ -558,13 +611,7 @@ resolve_forced_host(
 	}
 
 	/* an ssh alias is not an HTTPS endpoint, as for a remote */
-	default_host = gctl_config_get_default_host(self->config, forge_type);
-	if (default_host != NULL &&
-	    gctl_same_host(host, gctl_config_get_ssh_host(
-		self->config, forge_type)))
-	{
-		host = default_host;
-	}
+	host = gctl_config_get_server_name(self->config, forge_type, host);
 
 	ctx = gctl_forge_context_new(
 		forge_type, NULL, self->forced_owner, self->forced_repo, host);
@@ -627,14 +674,15 @@ gctl_context_resolver_resolve(
 		 * unlisted host (e.g. a Forgejo instance the config does
 		 * not know) or a host listed for this forge, also when
 		 * another forge lists it too.  The
-		 * config's default host is used when there is no remote,
+		 * config's default host is used when there is no remote, or
 		 * when the remote host is listed for another forge
-		 * (origin on GitLab but --forge forgejo), or when it is
-		 * this forge's ssh_host alias.  If there's no URL at all,
+		 * (origin on GitLab but --forge forgejo).  This forge's
+		 * ssh_host alias becomes the host it stands for.  If there's no URL at all,
 		 * also clear any pending error.
 		 */
 		{
 			const gchar *default_host;
+			const gchar *name;
 			GctlForgeType host_forge;
 			gboolean keep_host;
 
@@ -647,13 +695,17 @@ gctl_context_resolver_resolve(
 					self->config, host);
 				keep_host =
 					host_forge == GCTL_FORGE_TYPE_UNKNOWN ||
-					((host_forge == forge_type ||
-					  gctl_config_has_host(self->config,
-						forge_type, host)) &&
-					 !gctl_same_host(host,
-						gctl_config_get_ssh_host(
-							self->config,
-							forge_type)));
+					host_forge == forge_type ||
+					gctl_config_has_host(self->config,
+						forge_type, host);
+				name = gctl_config_get_server_name(
+					self->config, forge_type, host);
+				if (name != host) {
+					g_autofree gchar *alias = host;
+
+					host = g_strdup(name);
+					keep_host = TRUE;
+				}
 			}
 
 			default_host = gctl_config_get_default_host(
@@ -709,22 +761,14 @@ gctl_context_resolver_resolve(
 			 * remote host is this forge's ssh_host, talk to the
 			 * forge's default_host instead, as the --forge path
 			 * above does.  The API origin and token are then
-			 * those of the default host.
+			 * those of the default host, the config's own also if
+			 * GITCTL_HOST_* names another.
 			 */
 			{
-				const gchar *ssh_host;
-				const gchar *default_host;
+				g_autofree gchar *alias = host;
 
-				ssh_host = gctl_config_get_ssh_host(
-					self->config, forge_type);
-				default_host = gctl_config_get_default_host(
-					self->config, forge_type);
-				if (default_host != NULL &&
-				    gctl_same_host(host, ssh_host))
-				{
-					g_free(host);
-					host = g_strdup(default_host);
-				}
+				host = g_strdup(gctl_config_get_server_name(
+					self->config, forge_type, alias));
 			}
 		}
 	}

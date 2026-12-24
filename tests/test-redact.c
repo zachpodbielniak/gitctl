@@ -25,8 +25,11 @@ static const Row url_rows[] = {
 	{ "https://a.test/o/r#pw?x", "https://a.test/o/r" },
 	/* a password with a reserved character that was not encoded */
 	{ "https://bob:p/w@a.test/o/r", "https://a.test/o/r" },
-	{ "https://bob:p?w@a.test/o/r", "https://a.test/o/r" },
-	{ "https://bob:p#w@a.test/o/r?q", "https://a.test/o/r" },
+	/* with '?' or '#' nobody can tell which part is the secret */
+	{ "https://bob:p?w@a.test/o/r", "https://***" },
+	{ "https://bob:p#w@a.test/o/r?q", "https://***" },
+	{ "https://a.test/o/r?token=pw@pw", "https://***" },
+	{ "a.test/o/r#pw@pw", "***" },
 	{ "https://bob:p@w@a.test/o/r", "https://a.test/o/r" },
 	/* no scheme of its own: the "://" is in the password or the query */
 	{ "bob:p@w://x@a.test/o/r", "a.test/o/r" },
@@ -44,6 +47,9 @@ static const Row arg_rows[] = {
 	{ "//bob:pw@a.test/o/r", "a.test/o/r" },
 	{ "pw@a.test:o/r", "a.test:o/r" },
 	{ "o/r?private_token=pw", "o/r" },
+	{ "bob:p?w@a.test/o/r", "***" },
+	{ "git@a.test:/o/r?token=pw@pw", "***" },
+	{ "git@a.test:r?token=pw@pw", "***" },
 	/* a slash is missing, or it is inside of a refspec */
 	{ "ssh:/bob:pw@a.test/o", "a.test/o" },
 	{ "pull/http:/bob:pw@a.test/o/head:pr-http:/bob:pw@a.test/o",
@@ -80,6 +86,8 @@ static const Row text_rows[] = {
 	{ "a@b://c@d://e@f?g://h i://j@k", "a@b://f i://k" },
 	{ "a@b://c://d?e'://f?g", "a@b://c://d'://f" },
 	{ "x://a@b?c'://d", "x://b'://d" },
+	{ "of 'https://a.test/o?token=pw@pw' now", "of 'https://*** now" },
+	{ "https://bob:p#w@a.test/o", "https://***" },
 	{ "x://", "x://" },
 	{ "x://@", "x://" },
 	{ "x:// y@z", "x:// y@z" },
@@ -91,7 +99,9 @@ static const Row text_query_rows[] = {
 	{ "see https://bob:pw@a.test/o?page=2#x",
 	  "see https://a.test/o?page=2#x" },
 	{ "see https://a.test/o?page=2", "see https://a.test/o?page=2" },
-	{ "x://a@b://c x://d", "x://b://c x://d" }
+	{ "x://a@b://c x://d", "x://b://c x://d" },
+	{ "of https://a.test/o?token=pw@pw now", "of https://*** now" },
+	{ "https://bob:p?w@a.test/o", "https://***" }
 };
 
 static const Row request_rows[] = {
@@ -119,7 +129,21 @@ static const Row request_rows[] = {
 	{ "https://a.test/pulls/http:%2Fbob:pw%40b.test%2Fo",
 	  "https://a.test/pulls/b.test/o" },
 	{ "https://a.test/pulls/http:/bob:p?w@b.test/o",
-	  "https://a.test/pulls/b.test/o" },
+	  "https://a.test/pulls/***" },
+	{ "https://a.test/repos/a:b@c/issues?token=pw@pw",
+	  "https://a.test/repos/***" },
+	{ "https://a.test/x/http:/h/a?token=pw@pw", "https://a.test/x/***" },
+	/* a '#' in the password (VENTURE #987) */
+	{ "https://a.test/pulls/bob:pw#pw@b.test/o",
+	  "https://a.test/pulls/***" },
+	{ "https://a.test/pulls/bob%3Apw#pw%40b.test/o",
+	  "https://a.test/pulls/***" },
+	{ "https://a.test/x?clone=u:pw#https://z@h/o",
+	  "https://a.test/x?clone=***" },
+	{ "https://a.test/x?page=2&clone=u:pw#pw@h",
+	  "https://a.test/x?page=2&clone=***" },
+	{ "https://a.test/x#token=http:/pw@z", "https://a.test/x" },
+	{ "https://a.test/x?a=1#token=http:/pw@z", "https://a.test/x?a=1" },
 	{ "https://a.test/x?url=http:/bob:pw%40b.test/y&p=1",
 	  "https://a.test/x?url=b.test/y&p=1" },
 	{ "https://a.test/x?url=http:/bob:pw@b.test/y&p=1",
@@ -261,9 +285,16 @@ test_body(void)
 		  "\"pw\",\"key\":\"ssh-rsa AAAA\"}",
 		  "{\"apikey\":\"***\",\"private_key\":\"***\","
 		  "\"credentials\":\"***\",\"key\":\"ssh-rsa AAAA\"}" },
-		/* nothing to leave out: byte for byte */
-		{ "{ \"title\" : \"a?b\", \"n\" : 1.0 }",
-		  "{ \"title\" : \"a?b\", \"n\" : 1.0 }" },
+		/* nothing to leave out: the same values, serialized again */
+		{ "{ \"title\" : \"a?b\", \"n\" : 1.5 }",
+		  "{\"title\":\"a?b\",\"n\":1.5}" },
+		/* twice the same member: the parser keeps the last one */
+		{ "{\"password\":\"pw\",\"password\":null}",
+		  "{\"password\":null}" },
+		{ "{\"pass\\u0077ord\":\"pw\",\"password\":null}",
+		  "{\"password\":null}" },
+		{ "{\"u\":\"https://bob:pw@a.test/\",\"u\":1}", "{\"u\":1}" },
+		{ "", "" },
 		/* not JSON */
 		{ "url=https://bob:pw@a.test/o", "url=https://a.test/o" },
 		{ "{\"password\":\"pw\"",
@@ -299,6 +330,47 @@ test_repo(void)
 
 		shown = gctl_repo_for_message(rows[i].owner, rows[i].repo);
 		g_assert_cmpstr(shown, ==, rows[i].shown);
+	}
+}
+
+/*
+ * A password with a '?' in it, and a token with an '@' in it: no function
+ * prints a part of either (VENTURE #983).
+ */
+static void
+test_ambiguous(void)
+{
+	static const gchar *urls[] = {
+		"https://u:QQPW?QQPW@h.test/a",
+		"https://h.test/a?token=QQPW@QQPW"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(urls); i++) {
+		g_autofree gchar *option = g_strconcat("--url=", urls[i], NULL);
+		g_autofree gchar *said = g_strdup_printf("no '%s'", urls[i]);
+		gchar *argv[] = { (gchar *)"gitctl", option, NULL };
+		gchar *shown[] = {
+			gctl_url_for_message(urls[i]),
+			gctl_arg_for_message(urls[i]),
+			gctl_arg_for_message(option),
+			gctl_repo_for_message(urls[i], "r"),
+			gctl_repo_for_message("o", urls[i]),
+			gctl_text_for_message(said, TRUE),
+			gctl_text_for_message(said, FALSE),
+			gctl_text_hide_arg(said, urls[i]),
+			gctl_option_error_for_message(said, argv),
+			gctl_request_url_for_message(urls[i]),
+			gctl_words_for_message(option)
+		};
+		guint j;
+
+		for (j = 0; j < G_N_ELEMENTS(shown); j++) {
+			if (strstr(shown[j], "QQPW") != NULL)
+				g_error("function %u of \"%s\" shows \"%s\"",
+					j, urls[i], shown[j]);
+			g_free(shown[j]);
+		}
 	}
 }
 
@@ -415,6 +487,7 @@ main(int argc, char *argv[])
 	g_test_add_func("/redact/words", test_words);
 	g_test_add_func("/redact/body", test_body);
 	g_test_add_func("/redact/repo", test_repo);
+	g_test_add_func("/redact/ambiguous", test_ambiguous);
 	for (i = 0; i < G_N_ELEMENTS(big_texts); i++) {
 		g_autofree gchar *path = NULL;
 

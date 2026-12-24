@@ -22,6 +22,8 @@ struct _GctlHttpClient
 	gboolean      dry_run;
 	gboolean      verbose;
 	gint          timeout_seconds;
+	gchar        *given_base;	/* what given_token is for */
+	gchar        *given_token;
 };
 
 G_DEFINE_FINAL_TYPE(GctlHttpClient, gctl_http_client, G_TYPE_OBJECT)
@@ -65,7 +67,7 @@ forge_token_env_vars(GctlForgeType forge_type)
 		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN", NULL
 	};
 	static const gchar * const forgejo[] = {
-		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN", NULL
+		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", NULL
 	};
 	static const gchar * const gitea[] = {
 		"GITCTL_GITEA_TOKEN", "GITEA_TOKEN", NULL
@@ -90,6 +92,8 @@ forge_token_env_vars(GctlForgeType forge_type)
  * lookup_forge_token:
  * @self: a #GctlHttpClient
  * @forge_type: forge whose token to resolve
+ * @from_config: whether the config's token may be used
+ * @from_env: whether the variables' token may be used
  * @out_source: (out): where the token came from, for messages
  * @error: (nullable): return location for a #GError
  *
@@ -104,6 +108,8 @@ static gchar *
 lookup_forge_token(
 	GctlHttpClient  *self,
 	GctlForgeType    forge_type,
+	gboolean         from_config,
+	gboolean         from_env,
 	const gchar    **out_source,
 	GError         **error
 ){
@@ -111,7 +117,7 @@ lookup_forge_token(
 
 	*out_source = "none";
 
-	if (self->config != NULL) {
+	if (from_config && self->config != NULL) {
 		g_autoptr(GError) config_error = NULL;
 		const gchar *token;
 
@@ -127,6 +133,9 @@ lookup_forge_token(
 			return g_strdup(token);
 		}
 	}
+
+	if (!from_env)
+		return NULL;
 
 	for (env = forge_token_env_vars(forge_type); *env != NULL; env++) {
 		g_autoptr(GError) env_error = NULL;
@@ -206,8 +215,19 @@ lookup_token(
 	g_autofree gchar *unsent = NULL;
 	GctlConfig *config;
 	const gchar *forge_source;
+	gboolean takes_config;
+	gboolean takes_env;
 
 	choice->source = "none";
+
+	/* the API address with its path, and then the end or a '/' */
+	if (self->given_token != NULL &&
+	    g_str_has_prefix(url, self->given_base) &&
+	    strchr("/?", url[strlen(self->given_base)]) != NULL) {
+		choice->token = g_strdup(self->given_token);
+		choice->source = "given token";
+		return TRUE;
+	}
 
 	config = self->config;
 	if (config == NULL) {
@@ -228,11 +248,16 @@ lookup_token(
 		return TRUE;
 	}
 
-	choice->takes_forge_token = gctl_config_url_takes_forge_token(
+	/* GITCTL_HOST_* can make them two servers */
+	takes_config = gctl_config_url_takes_forge_token(
 		config, forge_type, host, url);
+	takes_env = gctl_config_url_takes_env_token(
+		config, forge_type, host, url);
+	choice->takes_forge_token = takes_config || takes_env;
 	if (choice->takes_forge_token) {
 		choice->token = lookup_forge_token(
-			self, forge_type, &choice->source, &token_error);
+			self, forge_type, takes_config, takes_env,
+			&choice->source, &token_error);
 		if (token_error != NULL) {
 			g_autofree gchar *shown = NULL;
 
@@ -244,12 +269,13 @@ lookup_token(
 				"no request sent to %s: ", shown);
 			return FALSE;
 		}
-		return TRUE;
+		if (choice->token != NULL || (takes_config && takes_env))
+			return TRUE;
 	}
 
 	/* one that is not usable is not sent either: no error here */
 	unsent = lookup_forge_token(
-		self, forge_type, &forge_source, &token_error);
+		self, forge_type, TRUE, TRUE, &forge_source, &token_error);
 	choice->withheld = unsent != NULL || token_error != NULL;
 	return TRUE;
 }
@@ -313,8 +339,36 @@ request_host(const GctlHttpRequest *request)
 		: gctl_request_url_for_message(url);
 }
 
+/*
+ * has_dot_segment:
+ * @path: an encoded path
+ *
+ * Returns: %TRUE if @path has a "." or ".." component, encoded or not,
+ *     so that a server may read it as another path than it looks like
+ */
+static gboolean
+has_dot_segment(const gchar *path)
+{
+	g_autofree gchar *decoded = NULL;
+	g_auto(GStrv) parts = NULL;
+	guint i;
+
+	decoded = g_uri_unescape_string(path, NULL);
+	if (decoded == NULL)
+		return TRUE;
+
+	parts = g_strsplit(decoded, "/", -1);
+	for (i = 0; parts[i] != NULL; i++) {
+		if (g_strcmp0(parts[i], ".") == 0 ||
+		    g_strcmp0(parts[i], "..") == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /**
  * note_withheld:
+ * @self: a #GctlHttpClient
  * @forge_type: forge that owns the request
  * @request: the request
  *
@@ -323,27 +377,43 @@ request_host(const GctlHttpRequest *request)
  */
 static void
 note_withheld(
+	GctlHttpClient         *self,
 	GctlForgeType           forge_type,
 	const GctlHttpRequest  *request
 ){
 	static gboolean noted = FALSE;
+	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *host = NULL;
+	const gchar *forge_name;
 
 	if (noted)
 		return;
 	noted = TRUE;
 
 	host = request_host(request);
+	forge_name = gctl_forge_type_to_string(forge_type);
+	uri = g_uri_parse(gctl_http_request_get_url(request),
+		G_URI_FLAGS_ENCODED_PATH, NULL);
+	if (uri != NULL && has_dot_segment(g_uri_get_path(uri))) {
+		g_printerr("note: sending no token to %s: the path of the "
+			"request has '..' in it, so a server could take it "
+			"for an address outside of the API.\n", host);
+		return;
+	}
+
 	g_printerr(
 		"note: sending no token to %s: the forges.%s token (config "
 		"or environment) is only for the address of its "
 		"default_host and for its api_url. To authenticate, set "
 		"token or token_file on the forges.%s.hosts entry of this "
 		"host ({ host: %s, token_file: PATH }).\n",
-		host,
-		gctl_forge_type_to_string(forge_type),
-		gctl_forge_type_to_string(forge_type),
-		host);
+		host, forge_name, forge_name, host);
+	if (self->config != NULL &&
+	    gctl_config_get_moved_host(self->config, forge_type) != NULL)
+		g_printerr("note: the environment has GITCTL_HOST_* for %s, so "
+			"a token variable is for that host only, and the "
+			"config's token for the default_host in the config.\n",
+			forge_name);
 }
 
 /**
@@ -659,33 +729,6 @@ gctl_http_redirect_next(
 	hop->needs_api = !as_get && (has_body || !is_safe);
 	hop->uri = (GUri *)g_steal_pointer(&target);
 	return TRUE;
-}
-
-/*
- * has_dot_segment:
- * @path: an encoded path
- *
- * Returns: %TRUE if @path has a "." or ".." component, encoded or not,
- *     so that a server may read it as another path than it looks like
- */
-static gboolean
-has_dot_segment(const gchar *path)
-{
-	g_autofree gchar *decoded = NULL;
-	g_auto(GStrv) parts = NULL;
-	guint i;
-
-	decoded = g_uri_unescape_string(path, NULL);
-	if (decoded == NULL)
-		return TRUE;
-
-	parts = g_strsplit(decoded, "/", -1);
-	for (i = 0; parts[i] != NULL; i++) {
-		if (g_strcmp0(parts[i], ".") == 0 ||
-		    g_strcmp0(parts[i], "..") == 0)
-			return TRUE;
-	}
-	return FALSE;
 }
 
 /*
@@ -1109,6 +1152,8 @@ gctl_http_client_dispose(GObject *object)
 	self = GCTL_HTTP_CLIENT(object);
 	g_clear_object(&self->session);
 	g_clear_object(&self->config);
+	g_clear_pointer(&self->given_base, g_free);
+	g_clear_pointer(&self->given_token, g_free);
 
 	G_OBJECT_CLASS(gctl_http_client_parent_class)->dispose(object);
 }
@@ -1149,10 +1194,93 @@ gctl_http_client_class_init(GctlHttpClientClass *klass)
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 }
 
+/*
+ * QueuedUri:
+ * @uri: the address a message was queued with
+ * @from_proxy: whether its last answer was a 407
+ */
+typedef struct {
+	GUri     *uri;
+	gboolean  from_proxy;
+} QueuedUri;
+
+static void
+queued_uri_free(gpointer data)
+{
+	QueuedUri *queued = data;
+
+	g_uri_unref(queued->uri);
+	g_free(queued);
+}
+
+/* "got-headers": notes the 407, before the session clears the status. */
+static void
+on_queued_got_headers(
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	QueuedUri *queued = user_data;
+
+	queued->from_proxy = soup_message_get_status(msg) ==
+		SOUP_STATUS_PROXY_AUTHENTICATION_REQUIRED;
+}
+
+/*
+ * on_queued_restarted:
+ * @msg: a message that is about to be sent again
+ * @user_data: its QueuedUri
+ *
+ * libsoup (3.8) answers a 407 with the user info of the proxy's URL, and
+ * then writes the proxy's address into the message, as it does with the
+ * server's for a 401.  The request would go to the proxy itself, which
+ * can answer 200 to a write that the forge never saw (VENTURE #965).
+ */
+static void
+on_queued_restarted(
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	QueuedUri *queued = user_data;
+
+	if (queued->from_proxy)
+		soup_message_set_uri(msg, queued->uri);
+	queued->from_proxy = FALSE;
+}
+
+/*
+ * on_request_queued:
+ * @session: the session
+ * @msg: a message it got
+ * @user_data: unused
+ *
+ * Watches every message, since the CONNECT for an https address is one
+ * that libsoup makes itself.
+ */
+static void
+on_request_queued(
+	SoupSession *session,
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	QueuedUri *queued;
+
+	queued = g_new0(QueuedUri, 1);
+	queued->uri = g_uri_ref(soup_message_get_uri(msg));
+	/* the message owns it, and with it both handlers end */
+	g_object_set_data_full(G_OBJECT(msg), "gitctl-queued-uri",
+		queued, queued_uri_free);
+	g_signal_connect(msg, "got-headers",
+		G_CALLBACK(on_queued_got_headers), queued);
+	g_signal_connect(msg, "restarted",
+		G_CALLBACK(on_queued_restarted), queued);
+}
+
 static void
 gctl_http_client_init(GctlHttpClient *self)
 {
 	self->session = soup_session_new();
+	g_signal_connect(self->session, "request-queued",
+		G_CALLBACK(on_request_queued), NULL);
 	self->config = NULL;
 	self->dry_run = FALSE;
 	self->verbose = FALSE;
@@ -1291,7 +1419,7 @@ gctl_http_client_send_for_answer(
 		if (body != NULL && body[0] != '\0' && self->verbose) {
 			g_autofree gchar *shown = NULL;
 
-			shown = gctl_api_json_redact(body);
+			shown = gctl_api_json_redact_for_url(body, url);
 			g_printerr("[http] body: %s\n", shown);
 		}
 	}
@@ -1302,7 +1430,7 @@ gctl_http_client_send_for_answer(
 	}
 
 	if (choice.withheld)
-		note_withheld(forge_type, request);
+		note_withheld(self, forge_type, request);
 
 	/* a failure before the first answer leaves it at 0 */
 	status = SOUP_STATUS_NONE;
@@ -1346,6 +1474,7 @@ gctl_http_client_send_for_answer(
 	     status == SOUP_STATUS_FORBIDDEN ||
 	     status == SOUP_STATUS_NOT_FOUND)) {
 		g_autofree gchar *where = NULL;
+		const gchar *rename_hint = "";
 
 		if (choice.takes_forge_token) {
 			g_autofree gchar *env_names = NULL;
@@ -1356,6 +1485,16 @@ gctl_http_client_send_for_answer(
 				"one of %s, or token or token_file under "
 				"forges.%s in the config", env_names,
 				gctl_forge_type_to_string(forge_type));
+			/* a Gitea token is another server's: say so */
+			if (forge_type == GCTL_FORGE_TYPE_FORGEJO) {
+				const gchar *gitea;
+
+				gitea = g_getenv("GITEA_TOKEN");
+				if (gitea != NULL && *gitea != '\0')
+					rename_hint = " GITEA_TOKEN is not "
+						"used for Forgejo, set "
+						"FORGEJO_TOKEN.";
+			}
 		} else {
 			g_autofree gchar *host = NULL;
 
@@ -1368,8 +1507,8 @@ gctl_http_client_send_for_answer(
 		exit_code = 1;
 		stderr_text = g_strdup_printf(
 			"%s\nnote: no token was sent, and a forge answers %u "
-			"for a private repository without one. Set %s.",
-			shown_answer, status, where);
+			"for a private repository without one. Set %s.%s",
+			shown_answer, status, where, rename_hint);
 	} else if (status >= 400) {
 		exit_code = 1;
 		stderr_text = g_strdup(shown_answer);
@@ -1447,6 +1586,27 @@ gctl_http_client_get_timeout(GctlHttpClient *self)
 	g_return_val_if_fail(GCTL_IS_HTTP_CLIENT(self), 0);
 
 	return self->timeout_seconds;
+}
+
+void
+gctl_http_client_set_given_token(
+	GctlHttpClient *self,
+	const gchar    *base,
+	const gchar    *token
+){
+	gsize len;
+
+	g_return_if_fail(GCTL_IS_HTTP_CLIENT(self));
+	g_return_if_fail(token == NULL || base != NULL);
+
+	g_clear_pointer(&self->given_base, g_free);
+	g_clear_pointer(&self->given_token, g_free);
+	if (token == NULL)
+		return;
+	self->given_token = g_strdup(token);
+	self->given_base = g_strdup(base);
+	for (len = strlen(base); len > 0 && base[len - 1] == '/'; len--)
+		self->given_base[len - 1] = '\0';
 }
 
 void

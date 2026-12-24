@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.3.11
+#+version: 0.4.0
 
 * Global Options
 These options apply to all commands:
@@ -19,7 +19,7 @@ These options apply to all commands:
 | =--output FORMAT= | =-o=  | Output format: =table=, =json=, =yaml=, =csv=       |
 | =--forge TYPE=    | =-f=  | Force forge: =github=, =gitlab=, =forgejo=, =gitea= |
 | =--remote NAME=   | =-r=  | Git remote to use (default: =origin=)               |
-| =--config PATH=   | =-c=  | Configuration file path                             |
+| =--config PATH=   | =-c=  | A further configuration file, see [[*Configuration Files][Configuration Files]] |
 | =--repo OWNER/REPO= | =-R= | Override repository; last slash splits name from nested groups |
 
 Global options may come before the noun or after the verb: =gitctl -o json pr list= and =gitctl pr list -o json= are the same.  When a verb has its own option with the same short letter, the verb's option wins after the verb (=release create -n= is =--notes=; =repo migrate -o= is =--owner=); use the long name (=--dry-run=, =--output=) there.  =--version= and =--license= are read only before the noun.
@@ -29,6 +29,80 @@ No message has the user name and password of a URL in it, nor the query and frag
 =--repo= and =GITCTL_REPO= take =owner/repo= only. A URL, an scp-style remote (=git@host:a/b=), or a name with an empty, =.= or =..= component is refused with exit status 1 before any request is sent, and the message names the one that was wrong.
 
 Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
+
+* Configuration Files
+gitctl reads up to three files, each on top of the ones before it:
+
+1. =$XDG_CONFIG_HOME/gitctl/config.yaml=, or =~/.config/gitctl/config.yaml= (always, if it is there);
+2. the file of =--config= before the noun, else the one =GITCTL_CONFIG= names;
+3. the file of =--config= after the verb.
+
+A file that is the same as the one before it is read once, so =GITCTL_CONFIG= may name the default file. Only the names are compared: a symbolic link to the file is another file.
+
+A later file changes only what it says:
+
+- *Scalars* (=output=, =remote=, =default_branch=, =default_forge=) and *aliases*: the later value of the same key counts. An alias of a file given after the verb comes too late, because the command is already known.
+- *A forge that the later file does not name* stays as it was.
+- *A forge whose section in the later file names a server*, which is any of the keys =hosts=, =default_host=, =api_url= and =ssh_host=: *everything the earlier files said about that forge is dropped*, and the section starts from the built-in defaults. That is its =token=, =token_file=, =api_url=, =ssh_host=, =default_host= and all =hosts= entries with their own tokens. So no token goes to a server that it was not given for, also if the server is the same one: repeat the =token= or =token_file= in the later file, together with the rest of the section.
+- Such a section must have a usable value itself, if an earlier file said anything about the server of that forge: a =hosts= list with at least one hostname, a =default_host= or an =api_url=. =ssh_host= is not enough, because it is only a second name of the default host, and neither is a key without a value. Otherwise the forge would be back at its built-in server, such as codeberg.org, and a token from the environment would go there. gitctl refuses the file; add the server, or remove the key. In a file without an earlier one for that forge, =ssh_host= alone is fine.
+- One section without a server is accepted: =hosts: []=, without an =ssh_host=, if none of the earlier files gave a value for the server of that forge. The forge has no default host then, and none of its tokens is sent. =data/default-config.yaml= has this for =gitea=, so a copy of it can be loaded on top of another copy. On top of a file with a Gitea server it is refused: remove the =gitea= section, or name a host in it.
+- If a token is dropped that way and the new section has neither =token= nor =token_file=, also not on a =hosts= entry, one line on stderr says so, with the file and the forges. It never shows the token. This also happens for an overlay with only =default_host: b.example=, where the earlier file has =b.example= in =hosts= with an address and a token of its own: both are gone.
+- *A forge whose section names no server* keeps the earlier server. Its =token= or =token_file= replaces the forge-level =token= and =token_file= of the earlier files. A =hosts= entry with a token of its own keeps that token.
+
+#+begin_src yaml
+# ~/.config/gitctl/config.yaml
+forges:
+  forgejo:
+    hosts: [git.example.com]
+    token_file: ~/.config/gitctl/example.token
+#+end_src
+
+#+begin_src yaml
+# --config bot.yaml: the same server, git.example.com, with another token
+forges:
+  forgejo:
+    token_file: ~/.config/gitctl/bot.token
+#+end_src
+
+#+begin_src yaml
+# --config other.yaml: another server; example.token is not used for it
+forges:
+  forgejo:
+    hosts: [git.other.example]
+    token_file: ~/.config/gitctl/other.token
+#+end_src
+
+=hosts= must be a list, also with a single name: =hosts: [git.example.com]=. For a value that is not a list, in any of the files:
+
+- with a =default_host= in the same section, =hosts= is not used, and a warning on stderr says so;
+- without one the file is refused, also if there is an =api_url=: the built-in server would be the default host, and the token of the forge belongs to the default host.
+
+A file is also refused if gitctl cannot read which server it names, because the token would go to a built-in one:
+
+- =forges= or the section of a forge is not a mapping, such as =gitlab: git.example.com=;
+- =default_host=, =api_url=, =ssh_host=, or the =host= or =api_url= of an entry under =hosts= is not a string;
+- a forge's section or an entry has the merge key =<<=, which gitctl does not support;
+- there is a second YAML document after a =---=.
+
+A key that gitctl does not know, such as =host= for =hosts=, is not used. A warning names it, but never its value.
+
+A section that names its server only by =api_url= or =ssh_host= leaves the built-in host (=codeberg.org=, =gitlab.com=, =github.com=) as the =default_host=. That host gets no token then, because the user named another server: not as a mirror's password beside an =api_url= on another host, and not at all beside an =ssh_host= outside of its domain, which also gives a warning. =ssh.github.com= is inside, and an =ssh_host= without a dot counts as an alias from =~/.ssh/config=. Add =hosts= or =default_host= to say what the server is called.
+
+This is about tokens in the files. The token variables (=GITCTL_FORGEJO_TOKEN= and the like) apply to whatever the files add up to.
+
+=GITCTL_HOST_<FORGE>= names another =default_host= for one run. If that is not the server of the config, it is asked at its own address: the =api_url= of its entry under =hosts=, or else its =https= address, and not the forge-level =api_url=. The token variables go to it. The forge-level =token= or =token_file= in the config, the =api_url= and the =ssh_host= stay with the server that the config names, or with the built-in one if it names none.
+
+Forge names are read in any letter case. A file with two sections for one forge, such as =forgejo:= and =Forgejo:=, is refused, and the error names both keys. The same key written twice is not noticed: the YAML reader keeps only the last one, and nothing of the first.
+
+If a file cannot be used, gitctl stops with exit status 1. It sends no request and writes no file, also not with =config set=. That holds for all three files, and for each of these: the file is refused by one of the rules above, it is not valid YAML, it is empty, it cannot be read, or it is a directory. For =--config= and =GITCTL_CONFIG= it also holds for a file that does not exist: =config set= does not create it. Going on without the file would send the command to the server of an earlier file or to a built-in one, with a token that is not meant for it. The error starts with =--config:= or =GITCTL_CONFIG:= if the file came from there.
+
+=/dev/null= is an empty file too. To use no further file, leave =--config= out and unset =GITCTL_CONFIG=; the default file is read in any case. A file that is to say nothing has ={}= in it.
+
+Only the default file need not be there. It also counts as missing if it is in a directory that gitctl may not search.
+
+The name after =--config= is taken byte for byte, whatever the character set of the locale. A file that was loaded already is not loaded again if it is named once more, except when the name has =..= in it: =LINK/../config.yaml= can be another file than it looks like.
+
+=gitctl --help=, =--version= and =--license= read no configuration file, so they work with a broken one. The help of a command, such as =gitctl pr --help=, does read the default file and the one of =GITCTL_CONFIG= or of a =--config= before the noun, and stops if one of them cannot be used. So does =gitctl completion=.
 
 * Output Formats
 =--output= selects how resources are rendered:
@@ -60,6 +134,9 @@ extra:
 #+end_src
 
 YAML values are quoted only when a plain scalar would not survive a round trip (a value containing =: =, for instance), so =yq= reads the output back unchanged.
+
+* status -- Repository Overview
+=gitctl status= shows the repository, its forge and host, the number of open pull requests and issues, and the last commits. It takes the global options after the word =status= too, such as =--config=, =--forge=, =--repo= and =--dry-run=. Any other option or argument is an error. A dry run sends no request, so it shows no counts.
 
 * pr -- Pull Requests
 ** Verbs
@@ -219,7 +296,7 @@ At least one is required. A refused option or value gives exit status 1 and no r
 | =--mirror-branches LIST= | Restrict those mirrors to these branches (see =mirror=) |
 
 ** Create: owner
-Without an owner the repository is created in the authenticated user's account. =acme/tools=, or =--repo acme/tools= with the name =tools=, creates it in the organization or group =acme=; the two must agree. For your own account leave the owner out, or set =GITCTL_USER= to your account name so that gitctl can tell it from an organization.
+Without an owner the repository is created in the authenticated user's account. =acme/tools=, or =--repo acme/tools= with the name =tools=, creates it in the organization or group =acme=; the two must agree. For your own account leave the owner out, or set =GITCTL_USER= to your account name so that gitctl can tell it from an organization. If your name differs from forge to forge, give all of them: =GITCTL_USER=me,me-at-work=.
 
 The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) act on the owner and name in the forge's response, on the forge and host the request went to. They never use the current checkout's owner. If the response names no owner, or another one than you asked for, gitctl stops with exit status 1; the message says that the repository was created and lists what was not done.
 
@@ -235,22 +312,47 @@ The destinations of =--mirror-to= have to be private as well. One that is not co
 With or without =--private=, a destination gets no mirror and the exit status is 1 if the config does not say where the API of its host is; see "Visibility" under =mirror=.
 
 ** Migrate
-=gitctl repo migrate SOURCE-URL --to FORGE= creates a blank repository on =FORGE= and prints the =git clone= and =git push= commands that copy the source into it.
+=gitctl repo migrate SOURCE-URL --to FORGE= copies a repository to another forge. What happens depends on the destination:
 
-| Option                   | Description                                                        |
-|--------------------------+--------------------------------------------------------------------|
-| =--owner OWNER= (=-o=)   | Owner on the destination (default: the owner in the source URL)    |
-| =--name NAME= (=-n=)     | Name on the destination (default: the name in the source URL)      |
-| =--private=, =--public=  | Visibility on the destination, and of any =--mirror-to= repository |
-| =--mirror-back=          | Push mirror from the new repository to the source                  |
-| =--mirror-to URL=        | Push mirror from the new repository to this URL (repeatable)       |
-| =--mirror-branches LIST= | Restrict those mirrors to these branches (see =mirror=)            |
+- *Forgejo, Gitea:* the forge copies the repository itself (=POST /repos/migrate=), with every branch and tag, and gitctl waits until it is done, for up to an hour. =Ctrl-C= ends gitctl at once, but the forge may finish the copy it is making. The source may be any http or https git URL that the forge can reach. The forge gets the URL as you wrote it. An ssh URL of a host in the config is turned into the https one, because the forge has no key.
+- *GitHub, GitLab:* gitctl creates a blank repository and prints the =git clone= and =git push= commands that copy the source into it. They have no request that copies from anywhere, so =--include=, =--service=, =--token=, =--mirror= and =--mass-migrate= are errors.
 
-The owner follows the rules of =create=. An owner is taken as an organization or group unless it equals =GITCTL_USER=, which also holds for the default from the source URL. On GitLab the namespace is looked up first, as for =create=. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, or none for your own account, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
+| Option                   | Description                                                                   |
+|--------------------------+-------------------------------------------------------------------------------|
+| =--owner OWNER= (=-o=)   | Owner on the destination (default: the owner in the source URL)               |
+| =--name NAME= (=-n=)     | Name on the destination (default: the name in the source URL)                 |
+| =--private=, =--public=  | Visibility on the destination, and of any =--mirror-to= repository            |
+| =--include ITEMS= (=-i=) | More than git data: =all=, or some of =lfs,wiki,issues,prs,milestones,labels,releases= |
+| =--service TYPE= (=-s=)  | The software of the source (default: from the config, else =git=)             |
+| =--token TOKEN=          | Token with which the destination reads the source                             |
+| =--mirror= (=-m=)        | A pull mirror, which the destination keeps up to date, and not a single copy  |
+| =--mass-migrate=         | Every repository of the user, organization or group in the source URL         |
+| =--mirror-back=          | Push mirror from the new repository to the source; not with =--mirror=        |
+| =--mirror-to URL=        | Push mirror from the new repository to this URL (repeatable)                  |
+| =--mirror-branches LIST= | Restrict those push mirrors to these branches (see =mirror=)                  |
 
-=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is, and for the URLs (another port, =http=) that get none. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status, unless =--private= is given and the destination is not confirmed private, or the config does not say where the API of the destination's host is.
+*** Visibility
+On Forgejo and Gitea the code is there as soon as the repository is. Without =--private= or =--public= gitctl therefore asks the source's forge: the copy is public if everybody can read the source, and private in every other case: also if the source cannot be asked, if its owner is visible only to signed-in users (Forgejo, Gitea), or if only members can read the code of a public project (GitLab). The answer to the migration must confirm a private copy. If it does not, gitctl asks the forge to change the visibility, and if that is not confirmed either it adds no mirrors, says that the code is there and exits with status 1. A =--mirror-to= repository of a private copy has to be private too, as with =--private=.
 
-=--private= works as for =create= (see "Create: private"): if the new repository is not confirmed private, gitctl adds no mirrors, prints no =git push= commands and exits with status 1. The source is not a destination in this sense: =--mirror-back= pushes to it whatever its visibility is, and gitctl does not check it.
+On GitHub and GitLab the new repository gets the forge's default without either option. =--private= works as for =create= (see "Create: private"): if it is not confirmed, gitctl adds no mirrors, prints no =git push= commands and exits with status 1.
+
+The source is not a destination in this sense: =--mirror-back= pushes to it whatever its visibility is.
+
+*** The source's token
+The destination reads a private source with a token that gitctl sends to it. A note says so. It is =--token=, which gitctl also uses for its own requests to the source, or else the token that the config has for the source's host, under the rule for a mirror's password: not for another port, and not for =http= unless the API is =http= too (see "Token" under =mirror=). A user name and password in the source URL are sent as such, and then no token of the config. A source that is known to be public gets none, because the copy is public too: it must have only what everybody can read. With =--include= the forge of a public source may want a token all the same, for its request limits. Give it with =--token=; the copy is then private unless =--public= is given, since a token can also read confidential issues.
+
+=--service git= has no issues, pull requests, milestones, labels or releases, so =--include= with one of these needs a host in the config or =--service=. A forge leaves most of them out of a pull mirror.
+
+*** Owner
+On Forgejo and Gitea the owner can be an organization or your own account. It must exist, and a nested GitLab group as the source needs =--owner=. On GitHub and GitLab the owner follows the rules of =create=: it is taken as an organization or group unless it is in =GITCTL_USER=. On GitLab the namespace is looked up first. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
+
+*** Mirrors
+=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is, and for the URLs (another port, =http=) that get none. A new repository on GitLab gets only the URL, without these credentials. A mirror that cannot be set up is a warning and does not change the exit status, unless the copy is private and the destination is not confirmed private, or the config does not say where the API of the destination's host is.
+
+*** All repositories of an owner
+=--mass-migrate= takes =https://HOST/OWNER=, on GitLab also a nested group, whose subgroups are not included. The host must be in the config, and a port in the URL must be that of its API. gitctl reads the whole list first and then migrates one repository after the other, under the same name. The visibility is decided for each. One that fails, for example because it exists already, does not stop the others, but the exit status is then 1. With =--mirror-to https://HOST/OWNER= each is mirrored to the repository of its name there.
+
+For your own account (=GITCTL_USER=) the list includes private repositories, if there is a token for the source. GitHub shows only the public ones of any other owner, and a note says so. =--dry-run= shows the request for the list but no repositories, because it sends nothing.
 
 ** List: owner or URL
 =repo list= without an argument lists your own repositories, and =repo list OWNER= those of a user, organization or group, both on the forge of the current checkout or =--forge=.
@@ -261,7 +363,7 @@ The request goes to that host only, never to another server of the forge:
 
 - the =api_url= of the host's own =hosts= entry, if it has one;
 - for the =default_host= and the =ssh_host= that the config sets, the forge-level =forges.<forge>.api_url=;
-- otherwise the host's own =https= address, but only if the forge has no forge-level =api_url=. If it has one, that is the server of the configured =default_host=, and gitctl stops: set =api_url= on the host's entry. This also goes for a host that =GITCTL_HOST_<FORGE>= names. (A checkout whose remote is on such a host does use the forge-level =api_url=.)
+- otherwise the host's own =https= address, but only if the forge has no forge-level =api_url=. If it has one, that is the server of the configured =default_host=, and gitctl stops: set =api_url= on the host's entry. A host that =GITCTL_HOST_<FORGE>= names is asked at its own address. (A checkout whose remote is on another host of the forge does use the forge-level =api_url=.)
 
 The host may have letters, digits, =.=, =_= and =-=. An IPv6 address is not supported in the URL.
 
@@ -305,6 +407,8 @@ gitctl repo get                             # View current repo details
 gitctl repo create myproject --private      # Create a private repo
 gitctl repo create acme/tools --clone       # Create in an organization, clone it
 gitctl repo migrate https://github.com/me/tools --to forgejo --owner acme  # Into an organization
+gitctl repo migrate https://gitlab.com/me/tools --to forgejo --include all  # With issues and releases
+gitctl repo migrate https://github.com/acme --to forgejo --mass-migrate --mirror  # Keep a copy of everything
 gitctl repo fork user/project               # Fork a repository
 gitctl repo clone user/project              # Clone a repository
 gitctl repo get user/project                # View another repository
@@ -387,10 +491,10 @@ The =ID= differs by forge, because the APIs do:
 | =--private= / =--public= | Visibility of the destination (default: see below)  |
 
 ** Visibility
-=mirror add= creates the destination repository if it does not exist. A create that fails is a warning with the reason, since the repository may be there already.
+=mirror add= creates the destination repository if it does not exist. Its owner follows the rule of =repo create=: on GitHub, Forgejo and Gitea it is taken as an organization unless =GITCTL_USER= has it. If the token turns out to be of another account than the one named there, the repository was created in that account: gitctl says so, adds no mirror and exits with status 1. A create that fails is a warning with the reason, since the repository may be there already.
 The requests go to the API of the destination's host: the =api_url= of its own =hosts= entry, for the configured =default_host= and =ssh_host= the forge-level =api_url=, or without any =api_url= the host's own =https= address. In two cases gitctl does not know that address. It then sends no request about the destination and adds no mirror to it, whatever its visibility has to be and also with =--dry-run=, and the exit status is 1:
 
-- The host has no =api_url= of its own, is not the =default_host= or =ssh_host= that the config sets, and the forge has a forge-level =api_url=. That address is the server of the configured =default_host=, where =OWNER/REPO= is another repository. =GITCTL_HOST_<FORGE>= does not change that: the host it names needs an =api_url= of its own.
+- The host has no =api_url= of its own, is not the =default_host= or =ssh_host= that the config sets, and the forge has a forge-level =api_url=. That address is the server of the configured =default_host=, where =OWNER/REPO= is another repository. A host that =GITCTL_HOST_<FORGE>= names is asked at its own =https= address.
 - An =http= or =https= URL has a port that is not the default of its scheme, and the API address of the host is not on the same host and port. Another port can be another server.
 
 Set =api_url= on the host's entry, or use =--no-create-repo=. A URL without a port is accepted wherever the API is, because the config says so for that host. So is the port of an =ssh://= URL, which says nothing about the API.
@@ -430,7 +534,7 @@ The source forge signs in to the remote with this password, for =mirror add= as 
 
 1. the token option on the command line, if given
 2. the =token= or =token_file= of the remote host's own entry under =forges.<name>.hosts=
-3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=, only if the remote host is that forge's =default_host= (or its =ssh_host=)
+3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo hosts) or =GITEA_TOKEN= (Gitea hosts only), only if the remote host is that forge's =default_host= (or its =ssh_host=)
 4. none, with a note if the variable is set
 
 A token of 2. or 3. is given to the URL only if the URL is the server that the config knows the host as:

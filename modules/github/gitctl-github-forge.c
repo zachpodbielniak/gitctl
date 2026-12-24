@@ -373,6 +373,7 @@ github_forge_build_request(
 			else
 				g_string_append(path_buf, "/user/repos");
 			gctl_api_append_query(path_buf, "per_page", gctl_api_param(params, "limit"));
+			gctl_api_append_query(path_buf, "page", gctl_api_param(params, "page"));
 			gctl_api_append_query(path_buf, "type", gctl_api_param(params, "visibility"));
 			request = req(context, "GET", path_buf->str, params, NULL);
 			g_string_free(path_buf, TRUE);

@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.3.11
+#+version: 0.4.0
 
 * Overview
 gitctl is a kubectl-like CLI tool and GObject library for managing git repositories across multiple forges (GitHub, GitLab, Forgejo, Gitea). It provides a unified noun-verb command interface that talks to each forge's REST API over libsoup. Local git is still used for clone, checkout, and commit.
@@ -79,7 +79,7 @@ Before 0.3.0 the interface also had =get_cli_tool()= and =is_available()=, =Gctl
 ** Request bodies
 A request body is JSON text.  Build it with =gctl_api_json_object_from_params()= where the keys map one to one.  When a body is assembled by hand, every user-supplied string goes through =gctl_api_json_escape()= (quotes, backslashes and control characters escaped, UTF-8 kept), and a comma-separated option becomes an array with =gctl_api_json_csv_array()=.  Never use =g_strescape()=: it writes non-ASCII bytes as octal escapes, which are not JSON, so UTF-8 text was refused or stored as mojibake on GitLab.  Never insert a value with a bare =%s= between quotes.  A webhook body on GitHub, Forgejo and Gitea comes from =gctl_api_webhook_json()= (active, events array, =config= with url, content type and secret; =name= or =type= names the hook kind).
 
-=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any member whose name has =secret=, =token=, =password=, =passwd=, =passphrase=, =credential=, =private_key= or =api_key= in it, at any depth, is printed as =***=.  A string that is a URL is printed without user info, query and fragment, and a URL inside a longer string without its user info.  A body with none of these is printed byte for byte.  One that is not JSON is not printed at all if it has such a word in it.  What is sent is the body as it was given.
+=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any member whose name has =secret=, =token=, =password=, =passwd=, =passphrase=, =credential=, =authorization=, =private_key= or =api_key= in it, at any depth, is printed as =***=.  A string that is a URL is printed without user info, query and fragment, and a URL inside a longer string without its user info.  A JSON body is printed as parsed and serialized again, not as it was given: of a member that is there twice only the last one is shown, and the earlier one cannot leak.  One that is not JSON is not printed at all if it has such a word in it.  What is sent is the body as it was given.  In a request whose path has =/secrets= or =/variables=, those of CI, =data= and every member ending in =value= are hidden too (=gctl_api_json_redact_for_url()=).
 
 ** URLs in messages
 Nothing gitctl prints may hold the user info of a URL, nor the query or fragment of a remote or of an argument, whatever the flags and the way a command ends.  =src/core/gitctl-redact.c= has one function for each kind of text; use it for every string that did not come from gitctl itself:
@@ -93,6 +93,8 @@ Nothing gitctl prints may hold the user info of a URL, nor the query or fragment
 | =gctl_words_for_message()=        | a command line, such as an alias                                     |
 | =gctl_option_error_for_message()= | an error of =GOption=, which quotes the argument                     |
 | =gctl_request_url_for_message()=  | the URL of an API request                                            |
+
+A =?= or =#= between the scheme and the last =@= can be a character of a password, or the start of a query or fragment that has an =@= in it.  Nobody can tell which part is the secret, so =gctl_url_for_message()= and all that use it print the scheme and =***= only, and =gctl_text_for_message()= replaces the rest of the word with =***=, with and without =hide_query=.
 
 An answer of a forge can be of any size and content, so all of them take a time that is linear in the length of the text.  Do not look for something up to the end of the text, or of a word, once per match: =g_str_has_prefix()= with a literal prefix does that too, because GLib makes it a =strlen()= of the whole text.  =/redact/big/= and =/cli/big-answer/= test it with 8 MB.
 
@@ -186,7 +188,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - Default timeout is 30 seconds. =0= disables the timeout.
 - Auth headers depend on forge type: GitHub =Authorization: Bearer=, GitLab =PRIVATE-TOKEN=, Forgejo/Gitea =Authorization: token=.
 - The token is chosen per request origin; see "API credentials" under Configuration System.
-- Forge-level tokens, for the =default_host= only, come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=.
+- Forge-level tokens, for the =default_host= only, come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo), =GITEA_TOKEN= (Gitea). =GITEA_TOKEN= is never used for Forgejo: a Gitea server's token must not reach a Forgejo host. When a Forgejo request without a token is refused and =GITEA_TOKEN= is set, the note says to set =FORGEJO_TOKEN=.
 - =--dry-run= and =--verbose= print an =auth:= line naming where the token came from (=host entry token=, =forge config token=, an environment variable name, or =none=). The value is never printed.
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
@@ -208,8 +210,11 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 Configuration is loaded from YAML with the following precedence:
 
 1. Command-line flags (highest priority)
-2. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
-3. Built-in defaults (lowest priority)
+2. The file of =--config= or =GITCTL_CONFIG=
+3. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
+4. Built-in defaults (lowest priority)
+
+=gctl_config_load()= puts a file on top of what the =GctlConfig= has. A forge's section that names a server replaces what earlier files said about that forge, tokens included; see "Configuration Files" in [[file:commands.org][commands.org]]. Everything that can fail is checked first, so a file that is refused changes nothing. Refused are two sections for one forge, a section that takes the server of an earlier file away and names none, and a =hosts= that is not a list in a section without =default_host=. In each of these a token could go to a server that nobody named for it. For the same reason =apply_global_options()= in =main.c= makes any failed load of a =--config= or =GITCTL_CONFIG= file an error with exit status 1, before a command runs. That includes =GCTL_ERROR_CONFIG_NOT_FOUND=, a file that does not exist; only the default file may be missing. =gctl_config_load()= takes that from the error of reading the file, not from a separate check.
 
 The configuration controls:
 
@@ -313,18 +318,31 @@ The token of a request is chosen in this order:
    Another entry's token is never used, even one with the same address.
 2. The forge-level credential: =forges.<name>.token=, then
    =token_file=, then the forge's environment variables
-   (=GITCTL_FORGEJO_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN= for Forgejo;
-   likewise for the others).  It is only sent to these addresses
+   (=GITCTL_FORGEJO_TOKEN=, =FORGEJO_TOKEN= for Forgejo;
+   =GITCTL_GITEA_TOKEN=, =GITEA_TOKEN= for Gitea; likewise for the
+   others).  It is only sent to these addresses
    (scheme, host, port and path, and what is below that path):
-   - the address of the =default_host=: =GITCTL_HOST_<FORGE>= if set,
-     else the explicit =default_host=, else the first =hosts= entry,
-     else the built-in host
+   - the address of the =default_host=: the explicit =default_host=, else
+     the first =hosts= entry, else the built-in host.  A built-in host
+     does not count if the config names another server only by its
+     =api_url=, or by an =ssh_host= outside of the host's domain
    - the address of an explicit =ssh_host=, the alias of the configured
      =default_host=
    - the forge-level =api_url=.  Requests for every host of the forge
      without an =api_url= of its own go to that address, so they carry
      the token too: it is the same server.
+
+   If =GITCTL_HOST_<FORGE>= names another server than the config, the
+   two forge-level credentials part: the environment variables' token
+   goes to the named host only (its own =api_url=, or the address of its
+   name), and the config's stays with the addresses above.  See
+   =moved_host()= in =gitctl-config.c=.
 3. Otherwise no token.
+
+No token at all goes to a path with a =..= component, encoded or not: a
+gateway that decodes the path first could route the request to another
+server.  =gctl_parse_remote_url()= refuses a remote with =.= or =..= in its
+path for the same reason.
 
 A built-in host (=github.com=, =gitlab.com=, =codeberg.org=) follows the
 same rule: it gets the forge-level credential only while it is the
@@ -390,11 +408,15 @@ credential, a bad one does not matter.
 password for another host.  It is chosen for that host by the same rule:
 a token option on the command line, else the =token= / =token_file= of the
 host's own entry, else the forge's variable (=GITHUB_TOKEN=,
-=GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=) if the host is the
+=GITLAB_TOKEN=, =FORGEJO_TOKEN= for a Forgejo host or =GITEA_TOKEN= for
+a Gitea host) if the host is the
 =default_host= or its =ssh_host=, else none and a note.  The forge-level
 =token= / =token_file= and the =GITCTL_*_TOKEN= variables are not used
 there.  The tokens of all hosts involved are checked before the first
 request.
+
+*** Proxies
+libsoup (3.8) sends the request again after a proxy's 407, but to the address of the proxy itself.  A proxy that answers that with 200 would make a write look done that the forge never saw.  So =GctlHttpClient= puts the address back that each message was queued with, for a plain request and for the =CONNECT= of an =https= one.  A password that the proxy refuses ends in an error.
 
 *** Redirects
 A redirect does not take a credential to another server, and it does not

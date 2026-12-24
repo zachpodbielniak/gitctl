@@ -54,6 +54,12 @@ struct _GctlConfig
 	GHashTable       *tokens;        /* gchar* forge key -> gchar* token */
 	GHashTable       *token_files;   /* gchar* forge key -> gchar* path */
 	GHashTable       *api_urls;      /* gchar* forge key -> gchar* API origin */
+	/* by GctlForgeType: a file loaded so far has a server key for it */
+	gboolean          server_said[GCTL_FORGE_TYPE_GITEA + 1];
+	/* likewise: with a value.  Neither is ever taken back */
+	gboolean          server_given[GCTL_FORGE_TYPE_GITEA + 1];
+	/* the config names the default host, by default_host or hosts */
+	gboolean          default_named[GCTL_FORGE_TYPE_GITEA + 1];
 };
 
 G_DEFINE_TYPE(GctlConfig, gctl_config, G_TYPE_OBJECT)
@@ -212,20 +218,283 @@ add_host_entry(
 	g_ptr_array_add(self->host_entries, entry);
 }
 
-/* Adds one of the hosts gitctl knows without a config. */
+/*
+ * builtin_host:
+ * @forge_type: a forge
+ *
+ * Returns: (transfer none) (nullable): the host gitctl knows for
+ *     @forge_type without a config, which is also its default host
+ */
+static const gchar *
+builtin_host(GctlForgeType forge_type)
+{
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:  return "github.com";
+	case GCTL_FORGE_TYPE_GITLAB:  return "gitlab.com";
+	case GCTL_FORGE_TYPE_FORGEJO: return "codeberg.org";
+	default:                      return NULL;
+	}
+}
+
+/*
+ * drop_hosts_for_forge:
+ * @self: a #GctlConfig
+ * @ft: the forge whose hosts to drop
+ *
+ * Removes every host entry of @ft.  A "hosts" list in the config
+ * replaces the built-in hosts for that forge (so codeberg.org does not
+ * keep a private Forgejo api_url).  Other forges are left as they are.
+ */
 static void
-add_builtin_host(
+drop_hosts_for_forge(
 	GctlConfig    *self,
-	GctlForgeType  forge_type,
-	const gchar   *name
+	GctlForgeType  ft
 ){
+	guint i;
+
+	for (i = self->host_entries->len; i > 0; i--) {
+		HostEntry *entry;
+
+		entry = (HostEntry *)g_ptr_array_index(
+			self->host_entries, i - 1);
+		if (entry->forge == ft)
+			g_ptr_array_remove_index(self->host_entries, i - 1);
+	}
+}
+
+/*
+ * reset_forge:
+ * @self: a #GctlConfig
+ * @ft: the forge to reset
+ *
+ * Makes everything @self knows about @ft what it is without a config:
+ * no token, token_file, api_url or ssh_host, and only the built-in host,
+ * if there is one.  Other forges are left as they are.
+ */
+static void
+reset_forge(
+	GctlConfig    *self,
+	GctlForgeType  ft
+){
+	const gchar *key;
+	const gchar *host;
 	HostEntry *entry;
 
+	key = forge_type_key(ft);
+	drop_hosts_for_forge(self, ft);
+	g_hash_table_remove(self->default_hosts, key);
+	g_hash_table_remove(self->ssh_hosts, key);
+	g_hash_table_remove(self->tokens, key);
+	g_hash_table_remove(self->token_files, key);
+	g_hash_table_remove(self->api_urls, key);
+	self->default_named[ft] = FALSE;
+
+	host = builtin_host(ft);
+	if (host == NULL)
+		return;
+
+	/*
+	 * In front of all others: of two forges that list a host the last
+	 * one has it, and a built-in host never takes one from a config.
+	 */
 	entry = g_new0(HostEntry, 1);
-	entry->forge = forge_type;
-	entry->name = g_strdup(name);
+	entry->forge = ft;
+	entry->name = g_strdup(host);
 	entry->builtin = TRUE;
-	add_host_entry(self, entry);
+	g_ptr_array_insert(self->host_entries, 0, entry);
+	g_hash_table_insert(self->default_hosts, g_strdup(key),
+	                    g_strdup(host));
+}
+
+/*
+ * host_from_env:
+ * @forge_type: a forge
+ *
+ * Returns: (transfer none) (nullable): the host that GITCTL_HOST_GITHUB,
+ *     GITCTL_HOST_GITLAB, GITCTL_HOST_FORGEJO or GITCTL_HOST_GITEA
+ *     names, %NULL if the variable of @forge_type is not set or empty
+ */
+static const gchar *
+host_from_env(GctlForgeType forge_type)
+{
+	const gchar *name;
+	const gchar *value;
+
+	switch (forge_type) {
+	case GCTL_FORGE_TYPE_GITHUB:  name = "GITCTL_HOST_GITHUB";  break;
+	case GCTL_FORGE_TYPE_GITLAB:  name = "GITCTL_HOST_GITLAB";  break;
+	case GCTL_FORGE_TYPE_FORGEJO: name = "GITCTL_HOST_FORGEJO"; break;
+	case GCTL_FORGE_TYPE_GITEA:   name = "GITCTL_HOST_GITEA";   break;
+	default:                      return NULL;
+	}
+
+	value = g_getenv(name);
+	return (value != NULL && *value != '\0') ? value : NULL;
+}
+
+/*
+ * url_has_host:
+ * @url: (nullable): an address
+ * @host: a hostname
+ *
+ * Returns: %TRUE if @url is on @host, whatever its port and path
+ */
+static gboolean
+url_has_host(
+	const gchar *url,
+	const gchar *host
+){
+	g_autoptr(GUri) uri = NULL;
+
+	if (url == NULL)
+		return FALSE;
+	uri = g_uri_parse(url, G_URI_FLAGS_ENCODED_PATH, NULL);
+	return uri != NULL && gctl_same_host(g_uri_get_host(uri), host);
+}
+
+/*
+ * default_host_is_guess:
+ * @self: a #GctlConfig
+ * @ft: a forge
+ *
+ * The config may name a server of its own only by `api_url` or
+ * `ssh_host`.  The default host is then still the built-in one, a public
+ * server that the user did not name, and the forge's token is not meant
+ * for it (VENTURE #990).
+ *
+ * An `ssh_host` below the built-in host's domain is that host's own, as
+ * ssh.github.com is.  One without a dot is an alias from ~/.ssh/config,
+ * which says nothing about the server.
+ *
+ * Returns: %TRUE if the default host is built in, and the config names
+ *     another server
+ */
+static gboolean
+default_host_is_guess(
+	GctlConfig    *self,
+	GctlForgeType  ft
+){
+	g_autofree gchar *domain = NULL;
+	g_autofree gchar *lower = NULL;
+	g_autofree gchar *own_url = NULL;
+	g_autoptr(GUri) own = NULL;
+	const gchar *host;
+	const gchar *api_url;
+	const gchar *ssh_host;
+
+	host = builtin_host(ft);
+	if (host == NULL || self->default_named[ft])
+		return FALSE;
+
+	api_url = (const gchar *)g_hash_table_lookup(
+		self->api_urls, forge_type_key(ft));
+	if (!text_is_blank(api_url)) {
+		own_url = gctl_api_default_base(ft, host);
+		own = g_uri_parse(own_url, G_URI_FLAGS_NONE, NULL);
+		if (!url_has_host(api_url, host) &&
+		    !url_has_host(api_url, g_uri_get_host(own)))
+			return TRUE;
+	}
+
+	ssh_host = (const gchar *)g_hash_table_lookup(
+		self->ssh_hosts, forge_type_key(ft));
+	if (text_is_blank(ssh_host) || strchr(ssh_host, '.') == NULL ||
+	    gctl_same_host(ssh_host, host))
+		return FALSE;
+	lower = g_ascii_strdown(ssh_host, -1);
+	domain = g_strconcat(".", host, NULL);
+	return !g_str_has_suffix(lower, domain);
+}
+
+/*
+ * moved_host:
+ * @self: a #GctlConfig
+ * @ft: a forge
+ *
+ * Whether GITCTL_HOST_* names another server than the config does.  The
+ * forge-level `api_url` and the token in the config belong to the
+ * config's server and do not follow the variable; the token variables
+ * do (VENTURE #956).
+ *
+ * If the config has no name for its server, one that is the host of its
+ * `api_url` is that server.  A config that names no server at all has
+ * none to keep the token for.
+ *
+ * Returns: (transfer none) (nullable): the host in the variable, or
+ *     %NULL if it is not set or names the config's own server
+ */
+static const gchar *
+moved_host(
+	GctlConfig    *self,
+	GctlForgeType  ft
+){
+	const gchar *env;
+	const gchar *named;
+	const gchar *api_url;
+
+	env = host_from_env(ft);
+	if (env == NULL)
+		return NULL;
+
+	api_url = (const gchar *)g_hash_table_lookup(
+		self->api_urls, forge_type_key(ft));
+	named = default_host_is_guess(self, ft) ? NULL
+		: (const gchar *)g_hash_table_lookup(
+			self->default_hosts, forge_type_key(ft));
+	if (named == NULL &&
+	    (api_url != NULL ? url_has_host(api_url, env)
+	                     : !default_host_is_guess(self, ft)))
+		return NULL;
+	if (gctl_same_host(env, named) ||
+	    gctl_same_host(env, (const gchar *)g_hash_table_lookup(
+	        self->ssh_hosts, forge_type_key(ft))))
+		return NULL;
+	return env;
+}
+
+/*
+ * config_host:
+ * @self: a #GctlConfig
+ * @ft: a forge
+ *
+ * Returns: (transfer none) (nullable): the name of the config's own
+ *     server, which GITCTL_HOST_* does not change if it names another
+ */
+static const gchar *
+config_host(
+	GctlConfig    *self,
+	GctlForgeType  ft
+){
+	if (moved_host(self, ft) == NULL)
+		return gctl_config_get_default_host(self, ft);
+	return (const gchar *)g_hash_table_lookup(
+		self->default_hosts, forge_type_key(ft));
+}
+
+/*
+ * token_host:
+ * @self: a #GctlConfig
+ * @ft: a forge
+ * @from_env: %TRUE for the token variables, %FALSE for the config's token
+ *
+ * Returns: (transfer none) (nullable): the host that the forge-level
+ *     token belongs to
+ */
+static const gchar *
+token_host(
+	GctlConfig    *self,
+	GctlForgeType  ft,
+	gboolean       from_env
+){
+	const gchar *moved;
+
+	moved = moved_host(self, ft);
+	if (moved != NULL && from_env)
+		return moved;
+	if (moved == NULL && host_from_env(ft) != NULL)
+		return host_from_env(ft);
+	return default_host_is_guess(self, ft) ? NULL
+		: config_host(self, ft);
 }
 
 /*
@@ -272,21 +541,11 @@ populate_defaults(GctlConfig *self)
 	self->default_branch        = NULL;
 	self->default_forge         = GCTL_FORGE_TYPE_GITHUB;
 
-	/* Forge-host mapping defaults */
-	add_builtin_host(self, GCTL_FORGE_TYPE_GITHUB, "github.com");
-	add_builtin_host(self, GCTL_FORGE_TYPE_GITLAB, "gitlab.com");
-	add_builtin_host(self, GCTL_FORGE_TYPE_FORGEJO, "codeberg.org");
-
-	/* Default host per forge — matches the hosts above */
-	g_hash_table_insert(self->default_hosts,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_GITHUB)),
-	                    g_strdup("github.com"));
-	g_hash_table_insert(self->default_hosts,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_GITLAB)),
-	                    g_strdup("gitlab.com"));
-	g_hash_table_insert(self->default_hosts,
-	                    g_strdup(forge_type_key(GCTL_FORGE_TYPE_FORGEJO)),
-	                    g_strdup("codeberg.org"));
+	/* The built-in host of each forge */
+	reset_forge(self, GCTL_FORGE_TYPE_GITHUB);
+	reset_forge(self, GCTL_FORGE_TYPE_GITLAB);
+	reset_forge(self, GCTL_FORGE_TYPE_FORGEJO);
+	reset_forge(self, GCTL_FORGE_TYPE_GITEA);
 }
 
 /*
@@ -344,32 +603,6 @@ apply_scalar_overrides(
 }
 
 /*
- * drop_hosts_for_forge:
- * @self: a #GctlConfig
- * @ft: the forge whose hosts to drop
- *
- * Removes every host entry of @ft.  A "hosts" list in the config
- * replaces the built-in hosts for that forge (so codeberg.org does not
- * keep a private Forgejo api_url).  Other forges are left as they are.
- */
-static void
-drop_hosts_for_forge(
-	GctlConfig    *self,
-	GctlForgeType  ft
-){
-	guint i;
-
-	for (i = self->host_entries->len; i > 0; i--) {
-		HostEntry *entry;
-
-		entry = (HostEntry *)g_ptr_array_index(
-			self->host_entries, i - 1);
-		if (entry->forge == ft)
-			g_ptr_array_remove_index(self->host_entries, i - 1);
-	}
-}
-
-/*
  * own_credential_member:
  * @host_map: a `hosts` entry
  * @key: "token" or "token_file"
@@ -396,24 +629,584 @@ own_credential_member(
 }
 
 /*
+ * ServerKeys:
+ * @default_host: (nullable): the value, %NULL without a usable one
+ * @api_url: (nullable): likewise
+ * @ssh_host: (nullable): likewise
+ * @hosts: (nullable): the list, %NULL if `hosts` is not one
+ * @hosts_not_list: %TRUE if `hosts` has a value that is not a list
+ * @n_hosts: how many entries of @hosts have a hostname
+ * @present: (nullable): the names of the keys that are there, with or
+ *     without a value, for a message
+ *
+ * What one forge's section says about the forge's server.  The strings
+ * and the list belong to the section, @present to the caller.
+ */
+typedef struct {
+	const gchar  *default_host;
+	const gchar  *api_url;
+	const gchar  *ssh_host;
+	YamlSequence *hosts;
+	gboolean      hosts_not_list;
+	guint         n_hosts;
+	gchar        *present;
+} ServerKeys;
+
+/*
+ * hosts_entry_name:
+ * @hosts: a `hosts` list
+ * @index: which entry
+ *
+ * An entry is a hostname or a mapping with a `host` key.
+ *
+ * Returns: (transfer none) (nullable): the hostname as written, or %NULL
+ */
+static const gchar *
+hosts_entry_name(
+	YamlSequence *hosts,
+	guint         index
+){
+	YamlMapping *host_map;
+
+	host_map = yaml_sequence_get_mapping_element(hosts, index);
+	if (host_map != NULL)
+		return yaml_mapping_get_string_member(host_map, "host");
+
+	return yaml_sequence_get_string_element(hosts, index);
+}
+
+/*
+ * read_server_keys:
+ * @forge_map: one forge's section
+ * @keys: (out caller-allocates): what it says; free @present
+ *
+ * A section counts as naming a server if it has any of the four keys,
+ * also without a value: @present is then not %NULL.  A key without a
+ * usable value must not leave the section with the server, and so the
+ * tokens, of an earlier file.
+ */
+static void
+read_server_keys(
+	YamlMapping *forge_map,
+	ServerKeys  *keys
+){
+	static const gchar * const names[] = {
+		"hosts", "default_host", "api_url", "ssh_host"
+	};
+	g_autoptr(GString) present = NULL;
+	YamlNode *node;
+	guint i;
+
+	memset(keys, 0, sizeof(*keys));
+	present = g_string_new(NULL);
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		if (!yaml_mapping_has_member(forge_map, names[i]))
+			continue;
+		g_string_append_printf(present, "%s'%s'",
+		                       present->len > 0 ? ", " : "", names[i]);
+	}
+	if (present->len == 0)
+		return;
+	keys->present = g_string_free(
+		(GString *)g_steal_pointer(&present), FALSE);
+
+	keys->default_host = yaml_mapping_get_string_member(
+		forge_map, "default_host");
+	if (text_is_blank(keys->default_host))
+		keys->default_host = NULL;
+	keys->api_url = yaml_mapping_get_string_member(forge_map, "api_url");
+	if (text_is_blank(keys->api_url))
+		keys->api_url = NULL;
+	keys->ssh_host = yaml_mapping_get_string_member(forge_map, "ssh_host");
+	if (text_is_blank(keys->ssh_host))
+		keys->ssh_host = NULL;
+
+	node = yaml_mapping_get_member(forge_map, "hosts");
+	if (node == NULL || yaml_node_is_null(node))
+		return;
+	keys->hosts = yaml_node_get_sequence(node);
+	if (keys->hosts == NULL) {
+		keys->hosts_not_list = TRUE;
+		return;
+	}
+	for (i = 0; i < yaml_sequence_get_length(keys->hosts); i++) {
+		if (!text_is_blank(hosts_entry_name(keys->hosts, i)))
+			keys->n_hosts++;
+	}
+}
+
+/*
+ * hosts_list_is_empty:
+ * @keys: what a section says about the server
+ *
+ * Returns: %TRUE if `hosts` is a list without entries.  A `hosts` key
+ *     without a value is no list.
+ */
+static gboolean
+hosts_list_is_empty(const ServerKeys *keys)
+{
+	return keys->hosts != NULL &&
+	       yaml_sequence_get_length(keys->hosts) == 0;
+}
+
+/*
+ * check_server_keys:
+ * @self: a #GctlConfig, with the files before this one
+ * @ft: the forge
+ * @name: its key in this file
+ * @forge_map: its section
+ * @path: the file's path, for the message
+ * @error: (nullable): return location for a #GError
+ *
+ * Refuses a section after which gitctl would use the built-in server
+ * although the user named another one:
+ *
+ * - `hosts` is not a list, and no `default_host` says which server is
+ *   meant.  `api_url` does not help: the forge's token belongs to the
+ *   default host, which would be the built-in one.
+ * - An earlier file said something about the server.  This section
+ *   replaces that, and has no usable value itself.  `ssh_host` is only
+ *   a second name of the default host.
+ *
+ * `hosts: []` alone may follow files that gave no value for the server
+ * either.  The forge has no default host then, so no token of it is sent
+ * anywhere.  The default config has that for gitea, and one copy of it
+ * must load on top of another.  With an `ssh_host`, or after one, it is
+ * refused like the rest.
+ *
+ * No value is in the message, since it may be a URL with a password.
+ *
+ * Returns: %TRUE if the section can be applied, %FALSE with @error set
+ */
+static gboolean
+check_server_keys(
+	GctlConfig     *self,
+	GctlForgeType   ft,
+	const gchar    *name,
+	YamlMapping    *forge_map,
+	const gchar    *path,
+	GError        **error
+){
+	g_autofree gchar *present = NULL;
+	g_autofree gchar *shown_name = NULL;
+	g_autofree gchar *shown_path = NULL;
+	ServerKeys keys;
+
+	read_server_keys(forge_map, &keys);
+	present = keys.present;
+	if (present == NULL)
+		return TRUE;
+
+	if (keys.hosts_not_list && keys.default_host == NULL) {
+		shown_name = gctl_arg_for_message(name);
+		shown_path = gctl_arg_for_message(path);
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+		            "'forges.%s.hosts' is not a list, so it is not known "
+		            "which server is meant; write it as 'hosts: [NAME]': "
+		            "%s", shown_name, shown_path);
+		return FALSE;
+	}
+
+	if (!self->server_said[ft] || keys.default_host != NULL ||
+	    keys.api_url != NULL || keys.n_hosts > 0)
+		return TRUE;
+
+	if (hosts_list_is_empty(&keys) && keys.ssh_host == NULL &&
+	    !self->server_given[ft])
+		return TRUE;
+
+	shown_name = gctl_arg_for_message(name);
+	shown_path = gctl_arg_for_message(path);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+	            "'forges.%s' has %s, which replaces the server of an "
+	            "earlier configuration file, but it names no server; add "
+	            "'hosts: [NAME]', 'default_host' or 'api_url', or remove "
+	            "%s: %s", shown_name, present, present, shown_path);
+	return FALSE;
+}
+
+/*
+ * refuse:
+ * @path: the file's path
+ * @error: (nullable): return location for a #GError
+ * @format: what is wrong with it, without any value of the file
+ *
+ * Sets @error to say that the file at @path is not used.
+ *
+ * Returns: %FALSE
+ */
+static gboolean refuse(const gchar *path, GError **error,
+	const gchar *format, ...) G_GNUC_PRINTF(3, 4);
+
+static gboolean
+refuse(
+	const gchar  *path,
+	GError      **error,
+	const gchar  *format,
+	...
+){
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *problem = NULL;
+	va_list args;
+
+	va_start(args, format);
+	problem = g_strdup_vprintf(format, args);
+	va_end(args);
+	shown = gctl_arg_for_message(path);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+	            "%s: %s", problem, shown);
+	return FALSE;
+}
+
+/*
+ * check_address_values:
+ * @map: a forge's section or an entry of its `hosts`
+ * @where: what to call it in a message
+ * @keys: (array zero-terminated=1): keys that say which server is meant
+ * @path: the file's path, for the message
+ * @error: (nullable): return location for a #GError
+ *
+ * A value that cannot be read must not be skipped: the built-in server
+ * would be used, with the token next to it (VENTURE #988).  The same
+ * goes for a merge key, which yaml-glib gives like any other key.
+ *
+ * Returns: %TRUE if each of @keys is missing, empty or a string
+ */
+static gboolean
+check_address_values(
+	YamlMapping          *map,
+	const gchar          *where,
+	const gchar * const  *keys,
+	const gchar          *path,
+	GError              **error
+){
+	guint i;
+
+	if (yaml_mapping_has_member(map, "<<"))
+		return refuse(path, error, "'%s' has the merge key '<<', which "
+			"gitctl does not support; write the keys out", where);
+
+	for (i = 0; keys[i] != NULL; i++) {
+		YamlNode *node;
+
+		node = yaml_mapping_get_member(map, keys[i]);
+		if (node != NULL && !yaml_node_is_null(node) &&
+		    yaml_node_get_node_type(node) != YAML_NODE_SCALAR)
+			return refuse(path, error, "'%s.%s' is not a string, so "
+				"it is not known which server is meant",
+				where, keys[i]);
+	}
+	return TRUE;
+}
+
+/*
+ * check_section_values:
+ * @name: the forge's key in this file
+ * @forge_map: its section
+ * @path: the file's path, for the message
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: %TRUE if the section and all entries of its `hosts` pass
+ *     check_address_values()
+ */
+static gboolean
+check_section_values(
+	const gchar  *name,
+	YamlMapping  *forge_map,
+	const gchar  *path,
+	GError      **error
+){
+	static const gchar * const forge_keys[] = {
+		"default_host", "api_url", "ssh_host", NULL
+	};
+	static const gchar * const entry_keys[] = { "host", "api_url", NULL };
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *where = NULL;
+	YamlSequence *hosts;
+	YamlNode *node;
+	guint i;
+
+	shown = gctl_arg_for_message(name);
+	where = g_strconcat("forges.", shown, NULL);
+	if (!check_address_values(forge_map, where, forge_keys, path, error))
+		return FALSE;
+
+	node = yaml_mapping_get_member(forge_map, "hosts");
+	hosts = node != NULL ? yaml_node_get_sequence(node) : NULL;
+	for (i = 0; hosts != NULL && i < yaml_sequence_get_length(hosts); i++) {
+		g_autofree gchar *entry = NULL;
+		YamlMapping *host_map;
+
+		host_map = yaml_sequence_get_mapping_element(hosts, i);
+		if (host_map == NULL)
+			continue;
+		entry = g_strdup_printf("%s.hosts[%u]", where, i);
+		if (!check_address_values(host_map, entry, entry_keys, path,
+		                          error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * add_unknown_keys:
+ * @unknown: the names so far, to append to
+ * @map: a mapping of the config file
+ * @where: what to put before a key, such as "forges.github."
+ * @known: (array zero-terminated=1): the keys gitctl reads
+ */
+static void
+add_unknown_keys(
+	GString             *unknown,
+	YamlMapping         *map,
+	const gchar         *where,
+	const gchar * const *known
+){
+	guint i;
+
+	for (i = 0; i < yaml_mapping_get_size(map); i++) {
+		g_autofree gchar *shown = NULL;
+		const gchar *key;
+
+		key = yaml_mapping_get_key(map, i);
+		if (key == NULL || g_strv_contains(known, key))
+			continue;
+		shown = gctl_arg_for_message(key);
+		g_string_append_printf(unknown, "%s'%s%s'",
+			unknown->len > 0 ? ", " : "", where, shown);
+	}
+}
+
+/*
+ * warn_unknown_keys:
+ * @root_map: the root #YamlMapping from the config file
+ * @path: the file's path, for the message
+ *
+ * A misspelt key, such as `host` for `hosts`, leaves gitctl with another
+ * server than the user meant.  The message has the keys, never a value.
+ * A forge that is not known has a message of its own.
+ */
+static void
+warn_unknown_keys(
+	YamlMapping *root_map,
+	const gchar *path
+){
+	static const gchar * const root_keys[] = {
+		"output", "remote", "default_branch", "default_forge",
+		"forges", "aliases", NULL
+	};
+	static const gchar * const forge_keys[] = {
+		"hosts", "default_host", "api_url", "ssh_host", "token",
+		"token_file", "cli", NULL
+	};
+	static const gchar * const entry_keys[] = {
+		"host", "api_url", "token", "token_file", NULL
+	};
+	g_autoptr(GString) unknown = NULL;
+	g_autofree gchar *shown = NULL;
+	YamlMapping *forges_map;
+	guint i;
+	guint j;
+
+	unknown = g_string_new(NULL);
+	add_unknown_keys(unknown, root_map, "", root_keys);
+
+	forges_map = yaml_mapping_has_member(root_map, "forges")
+		? yaml_mapping_get_mapping_member(root_map, "forges") : NULL;
+	for (i = 0; forges_map != NULL &&
+	            i < yaml_mapping_get_size(forges_map); i++) {
+		g_autofree gchar *where = NULL;
+		const gchar *name;
+		YamlMapping *forge_map;
+		YamlSequence *hosts;
+		YamlNode *node;
+
+		name = yaml_mapping_get_key(forges_map, i);
+		node = yaml_mapping_get_value(forges_map, i);
+		forge_map = node != NULL ? yaml_node_get_mapping(node) : NULL;
+		if (forge_map == NULL ||
+		    gctl_forge_type_from_string(name) == GCTL_FORGE_TYPE_UNKNOWN)
+			continue;
+
+		where = g_strdup_printf("forges.%s.", name);
+		add_unknown_keys(unknown, forge_map, where, forge_keys);
+
+		node = yaml_mapping_get_member(forge_map, "hosts");
+		hosts = node != NULL ? yaml_node_get_sequence(node) : NULL;
+		for (j = 0; hosts != NULL &&
+		            j < yaml_sequence_get_length(hosts); j++) {
+			g_autofree gchar *entry = NULL;
+			YamlMapping *host_map;
+
+			host_map = yaml_sequence_get_mapping_element(hosts, j);
+			if (host_map == NULL)
+				continue;
+			entry = g_strdup_printf("%shosts[%u].", where, j);
+			add_unknown_keys(unknown, host_map, entry, entry_keys);
+		}
+	}
+
+	if (unknown->len == 0)
+		return;
+	shown = gctl_arg_for_message(path);
+	g_printerr("warning: not known, so not used: %s: %s\n",
+	           unknown->str, shown);
+}
+
+/*
+ * check_forges:
+ * @self: a #GctlConfig, with the files before this one
+ * @root_map: the root #YamlMapping from the config file
+ * @path: the file's path, for the message
+ * @error: (nullable): return location for a #GError
+ *
+ * Forge names compare without regard to case, so `forgejo` and `Forgejo`
+ * are two sections for one forge.  They would be combined, and the token
+ * of one sent to the server of the other.  A key written twice in the
+ * same way does not get here: yaml-glib keeps only the last value, and
+ * nothing of the earlier one.
+ *
+ * Each section must also pass check_section_values() and
+ * check_server_keys().  One that is not a mapping would be skipped, and
+ * the token variables go to the built-in server (VENTURE #988).
+ *
+ * Returns: %TRUE if the "forges" of the file can be applied, %FALSE with
+ *     @error set
+ */
+static gboolean
+check_forges(
+	GctlConfig   *self,
+	YamlMapping  *root_map,
+	const gchar  *path,
+	GError      **error
+){
+	const gchar *seen[GCTL_FORGE_TYPE_GITEA + 1] = { NULL };
+	YamlMapping *forges_map;
+	YamlNode *forge_node;
+	guint n_forges;
+	guint i;
+
+	if (!yaml_mapping_has_member(root_map, "forges"))
+		return TRUE;
+
+	forge_node = yaml_mapping_get_member(root_map, "forges");
+	if (forge_node == NULL || yaml_node_is_null(forge_node))
+		return TRUE;
+	forges_map = yaml_node_get_mapping(forge_node);
+	if (forges_map == NULL)
+		return refuse(path, error, "'forges' is not a mapping of forge "
+			"names; write it as 'forges: { NAME: { hosts: [HOST] } }'");
+
+	n_forges = yaml_mapping_get_size(forges_map);
+	for (i = 0; i < n_forges; i++) {
+		const gchar *name;
+		YamlMapping *forge_map;
+		GctlForgeType ft;
+
+		name = yaml_mapping_get_key(forges_map, i);
+		ft = gctl_forge_type_from_string(name);
+		if (ft == GCTL_FORGE_TYPE_UNKNOWN)
+			continue;
+
+		if (seen[ft] != NULL) {
+			g_autofree gchar *shown_path = NULL;
+			g_autofree gchar *shown_first = NULL;
+			g_autofree gchar *shown_name = NULL;
+
+			shown_path = gctl_arg_for_message(path);
+			shown_first = gctl_arg_for_message(seen[ft]);
+			shown_name = gctl_arg_for_message(name);
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+			            "Configuration file has two sections for one "
+			            "forge, 'forges.%s' and 'forges.%s'; make them "
+			            "one: %s", shown_first, shown_name, shown_path);
+			return FALSE;
+		}
+		seen[ft] = name;
+
+		forge_node = yaml_mapping_get_value(forges_map, i);
+		if (forge_node == NULL || yaml_node_is_null(forge_node))
+			continue;
+		forge_map = yaml_node_get_mapping(forge_node);
+		if (forge_map == NULL)
+			return refuse(path, error, "'forges.%s' is not a mapping; "
+				"write it as '%s: { hosts: [HOST] }'", name, name);
+		if (!check_section_values(name, forge_map, path, error) ||
+		    !check_server_keys(self, ft, name, forge_map, path, error))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * has_forge_token:
+ * @self: a #GctlConfig
+ * @ft: a forge
+ *
+ * Returns: %TRUE if @self has a token or token_file for @ft or for one
+ *     of its hosts.  One without a value does not count.
+ */
+static gboolean
+has_forge_token(
+	GctlConfig    *self,
+	GctlForgeType  ft
+){
+	const gchar *key;
+	guint i;
+
+	key = forge_type_key(ft);
+	if (!text_is_blank((const gchar *)g_hash_table_lookup(
+	        self->tokens, key)) ||
+	    !text_is_blank((const gchar *)g_hash_table_lookup(
+	        self->token_files, key)))
+		return TRUE;
+
+	for (i = 0; i < self->host_entries->len; i++) {
+		const HostEntry *entry;
+
+		entry = (const HostEntry *)g_ptr_array_index(
+			self->host_entries, i);
+		if (entry->forge == ft &&
+		    (!text_is_blank(entry->token) ||
+		     !text_is_blank(entry->token_file)))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
  * apply_forges_override:
  * @self: a #GctlConfig
  * @root_map: the root #YamlMapping from the config file
+ * @path: the file's path, for messages
  *
- * Reads the optional "forges" mapping.  For each forge entry the
+ * Reads the optional "forges" mapping, which check_forges() has passed.  For each forge entry the
  * function:
+ *   - Forgets what earlier files said about the forge if the entry
+ *     names a server, see read_server_keys().  A token belongs to
+ *     the server it was given for.
  *   - Looks up "hosts" (a sequence of strings or mappings).  When
  *     the key is present it replaces the built-in hosts for that
  *     forge, then adds one HostEntry per host.
  *   - Warns about a "cli" key: forge CLI tools are no longer used.
+ *   - Says that a `hosts` which is not a list is not used.  There is a
+ *     `default_host` then, or check_server_keys() refused the file.
+ *   - Says for which forges a token of an earlier file is dropped and
+ *     none is in its place.
  *
  * Unrecognised forge names are skipped with a warning.
  */
 static void
 apply_forges_override(
 	GctlConfig  *self,
-	YamlMapping *root_map
+	YamlMapping *root_map,
+	const gchar *path
 ){
+	g_autoptr(GString) not_lists = NULL;
+	g_autoptr(GString) dropped = NULL;
+	gboolean had_token[GCTL_FORGE_TYPE_GITEA + 1] = { FALSE };
 	YamlMapping *forges_map;
 	guint        n_forges;
 	guint        i;
@@ -425,9 +1218,12 @@ apply_forges_override(
 	if (forges_map == NULL)
 		return;
 
+	not_lists = g_string_new(NULL);
 	n_forges = yaml_mapping_get_size(forges_map);
 
 	for (i = 0; i < n_forges; i++) {
+		g_autofree gchar *present = NULL;
+		ServerKeys     keys;
 		const gchar   *forge_name;
 		YamlNode      *forge_node;
 		YamlMapping   *forge_map;
@@ -469,19 +1265,49 @@ apply_forges_override(
 			          "calls the forge's REST API); remove it",
 			          forge_name);
 
+		/* another file's token must not go to this file's server */
+		read_server_keys(forge_map, &keys);
+		present = keys.present;
+		if (present != NULL) {
+			had_token[ft] = has_forge_token(self, ft);
+			reset_forge(self, ft);
+			self->server_said[ft] = TRUE;
+			if (keys.default_host != NULL || keys.api_url != NULL ||
+			    keys.ssh_host != NULL || keys.hosts_not_list ||
+			    (keys.hosts != NULL && !hosts_list_is_empty(&keys)))
+				self->server_given[ft] = TRUE;
+		}
+		if (keys.hosts_not_list)
+			g_string_append_printf(not_lists, "%s'forges.%s.hosts'",
+			                       not_lists->len > 0 ? ", " : "",
+			                       forge_name);
+
 		{
 			const gchar *token;
 			const gchar *token_file;
 			const gchar *api_url;
 
 			token = yaml_mapping_get_string_member(forge_map, "token");
+			token_file = yaml_mapping_get_string_member(
+				forge_map, "token_file");
+
+			/*
+			 * The two are one credential.  `token` wins over
+			 * `token_file`, so an earlier file's `token` would
+			 * hide the `token_file` of this one.
+			 */
+			if (token != NULL || token_file != NULL) {
+				g_hash_table_remove(self->tokens,
+				                    forge_type_key(ft));
+				g_hash_table_remove(self->token_files,
+				                    forge_type_key(ft));
+			}
+
 			if (token != NULL)
 				g_hash_table_insert(self->tokens,
 					g_strdup(forge_type_key(ft)),
 					g_strdup(token));
 
-			token_file = yaml_mapping_get_string_member(
-				forge_map, "token_file");
 			if (token_file != NULL)
 				g_hash_table_insert(self->token_files,
 					g_strdup(forge_type_key(ft)),
@@ -507,6 +1333,7 @@ apply_forges_override(
 			dh = yaml_mapping_get_string_member(forge_map, "default_host");
 			has_default_host = !text_is_blank(dh);
 			if (has_default_host) {
+				self->default_named[ft] = TRUE;
 				g_hash_table_insert(self->default_hosts,
 				                    g_strdup(forge_type_key(ft)),
 				                    g_strstrip(g_strdup(dh)));
@@ -526,15 +1353,13 @@ apply_forges_override(
 		}
 
 		/* hosts override */
-		if (!yaml_mapping_has_member(forge_map, "hosts"))
-			continue;
-
-		hosts_seq = yaml_mapping_get_sequence_member(forge_map, "hosts");
+		hosts_seq = keys.hosts;
 		if (hosts_seq == NULL)
 			continue;
 
 		/* Replace built-in hosts for this forge, not append to them. */
 		drop_hosts_for_forge(self, ft);
+		self->default_named[ft] = TRUE;
 
 		/*
 		 * Without an explicit default_host the first usable entry
@@ -561,9 +1386,9 @@ apply_forges_override(
 			host_api_url = NULL;
 			host_token = NULL;
 			host_token_file = NULL;
+			host = hosts_entry_name(hosts_seq, j);
 			host_map = yaml_sequence_get_mapping_element(hosts_seq, j);
 			if (host_map != NULL) {
-				host = yaml_mapping_get_string_member(host_map, "host");
 				host_api_url = yaml_mapping_get_string_member(
 					host_map, "api_url");
 				host_token = own_credential_member(
@@ -574,8 +1399,6 @@ apply_forges_override(
 					g_warning("gitctl: forges.%s.hosts entry %u "
 					          "has no 'host', skipping",
 					          forge_name, j);
-			} else {
-				host = yaml_sequence_get_string_element(hosts_seq, j);
 			}
 
 			if (!text_is_blank(host)) {
@@ -605,6 +1428,55 @@ apply_forges_override(
 				}
 			}
 		}
+	}
+
+	/* each forge has one section, so the new one is complete now */
+	dropped = g_string_new(NULL);
+	for (i = 0; i < G_N_ELEMENTS(had_token); i++) {
+		if (had_token[i] && !has_forge_token(self, (GctlForgeType)i))
+			g_string_append_printf(dropped, "%s'forges.%s'",
+				dropped->len > 0 ? ", " : "",
+				forge_type_key((GctlForgeType)i));
+	}
+	if (dropped->len > 0) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(path);
+		g_printerr("note: the hosts and tokens that earlier "
+		           "configuration files have for %s are not used, "
+		           "because this file names the server and has no token "
+		           "for it: %s\n", dropped->str, shown);
+	}
+
+	/* an ssh_host does not say where the API is */
+	for (i = 0; i < n_forges; i++) {
+		g_autofree gchar *shown = NULL;
+		const gchar *key;
+		GctlForgeType ft;
+
+		ft = gctl_forge_type_from_string(
+			yaml_mapping_get_key(forges_map, i));
+		key = forge_type_key(ft);
+		if (ft == GCTL_FORGE_TYPE_UNKNOWN ||
+		    g_hash_table_lookup(self->api_urls, key) != NULL ||
+		    !default_host_is_guess(self, ft))
+			continue;
+		shown = gctl_arg_for_message(path);
+		g_printerr("warning: 'forges.%s' has an 'ssh_host' that is not "
+		           "of %s, and names no other server: requests go to %s "
+		           "without a token; add 'default_host': %s\n",
+		           key, builtin_host(ft), builtin_host(ft), shown);
+	}
+
+	/* one line for the file, and never the value */
+	if (not_lists->len > 0) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(path);
+		g_printerr("warning: %s is not a list, so only 'default_host' "
+		           "says which server is meant; write it as "
+		           "'hosts: [NAME]': %s\n",
+		           not_lists->str, shown);
 	}
 }
 
@@ -721,9 +1593,32 @@ gctl_config_new(void)
  * @error: (nullable): return location for a #GError
  *
  * Parses the YAML file at @path using yaml-glib and overrides the
- * built-in defaults with any values found in the file.  Missing
- * keys are silently ignored so partial configuration files are
- * perfectly valid.
+ * values @self has, built in or from a file loaded before, with those
+ * found in the file.  Missing keys are silently ignored so partial
+ * configuration files are perfectly valid.
+ *
+ * A forge's section that has any of `hosts`, `default_host`, `api_url`
+ * and `ssh_host` names a server.  It replaces everything that earlier
+ * files said about that forge, tokens included, so that no token goes to
+ * a server it was not given for.  A section without them is combined
+ * with the earlier ones.  If a token is dropped and the section has none
+ * of its own, a note on stderr says so.
+ *
+ * It is an error if such a section replaces the server of an earlier
+ * file but has no usable `hosts`, `default_host` or `api_url` (except
+ * for `hosts: []` after files that gave no server either), if `hosts`
+ * is not a list and there is no `default_host`, and if a file has two
+ * sections for one forge (`forgejo` and `Forgejo`).  So it is if
+ * `forges` or a forge's section is not a mapping, if `default_host`,
+ * `api_url`, `ssh_host` or the `host` of an entry is not a string, if a
+ * section or an entry has the merge key `<<`, and if there is a second
+ * YAML document.  On any error @self stays as it was.
+ *
+ * Keys that gitctl does not read are named in a warning on stderr.
+ *
+ * A file that is not there is %GCTL_ERROR_CONFIG_NOT_FOUND.  Any other
+ * error means that there is a file which cannot be used, or that nobody
+ * can say whether there is one.
  *
  * Returns: %TRUE on success, %FALSE on error
  */
@@ -734,27 +1629,38 @@ gctl_config_load(
 	GError      **error
 ){
 	g_autoptr(YamlParser) parser = NULL;
+	g_autoptr(GError) read_error = NULL;
 	YamlNode    *root;
 	YamlMapping *root_map;
 
 	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
 	g_return_val_if_fail(path != NULL, FALSE);
 
-	if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
-		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
-		            "Configuration file does not exist: %s", path);
+	/*
+	 * Parse the YAML file.  Whether it is missing is taken from the
+	 * attempt to read it: a look at the file system before that could
+	 * say something else.
+	 */
+	parser = yaml_parser_new_immutable();
+	if (!yaml_parser_load_from_file(parser, path, &read_error)) {
+		if (g_error_matches(read_error, G_FILE_ERROR,
+		                    G_FILE_ERROR_NOENT) ||
+		    g_error_matches(read_error, G_FILE_ERROR,
+		                    G_FILE_ERROR_NOTDIR))
+			g_set_error(error, GCTL_ERROR,
+			            GCTL_ERROR_CONFIG_NOT_FOUND,
+			            "Configuration file does not exist: %s",
+			            path);
+		else
+			g_propagate_error(error, (GError *)
+				g_steal_pointer(&read_error));
 		return FALSE;
 	}
-
-	/* Parse the YAML file */
-	parser = yaml_parser_new_immutable();
-	if (!yaml_parser_load_from_file(parser, path, error))
-		return FALSE;
 
 	/* Retrieve the root node; must be a mapping */
 	root = yaml_parser_get_root(parser);
 	if (root == NULL) {
-		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_EMPTY,
 		            "Configuration file is empty: %s", path);
 		return FALSE;
 	}
@@ -767,10 +1673,20 @@ gctl_config_load(
 		return FALSE;
 	}
 
+	/* All that can fail comes first: a refused file changes nothing */
+	if (yaml_parser_get_n_documents(parser) > 1)
+		return refuse(path, error, "Configuration file has more than one "
+			"YAML document, and only the first would be read; remove "
+			"the '---' between them");
+	if (!check_forges(self, root_map, path, error))
+		return FALSE;
+
+	warn_unknown_keys(root_map, path);
+
 	/* Apply overrides from the parsed YAML -- each helper tolerates
 	 * missing keys so partial configs work fine. */
 	apply_scalar_overrides(self, root_map);
-	apply_forges_override(self, root_map);
+	apply_forges_override(self, root_map, path);
 	apply_aliases_override(self, root_map);
 
 	/* Record which file we loaded */
@@ -929,16 +1845,14 @@ gctl_config_api_url_is_of_host(
 	GctlForgeType  forge_type,
 	const gchar   *host
 ){
-	const gchar *key;
-
 	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
 
-	/* the getters of both hosts would put GITCTL_HOST_* first */
-	key = forge_type_key(forge_type);
-	return gctl_same_host(host, (const gchar *)g_hash_table_lookup(
-	           self->default_hosts, key)) ||
+	/* the built-in host has its own address, not the config's */
+	return (gctl_same_host(host, config_host(self, forge_type)) &&
+	        !(gctl_same_host(host, builtin_host(forge_type)) &&
+	          default_host_is_guess(self, forge_type))) ||
 	       gctl_same_host(host, (const gchar *)g_hash_table_lookup(
-	           self->ssh_hosts, key));
+	           self->ssh_hosts, forge_type_key(forge_type)));
 }
 
 const gchar *
@@ -950,29 +1864,9 @@ gctl_config_get_default_host(
 
 	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
 
-	/*
-	 * Environment variables take highest priority:
-	 *   GITCTL_HOST_GITHUB, GITCTL_HOST_GITLAB,
-	 *   GITCTL_HOST_FORGEJO, GITCTL_HOST_GITEA
-	 */
-	switch (forge_type) {
-	case GCTL_FORGE_TYPE_GITHUB:
-		env_val = g_getenv("GITCTL_HOST_GITHUB");
-		break;
-	case GCTL_FORGE_TYPE_GITLAB:
-		env_val = g_getenv("GITCTL_HOST_GITLAB");
-		break;
-	case GCTL_FORGE_TYPE_FORGEJO:
-		env_val = g_getenv("GITCTL_HOST_FORGEJO");
-		break;
-	case GCTL_FORGE_TYPE_GITEA:
-		env_val = g_getenv("GITCTL_HOST_GITEA");
-		break;
-	default:
-		env_val = NULL;
-	}
-
-	if (env_val != NULL && *env_val != '\0')
+	/* the environment variable takes highest priority */
+	env_val = host_from_env(forge_type);
+	if (env_val != NULL)
 		return env_val;
 
 	/*
@@ -1004,6 +1898,53 @@ gctl_config_get_ssh_host(
 	return gctl_config_get_default_host(self, forge_type);
 }
 
+const gchar *
+gctl_config_get_moved_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type
+){
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	return moved_host(self, forge_type);
+}
+
+const gchar *
+gctl_config_get_server_name(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	const gchar *name;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	name = config_host(self, forge_type);
+	if (name != NULL &&
+	    (gctl_same_host(host, name) ||
+	     gctl_same_host(host, (const gchar *)g_hash_table_lookup(
+	         self->ssh_hosts, forge_type_key(forge_type)))))
+		return name;
+	return host;
+}
+
+const gchar *
+gctl_config_get_ssh_name(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	const gchar *alias;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	alias = (const gchar *)g_hash_table_lookup(
+		self->ssh_hosts, forge_type_key(forge_type));
+	if (alias != NULL &&
+	    gctl_same_host(host, config_host(self, forge_type)))
+		return alias;
+	return host;
+}
+
 /**
  * gctl_config_get_api_url:
  * @self: a #GctlConfig
@@ -1033,7 +1974,8 @@ gctl_config_get_api_url(
  * Returns the REST API origin to use for @host.  A host entry that
  * carries its own `api_url` wins.  The forge-level `api_url` applies
  * only to hosts this config assigns to @forge_type (its `hosts`,
- * `default_host` and `ssh_host`) or when there is no host at all.
+ * `default_host` and `ssh_host`) or when there is no host at all.  It
+ * does not apply to another host that GITCTL_HOST_* names.
  * Any other host gets %NULL, so its own https origin is used.
  *
  * Returns: (transfer none) (nullable): the API origin
@@ -1057,8 +1999,17 @@ gctl_config_get_api_url_for_host(
 	if (forge_api_url == NULL)
 		return NULL;
 
-	if (host == NULL || host[0] == '\0')
-		return forge_api_url;
+	if (host == NULL || host[0] == '\0') {
+		host = moved_host(self, forge_type);
+		if (host == NULL)
+			return forge_api_url;
+		entry = find_host_entry(self, forge_type, host);
+		return entry != NULL ? entry->api_url : NULL;
+	}
+
+	/* the forge-level one is of the config's server, not of this one */
+	if (gctl_same_host(host, moved_host(self, forge_type)))
+		return NULL;
 
 	if (entry != NULL ||
 	    gctl_config_get_forge_for_host(self, host) == forge_type)
@@ -1212,7 +2163,8 @@ gctl_config_get_token(
  * query.  The path counts, because one gateway can serve several forges
  * below different paths.
  *
- * Returns: (transfer full) (nullable): the address, or %NULL
+ * Returns: (transfer full) (nullable): the address, or %NULL.  A path
+ *     with a ".." component, encoded or not, is no address.
  */
 static gchar *
 url_base(const gchar *url)
@@ -1221,6 +2173,8 @@ url_base(const gchar *url)
 	g_autofree gchar *scheme = NULL;
 	g_autofree gchar *host = NULL;
 	g_autofree gchar *path = NULL;
+	g_autofree gchar *decoded = NULL;
+	g_auto(GStrv) parts = NULL;
 	gsize len;
 	gint port;
 
@@ -1236,6 +2190,17 @@ url_base(const gchar *url)
 	port = g_uri_get_port(uri);
 	if (port < 0)
 		port = (g_strcmp0(scheme, "http") == 0) ? 80 : 443;
+
+	/*
+	 * A gateway may decode the path before it looks for "..", so that
+	 * a request goes to another forge than the text says (VENTURE #955).
+	 */
+	decoded = g_uri_unescape_string(g_uri_get_path(uri), NULL);
+	if (decoded == NULL)
+		return NULL;
+	parts = g_strsplit_set(decoded, "/\\", -1);
+	if (g_strv_contains((const gchar * const *)parts, ".."))
+		return NULL;
 
 	path = g_strdup(g_uri_get_path(uri));
 	len = strlen(path);
@@ -1618,6 +2583,7 @@ gctl_config_get_host_token_for_url(
 
 	if (named && entry->api_url == NULL &&
 	    gctl_config_get_api_url(self, forge_type) != NULL &&
+	    !gctl_same_host(entry->name, moved_host(self, forge_type)) &&
 	    !entry_is_configured_default(self, entry)) {
 		g_autofree gchar *shown = NULL;
 
@@ -1637,17 +2603,38 @@ gctl_config_get_host_token_for_url(
 	return entry_token(entry, error);
 }
 
+/*
+ * host_takes_token:
+ * @self: a #GctlConfig
+ * @forge_type: forge of @host
+ * @host: (nullable): a hostname, possibly the forge's `ssh_host`
+ * @from_env: which forge-level token, see token_host()
+ *
+ * Returns: %TRUE if the token may be used for @host
+ */
+static gboolean
+host_takes_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host,
+	gboolean       from_env
+){
+	host = credential_host(self, forge_type, host);
+	return !text_is_blank(host) &&
+	       gctl_same_host(host, token_host(self, forge_type, from_env)) &&
+	       !entry_has_token(find_host_entry(self, forge_type, host));
+}
+
 /**
  * gctl_config_host_takes_forge_token:
  * @self: a #GctlConfig
  * @forge_type: forge of @host
  * @host: (nullable): a hostname, possibly the forge's `ssh_host`
  *
- * Says whether a forge-level credential (`forges.<forge>.token`,
- * `token_file`, or the forge's token environment variables) may be used
- * for @host.  Only the default host (see gctl_config_get_default_host())
- * and its explicit `ssh_host` alias take it, and only while the host has
- * no `token` or `token_file` of its own.
+ * Says whether the forge-level credential of the config
+ * (`forges.<forge>.token` or `token_file`) may be used for @host.  Only
+ * the config's default host and its explicit `ssh_host` alias take it,
+ * and only while the host has no `token` or `token_file` of its own.
  *
  * Returns: %TRUE if the forge-level credential may be used for @host
  */
@@ -1657,17 +2644,20 @@ gctl_config_host_takes_forge_token(
 	GctlForgeType  forge_type,
 	const gchar   *host
 ){
-	const gchar *default_host;
-
 	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
 
-	default_host = gctl_config_get_default_host(self, forge_type);
-	host = credential_host(self, forge_type, host);
-	if (text_is_blank(default_host) || host == NULL ||
-	    g_ascii_strcasecmp(host, default_host) != 0)
-		return FALSE;
+	return host_takes_token(self, forge_type, host, FALSE);
+}
 
-	return !entry_has_token(find_host_entry(self, forge_type, host));
+gboolean
+gctl_config_host_takes_env_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
+
+	return host_takes_token(self, forge_type, host, TRUE);
 }
 
 /*
@@ -1675,6 +2665,7 @@ gctl_config_host_takes_forge_token(
  * @self: a #GctlConfig
  * @forge_type: a forge
  * @want: a request address from url_base()
+ * @from_env: which forge-level token, see token_host()
  *
  * Returns: (transfer full) (nullable): the address the forge-level
  *     credential belongs to that covers @want, or %NULL
@@ -1683,38 +2674,95 @@ static gchar *
 forge_token_base(
 	GctlConfig    *self,
 	GctlForgeType  forge_type,
-	const gchar   *want
+	const gchar   *want,
+	gboolean       from_env
 ){
 	g_autofree gchar *forge_base = NULL;
 	const gchar *named[2];
+	gboolean moved;
 	guint i;
 
+	/* the variables' token has left the config's server */
+	moved = from_env && moved_host(self, forge_type) != NULL;
 	forge_base = url_base(gctl_config_get_api_url(self, forge_type));
-	if (base_covers(forge_base, want))
+	if (!moved && base_covers(forge_base, want))
 		return (gchar *)g_steal_pointer(&forge_base);
 
-	named[0] = gctl_config_get_default_host(self, forge_type);
+	named[0] = token_host(self, forge_type, from_env);
 	named[1] = (const gchar *)g_hash_table_lookup(
 		self->ssh_hosts, forge_type_key(forge_type));
 	for (i = 0; i < G_N_ELEMENTS(named); i++) {
 		g_autofree gchar *base = NULL;
 		const HostEntry *entry;
 
-		if (!gctl_config_host_takes_forge_token(self, forge_type,
-		                                        named[i]))
+		if (!host_takes_token(self, forge_type, named[i], from_env))
 			continue;
 
-		/* an api_url of its own replaces the name's address */
+		/*
+		 * An api_url of its own replaces the name's address.  Only
+		 * somebody who names the host together with the token means
+		 * that server.
+		 */
 		entry = find_host_entry(self, forge_type, named[i]);
-		if (entry != NULL && entry->api_url != NULL)
-			continue;
-
-		base = derived_base(forge_type, named[i]);
+		if (entry != NULL && entry->api_url != NULL) {
+			if (!moved)
+				continue;
+			base = url_base(entry->api_url);
+		} else {
+			base = derived_base(forge_type, named[i]);
+		}
 		if (base_covers(base, want))
 			return (gchar *)g_steal_pointer(&base);
 	}
 
 	return NULL;
+}
+
+/*
+ * url_takes_token:
+ * @self: a #GctlConfig
+ * @forge_type: forge that owns the request
+ * @host: (nullable): the forge host the request is for, if known
+ * @url: the request URL
+ * @from_env: which forge-level token, see token_host()
+ *
+ * Returns: %TRUE if the token may go to @url
+ */
+static gboolean
+url_takes_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host,
+	const gchar   *url,
+	gboolean       from_env
+){
+	g_autofree gchar *want = NULL;
+	g_autofree gchar *base = NULL;
+	const HostEntry *entry;
+
+	want = url_base(url);
+	if (want == NULL)
+		return FALSE;
+
+	entry = text_is_blank(host)
+		? find_entry_for_address(self, forge_type, want)
+		: find_host_entry(self, forge_type,
+		      credential_host(self, forge_type, host));
+	if (entry_has_token(entry))
+		return FALSE;
+
+	base = forge_token_base(self, forge_type, want, from_env);
+	if (base == NULL)
+		return FALSE;
+
+	if (entry != NULL && entry->api_url != NULL) {
+		g_autofree gchar *own = NULL;
+
+		own = url_base(entry->api_url);
+		return g_strcmp0(own, base) == 0;
+	}
+
+	return TRUE;
 }
 
 /**
@@ -1724,14 +2772,14 @@ forge_token_base(
  * @host: (nullable): the forge host the request is for, if known
  * @url: the request URL
  *
- * Says whether a forge-level credential (`forges.<forge>.token`,
- * `token_file`, or the forge's token environment variables) may be
- * sent to @url.  It belongs to one server, so @url must be at or below
+ * Says whether the forge-level credential of the config
+ * (`forges.<forge>.token` or `token_file`) may be sent to @url.  It belongs to one server, so @url must be at or below
  * one of:
  *
  * - the forge-level `api_url`
- * - the address derived from the default host, see
- *   gctl_config_get_default_host()
+ * - the address derived from the config's default host.  A built-in one
+ *   does not count if the config names another server only by its
+ *   `api_url` or `ssh_host`.
  * - the address derived from an explicit `ssh_host` alias of it
  *
  * Any other address does not get it, listed under `hosts` or built in.
@@ -1748,35 +2796,21 @@ gctl_config_url_takes_forge_token(
 	const gchar   *host,
 	const gchar   *url
 ){
-	g_autofree gchar *want = NULL;
-	g_autofree gchar *base = NULL;
-	const HostEntry *entry;
-
 	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
 
-	want = url_base(url);
-	if (want == NULL)
-		return FALSE;
+	return url_takes_token(self, forge_type, host, url, FALSE);
+}
 
-	entry = text_is_blank(host)
-		? find_entry_for_address(self, forge_type, want)
-		: find_host_entry(self, forge_type,
-		      credential_host(self, forge_type, host));
-	if (entry_has_token(entry))
-		return FALSE;
+gboolean
+gctl_config_url_takes_env_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host,
+	const gchar   *url
+){
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
 
-	base = forge_token_base(self, forge_type, want);
-	if (base == NULL)
-		return FALSE;
-
-	if (entry != NULL && entry->api_url != NULL) {
-		g_autofree gchar *own = NULL;
-
-		own = url_base(entry->api_url);
-		return g_strcmp0(own, base) == 0;
-	}
-
-	return TRUE;
+	return url_takes_token(self, forge_type, host, url, TRUE);
 }
 
 /**

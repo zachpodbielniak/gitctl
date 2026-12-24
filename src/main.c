@@ -93,6 +93,7 @@ typedef struct {
 	gchar    *forge;
 	gchar    *remote;
 	gchar    *config;
+	gboolean  config_from_env;	/* @config came from GITCTL_CONFIG */
 	gchar    *repo;
 	gboolean  repo_from_env;	/* @repo came from GITCTL_REPO */
 } GctlGlobalOptions;
@@ -108,7 +109,8 @@ static GctlGlobalOptions late_opts;
  *
  * The global option table, shared by the program's parse and every
  * verb's parse.  --version and --license are only read before the
- * noun.
+ * noun.  --config is a file name: its bytes are not converted from the
+ * locale's character set, or the name would be another file's.
  */
 #define GLOBAL_ENTRIES(opts) \
 	{ \
@@ -132,7 +134,7 @@ static GctlGlobalOptions late_opts;
 		"Git remote to use (default: origin)", "NAME" \
 	}, \
 	{ \
-		"config", 'c', 0, G_OPTION_ARG_STRING, &(opts).config, \
+		"config", 'c', 0, G_OPTION_ARG_FILENAME, &(opts).config, \
 		"Configuration file path", "PATH" \
 	}, \
 	{ \
@@ -177,6 +179,62 @@ global_options_clear(
 }
 
 /*
+ * has_parent_component:
+ * @path: a file name
+ *
+ * Returns: %TRUE if a component of @path is "..", but not for a name
+ *     such as "a..b"
+ */
+static gboolean
+has_parent_component(const gchar *path)
+{
+	g_auto(GStrv) parts = NULL;
+
+	parts = g_strsplit(path, G_DIR_SEPARATOR_S, -1);
+	return g_strv_contains((const gchar * const *)parts, "..");
+}
+
+/*
+ * config_is_loaded:
+ * @config: the #GctlConfig
+ * @path: a configuration file
+ *
+ * Whether @path is the file that @config loaded last, such as the
+ * default file.  A file that is good by itself can be refused on top of
+ * itself, and its values would replace those of options in between.
+ * Only the last one counts: on top of another file it says something
+ * again.  The names are compared, without a look at the file system, so
+ * a symbolic link is another file.
+ *
+ * A name with ".." in it is never the same: the kernel follows a
+ * symbolic link before it goes up, so LINK/../FILE can be a file
+ * elsewhere, while g_canonicalize_filename() only shortens the text.
+ * The file is then loaded again, which at worst is an error.
+ *
+ * Returns: %TRUE if @path need not be loaded
+ */
+static gboolean
+config_is_loaded(
+	GctlConfig  *config,
+	const gchar *path
+){
+	g_autofree gchar *loaded = NULL;
+	g_autofree gchar *wanted = NULL;
+
+	/* "" names no file, but would become the working directory */
+	if (gctl_config_get_config_path(config) == NULL || *path == '\0')
+		return FALSE;
+	if (has_parent_component(path) ||
+	    has_parent_component(gctl_config_get_config_path(config)))
+		return FALSE;
+
+	loaded = g_canonicalize_filename(
+		gctl_config_get_config_path(config), NULL);
+	wanted = g_canonicalize_filename(path, NULL);
+	return g_strcmp0(loaded, wanted) == 0;
+}
+
+/*
  * apply_global_options:
  * @app: the initialized #GctlApp
  * @opts: the options one parse read
@@ -217,8 +275,14 @@ apply_global_options(
 		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
 	}
 
-	/* --config: a failed load is a warning, as before */
-	if (opts->config != NULL) {
+	/*
+	 * --config: a file that is there but cannot be used is an error.
+	 * Without it the command would go to the server of an earlier file
+	 * or to a built-in one, with a token that is not for it.  A file
+	 * that does not exist is only a warning.
+	 */
+	if (opts->config != NULL &&
+	    !config_is_loaded(gctl_app_get_config(app), opts->config)) {
 		GctlConfig *config;
 		g_autoptr(GError) cfg_err = NULL;
 
@@ -226,12 +290,25 @@ apply_global_options(
 		if (!gctl_config_load(config, opts->config, &cfg_err)) {
 			g_autofree gchar *shown = NULL;
 			g_autofree gchar *said = NULL;
+			const gchar *hint = "";
 
 			shown = gctl_arg_for_message(opts->config);
 			said = gctl_text_hide_arg(cfg_err->message,
 			                          opts->config);
-			g_printerr("warning: failed to load config '%s': %s\n",
-			           shown, said);
+			/* it may be /dev/null, or cut short */
+			if (g_error_matches(cfg_err, GCTL_ERROR,
+			                    GCTL_ERROR_CONFIG_EMPTY))
+				hint = opts->config_from_env
+					? "; unset GITCTL_CONFIG, or write "
+					  "{} in a file that is to say nothing"
+					: "; leave --config out, or write "
+					  "{} in a file that is to say nothing";
+			g_set_error(error, cfg_err->domain, cfg_err->code,
+			            "%s: failed to load config '%s': %s%s",
+			            opts->config_from_env
+			                ? "GITCTL_CONFIG" : "--config",
+			            shown, said, hint);
+			return FALSE;
 		}
 	}
 
@@ -405,6 +482,39 @@ parse_output_format(const gchar *name)
 }
 
 /*
+ * convert_piece:
+ * @converter: an open converter
+ * @text: (nullable): one character in UTF-8, or %NULL to end the shift
+ *     state and get what the converter still holds
+ * @len: the length of @text
+ * @out: where the converted bytes go.  Also a refusal can write some: a
+ *     character that the converter held back until now
+ *
+ * Returns: %FALSE if the character set does not have the character
+ */
+static gboolean
+convert_piece(
+	GIConv       converter,
+	const gchar *text,
+	gsize        len,
+	GString     *out
+){
+	gchar buffer[64];
+	gchar *in;
+	gchar *next;
+	gsize left;
+	gsize result;
+
+	in = (gchar *)text;
+	next = buffer;
+	left = sizeof buffer;
+	result = g_iconv(converter, text != NULL ? &in : NULL, &len,
+		&next, &left);
+	g_string_append_len(out, buffer, next - buffer);
+	return result != (gsize)-1;
+}
+
+/*
  * convert_for_console:
  * @text: a text in UTF-8
  * @charset: the character set of the console
@@ -424,9 +534,6 @@ convert_for_console(
 	GString *out;
 	GIConv converter;
 	const gchar *p;
-	gchar buffer[64];
-	gchar *next;
-	gsize left;
 
 	if (!g_utf8_validate(text, -1, NULL))
 		return NULL;
@@ -440,25 +547,18 @@ convert_for_console(
 	 */
 	out = g_string_sized_new(strlen(text));
 	for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
-		gchar *in;
-		gsize in_left;
-
-		in = (gchar *)p;
-		in_left = (gsize)(g_utf8_next_char(p) - p);
-		next = buffer;
-		left = sizeof buffer;
-		if (g_iconv(converter, &in, &in_left, &next, &left) ==
-		    (gsize)-1)
-			g_string_append_c(out, '?');
-		else
-			g_string_append_len(out, buffer, next - buffer);
+		if (convert_piece(converter, p,
+		    (gsize)(g_utf8_next_char(p) - p), out))
+			continue;
+		/*
+		 * The '?' goes through the converter too: it ends a two-byte
+		 * mode first where the character set has one.
+		 */
+		convert_piece(converter, "?", 1, out);
 	}
 
 	/* some character sets end with a sequence of their own */
-	next = buffer;
-	left = sizeof buffer;
-	g_iconv(converter, NULL, NULL, &next, &left);
-	g_string_append_len(out, buffer, next - buffer);
+	convert_piece(converter, NULL, 0, out);
 	g_iconv_close(converter);
 	return g_string_free(out, FALSE);
 }
@@ -538,8 +638,13 @@ main(
 	}
 
 	/* Environment variable defaults (CLI flags override) */
-	if (early_opts.config == NULL)
+	if (early_opts.config == NULL) {
 		early_opts.config = g_strdup(g_getenv("GITCTL_CONFIG"));
+		/* empty is unset, as for GITCTL_HOST_* */
+		if (early_opts.config != NULL && early_opts.config[0] == '\0')
+			g_clear_pointer(&early_opts.config, g_free);
+		early_opts.config_from_env = TRUE;
+	}
 	if (early_opts.forge == NULL)
 		early_opts.forge = g_strdup(g_getenv("GITCTL_FORGE"));
 	if (early_opts.remote == NULL)

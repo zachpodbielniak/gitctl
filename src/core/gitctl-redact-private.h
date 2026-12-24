@@ -25,7 +25,9 @@
  *
  * Whatever is before the last '@' is left out, and so is a query or
  * fragment.  A URL that does not parse is treated the same, so the '@'
- * is not looked for in the host part only.
+ * is not looked for in the host part only.  With a '?' or '#' before the
+ * last '@' nothing but the scheme is printed, and "***": the '@' can be
+ * that of a password with such a character, or a part of a query.
  *
  * Returns: (transfer full): the URL to print
  */
@@ -75,7 +77,9 @@ gctl_repo_for_message(
  * @hide_query: whether to leave out query and fragment as well
  *
  * Leaves the user info out of every URL in @text, also of an http or
- * https URL with one slash only.  A URL ends at whitespace or a '"'.  The
+ * https URL with one slash only.  A URL ends at whitespace or a '"'.  With
+ * a '?' or '#' before the last '@' of a URL, the rest of its word is "***",
+ * also if @hide_query is %FALSE.  The
  * time is linear in the length of @text, whatever is in it.
  *
  * Returns: (transfer full) (nullable): the text to print

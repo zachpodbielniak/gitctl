@@ -75,6 +75,15 @@ gchar *
 gctl_api_json_redact(const gchar *json);
 
 gchar *
+gctl_api_json_redact_for_url(
+	const gchar *json,
+	const gchar *url
+);
+
+gchar *
+gctl_api_gitea_migrate_json(GHashTable *params);
+
+gchar *
 gctl_api_clean_token(
 	const gchar  *raw,
 	GError      **error
