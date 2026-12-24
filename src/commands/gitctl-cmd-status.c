@@ -514,6 +514,7 @@ gctl_cmd_status(
 	if (dry_run)
 		return 0;
 
+	gctl_output_set_data(format != GCTL_OUTPUT_FORMAT_TABLE);
 	switch (format) {
 	case GCTL_OUTPUT_FORMAT_JSON:
 		print_json(&report);
@@ -529,6 +530,7 @@ gctl_cmd_status(
 		print_recent_activity(&report);
 		break;
 	}
+	gctl_output_set_data(FALSE);
 
 	/* the reason is on stderr */
 	return forge != NULL && report.open_prs >= 0 && report.open_issues >= 0

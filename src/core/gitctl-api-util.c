@@ -1411,7 +1411,8 @@ parse_key(
  * names and camelCase leftovers from older CLI parsers.
  *
  * The number is the one that the other verbs take: that in the
- * repository for a pull request or an issue, else the id.
+ * repository for a pull request or an issue, else the id.  A release or a
+ * mirror without an id has the number -1, which is not printed.
  *
  * Returns: (transfer full): a resource
  */
@@ -1440,6 +1441,10 @@ parse_resource(
 			dialect == GCTL_API_DIALECT_GITLAB ? "iid" : "number");
 	if (res->number == 0 && id != NULL)
 		res->number = g_ascii_strtoll(id, NULL, 10);
+	/* GitLab's releases have none, and a mirror can have a name only */
+	if (id == NULL && (kind == GCTL_RESOURCE_KIND_RELEASE ||
+	                   kind == GCTL_RESOURCE_KIND_MIRROR))
+		res->number = -1;
 
 	val = first_string(obj, title_keys);
 	if (val != NULL)

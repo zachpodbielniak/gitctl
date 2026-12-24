@@ -274,6 +274,7 @@ apply_global_options(
 		}
 		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
 		output_chosen = TRUE;
+		gctl_cmd_set_output_chosen();
 	}
 
 	/*
@@ -691,7 +692,8 @@ print_error_text(const gchar *text)
  *
  * g_print() does not tell of an error, so the output goes through
  * gctl_output_write(), which remembers it.  As for g_printerr(), the
- * handler has to convert to the locale's charset.
+ * handler has to convert to the locale's charset.  JSON, YAML and CSV are
+ * for a program and stay UTF-8.
  */
 static void
 print_output_text(const gchar *text)
@@ -700,7 +702,7 @@ print_output_text(const gchar *text)
 	const gchar *shown;
 	const gchar *charset;
 
-	if (!g_get_console_charset(&charset))
+	if (!gctl_output_is_data() && !g_get_console_charset(&charset))
 		converted = convert_for_console(text, charset);
 	shown = converted != NULL ? converted : text;
 	gctl_output_write(shown, strlen(shown));

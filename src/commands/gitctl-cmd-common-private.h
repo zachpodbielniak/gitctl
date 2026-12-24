@@ -837,6 +837,36 @@ gboolean
 gctl_cmd_check_change_answer(const GctlCommandResult *result);
 
 /*
+ * gctl_cmd_set_output_chosen:
+ *
+ * Notes that the user gave --output or GITCTL_OUTPUT.  The "output" of a
+ * configuration file is only the default for lists and `get`.
+ */
+void
+gctl_cmd_set_output_chosen(void);
+
+/*
+ * gctl_cmd_print_change_answer:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @kind: the kind of what was changed
+ * @result: the answer to the request
+ *
+ * With an --output the answer is printed as `get` prints a resource of
+ * @kind.  Nothing goes to stdout then if it is empty or something else,
+ * such as a comment.  Without --output it is printed as it came, but for
+ * the "runners_token" of a GitLab project.  Checks nothing, see
+ * gctl_cmd_check_change_answer(), and is not for a dry run.
+ */
+void
+gctl_cmd_print_change_answer(
+	GctlApp                 *app,
+	GctlForge               *forge,
+	GctlResourceKind         kind,
+	const GctlCommandResult *result
+);
+
+/*
  * gctl_cmd_fetch_endpoint:
  * @app: the #GctlApp instance
  * @forge: the forge module

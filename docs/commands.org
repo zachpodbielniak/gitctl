@@ -138,18 +138,23 @@ extra:
   sync_on_commit: 'true'
 #+end_src
 
-YAML values have the types of =json=: only =number= and the counts of =status= are numbers, everything else is a string. A string is quoted when a plain one would not be read back as the same string: when it has =: = in it, for instance, or when it looks like a null, a boolean, a number or a date (='true'=, ='42'=, ='2026-12-23'=). Control characters are written as escapes in double quotes. Readers of YAML 1.1 (PyYAML) and 1.2 (=yq=) both get the same text back.
+YAML values have the types of =json=: only =number= and the counts of =status= are numbers, everything else is a string. There is no =number= where the forge has none: for a commit, a release on GitLab and a push mirror on Forgejo or Gitea. A string is quoted when a plain one would not be read back as the same string: when it has =: = in it, for instance, or when it looks like a null, a boolean, a number or a date (='true'=, ='42'=, ='2026-12-23'=). Control characters are written as escapes in double quotes. Readers of YAML 1.1 (PyYAML) and 1.2 (=yq=) both get the same text back.
 
-A table is made for a terminal. Control characters in a text of the forge or of git are written out, =\x1b= for an escape, and so are the characters that turn the direction of the text, =\u202e=. A line break or a tab in a cell becomes a space. =commit get= and error messages do the same but keep line breaks and tabs. A column that does not fit is cut between two characters and ends with =…=. =json=, =yaml= and =csv= keep every character.
+A table is made for a terminal. Control characters in a text of the forge or of git are written out, =\x1b= for an escape, and so are the characters that turn the direction of the text, =\u202e=. A line break or a tab in a cell becomes a space. =commit get= and error messages do the same but keep line breaks and tabs. On a terminal a column that does not fit is cut between two characters and ends with =…=; the widest columns are cut first, also the last one, but never a number or an id. A table that goes to a file or a pipe is not cut, so =gitctl pr list | grep WORD= sees whole titles. =json=, =yaml= and =csv= keep every character, and are UTF-8 in every locale; a table and messages are converted to the character set of the locale, with =?= for what it does not have.
 
 The =url= is always the page for the browser, never the address in the API, and is missing where there is no page (a label or an SSH key). That of a webhook or a mirror is its target. The =state= of a merged pull request is =merged= on every forge.
 
 A change (=create=, =edit=, =close= and so on) that is answered with anything but JSON, such as a sign-in page, is an error: check whether it was made.
 
+What such a verb prints depends on whether =--output= or =GITCTL_OUTPUT= is given; the =output= of a configuration file does not count here:
+
+- *Given*, also as =table=: the answer is printed as =get= prints that resource, with the same fields on every forge: =gitctl -o json issue create --title Bug=. =json= is a list with one entry, as for =get=. An answer that is no such resource, because it is empty or only a message, prints nothing. So does the answer to a comment or a review; a note on stderr says that there was one.
+- *Not given*: the answer as the forge sent it, which is JSON with the names of that forge. Only the =runners_token= of a GitLab project is left out, because it is a secret. =gitctl api= leaves nothing out.
+
 If the output cannot be written, for example because the disk is full, gitctl says so on stderr and exits with status 1. The command itself may have been done by then. A reader that stops early, as in =gitctl pr list | head -1=, is no error.
 
 * Pager
-The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (default =less -FRSX=), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal. If it fails, there is a warning too.
+The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (=less -FRSX= if it is unset or blank), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal. If it fails or a signal ends it, there is a warning too, except for a Ctrl-C or a closed pipe.
 
 * Lists
 Every =list= reads as many pages from the forge as it needs. With =--limit N= it stops at N entries; lists without that option (labels, keys, webhooks, mirrors, notifications) and the counts of =gitctl status= are complete. If one page fails, the command fails and prints no list, so a list is never cut without a word.
@@ -173,7 +178,7 @@ gitctl commit list -o json                       # as data
 gitctl commit get HEAD                           # message and changed files
 #+end_src
 
-=commit list= takes =--output= and =--pager= as every other list. The table and the data have the columns =SHA=, =MESSAGE=, =AUTHOR= and =DATE=. In the table the hash is short and the date relative (=2 days ago=); in =json=, =yaml= and =csv= the hash is complete and the date is ISO 8601. =commit get= always prints text.
+=commit list= takes =--output= and =--pager= as every other list. The table and the data have the columns =SHA=, =MESSAGE=, =AUTHOR= and =DATE=. In the table the hash is short and the date relative (=2 days ago=); in =json=, =yaml= and =csv= the hash is complete and the date is ISO 8601. =commit get= always prints text, in UTF-8 whatever =i18n.logOutputEncoding= of git says.
 
 * pr -- Pull Requests
 ** Verbs

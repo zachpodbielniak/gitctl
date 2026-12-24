@@ -115,6 +115,10 @@ A forge backend that adds a new field should therefore put it in the extras tabl
 * Output and Pager
 =main()= installs a handler for =g_print()= that writes through =gctl_output_write()=, because =g_print()= itself does not report an error.  The first error is remembered, and =gctl_output_finish()=, the last call of =main()=, turns it into a message and exit status 1.  It is also registered with =atexit()=, since GOption calls =exit()= after the help of a verb.  =EPIPE= is not an error.  =SIGPIPE= is ignored, so a reader that goes away does not end a command between two requests.
 
+The handler also converts the text to the character set of the locale. JSON, YAML and CSV must stay UTF-8, so what prints them calls =gctl_output_set_data(TRUE)= before and =gctl_output_set_data(FALSE)= after it, as the formatter and =status= do.
+
+The answer to a change is printed by =gctl_cmd_print_change_answer()=, which knows whether the user gave an =--output=.
+
 With =--pager= the output is kept in memory, and =gctl_output_finish()= starts =$PAGER= through =/bin/sh=, writes the output to it and waits for its end.  Exit status 126 or 127 means that the shell could not run it; the output then goes to stdout.  Code that writes to stdout without =g_print()= is not seen by the pager, but its errors are found through =ferror()=.
 
 * Module System
