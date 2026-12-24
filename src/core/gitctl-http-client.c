@@ -1149,10 +1149,93 @@ gctl_http_client_class_init(GctlHttpClientClass *klass)
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 }
 
+/*
+ * QueuedUri:
+ * @uri: the address a message was queued with
+ * @from_proxy: whether its last answer was a 407
+ */
+typedef struct {
+	GUri     *uri;
+	gboolean  from_proxy;
+} QueuedUri;
+
+static void
+queued_uri_free(gpointer data)
+{
+	QueuedUri *queued = data;
+
+	g_uri_unref(queued->uri);
+	g_free(queued);
+}
+
+/* "got-headers": notes the 407, before the session clears the status. */
+static void
+on_queued_got_headers(
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	QueuedUri *queued = user_data;
+
+	queued->from_proxy = soup_message_get_status(msg) ==
+		SOUP_STATUS_PROXY_AUTHENTICATION_REQUIRED;
+}
+
+/*
+ * on_queued_restarted:
+ * @msg: a message that is about to be sent again
+ * @user_data: its QueuedUri
+ *
+ * libsoup (3.8) answers a 407 with the user info of the proxy's URL, and
+ * then writes the proxy's address into the message, as it does with the
+ * server's for a 401.  The request would go to the proxy itself, which
+ * can answer 200 to a write that the forge never saw (VENTURE #965).
+ */
+static void
+on_queued_restarted(
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	QueuedUri *queued = user_data;
+
+	if (queued->from_proxy)
+		soup_message_set_uri(msg, queued->uri);
+	queued->from_proxy = FALSE;
+}
+
+/*
+ * on_request_queued:
+ * @session: the session
+ * @msg: a message it got
+ * @user_data: unused
+ *
+ * Watches every message, since the CONNECT for an https address is one
+ * that libsoup makes itself.
+ */
+static void
+on_request_queued(
+	SoupSession *session,
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	QueuedUri *queued;
+
+	queued = g_new0(QueuedUri, 1);
+	queued->uri = g_uri_ref(soup_message_get_uri(msg));
+	/* the message owns it, and with it both handlers end */
+	g_object_set_data_full(G_OBJECT(msg), "gitctl-queued-uri",
+		queued, queued_uri_free);
+	g_signal_connect(msg, "got-headers",
+		G_CALLBACK(on_queued_got_headers), queued);
+	g_signal_connect(msg, "restarted",
+		G_CALLBACK(on_queued_restarted), queued);
+}
+
 static void
 gctl_http_client_init(GctlHttpClient *self)
 {
 	self->session = soup_session_new();
+	g_signal_connect(self->session, "request-queued",
+		G_CALLBACK(on_request_queued), NULL);
 	self->config = NULL;
 	self->dry_run = FALSE;
 	self->verbose = FALSE;
