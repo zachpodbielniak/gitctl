@@ -951,6 +951,7 @@ test_config_host_is_url(void)
 	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
 	g_autoptr(GctlConfig) config = NULL;
 	g_autoptr(GctlConfig) first = NULL;
+	g_autoptr(GctlConfig) other = NULL;
 	g_autoptr(GError) error = NULL;
 
 	g_unsetenv("GITCTL_HOST_FORGEJO");
@@ -960,10 +961,10 @@ test_config_host_is_url(void)
 		"*'git.test/sub' in forges.forgejo.hosts is not a hostname*");
 	config = config_from_yaml(
 		"forges:\n  forgejo:\n    hosts:\n"
+		"      - \"git.test:3000\"\n"
 		"      - { host: \"https://bob:pw@h.test/x?sig=pw\", "
 		"token: ab }\n"
-		"      - git.test/sub\n"
-		"      - \"git.test:3000\"\n");
+		"      - git.test/sub\n");
 	g_test_assert_expected_messages();
 	g_assert_false(gctl_config_has_host(config, fj,
 		"https://bob:pw@h.test/x?sig=pw"));
@@ -971,6 +972,20 @@ test_config_host_is_url(void)
 	g_assert_true(gctl_config_has_host(config, fj, "git.test:3000"));
 	g_assert_cmpstr(gctl_config_get_default_host(config, fj), ==,
 		"git.test:3000");
+
+	/* the next host must not become the one that gets the token */
+	other = config_from_yaml("forges: {}\n");
+	g_assert_false(load_yaml(other,
+		"forges: { forgejo: { hosts: [\"https://a.test\", b.test], "
+		"token: ab } }\n", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE);
+	g_assert_nonnull(strstr(error->message, "first entry"));
+	g_clear_error(&error);
+	g_test_expect_message("Gctl", G_LOG_LEVEL_WARNING, "*not a hostname*");
+	g_assert_true(load_yaml(other,
+		"forges: { forgejo: { hosts: [\"https://a.test\", b.test], "
+		"default_host: b.test } }\n", NULL));
+	g_test_assert_expected_messages();
 
 	/* it names no server, so it cannot replace the one of another file */
 	first = config_from_yaml("forges: { forgejo: { hosts: [a.test] } }\n");

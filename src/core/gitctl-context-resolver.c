@@ -748,42 +748,6 @@ resolve_forced_host(
 }
 
 /*
- * name_host_with_port:
- * @self: a #GctlContextResolver
- * @url: the remote URL
- * @host: (inout) (transfer full): the host of @url
- *
- * The config can list one server of a host as HOST:PORT.  If it has the
- * port of an http or https remote, that is the name of the server; the
- * port of an ssh URL says nothing about the API.
- */
-static void
-name_host_with_port(
-	GctlContextResolver  *self,
-	const gchar          *url,
-	gchar               **host
-){
-	g_autoptr(GUri) uri = NULL;
-	g_autofree gchar *scheme = NULL;
-	g_autofree gchar *named = NULL;
-
-	scheme = url_scheme(url);
-	if (g_strcmp0(scheme, "https") != 0 && g_strcmp0(scheme, "http") != 0)
-		return;
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-	if (uri == NULL || g_uri_get_port(uri) <= 0)
-		return;
-
-	named = g_strdup_printf("%s:%d", *host, g_uri_get_port(uri));
-	if (gctl_config_get_forge_for_host(self->config, named) ==
-	        GCTL_FORGE_TYPE_UNKNOWN &&
-	    !gctl_config_has_host(self->config, self->forced_forge, named))
-		return;
-	g_free(*host);
-	*host = (gchar *)g_steal_pointer(&named);
-}
-
-/*
  * read_unusable_remote:
  * @self: a #GctlContextResolver with a forced forge
  * @remote_name: the name of the remote
@@ -894,7 +858,8 @@ gctl_context_resolver_resolve(
 			                     unusable);
 		}
 		if (host != NULL)
-			name_host_with_port(self, url, &host);
+			gctl_config_name_host_with_port(self->config,
+				self->forced_forge, url, &host);
 	} else {
 		g_autoptr(GError) reason = NULL;
 

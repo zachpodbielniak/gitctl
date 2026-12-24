@@ -517,6 +517,61 @@ api_uri_of_host(
 	return base != NULL ? g_uri_parse(base, G_URI_FLAGS_NONE, NULL) : NULL;
 }
 
+gboolean
+gctl_cmd_parse_forge_url(
+	GctlApp      *app,
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo
+){
+	g_autofree gchar *prefix = NULL;
+	GctlConfig *config;
+	GctlForgeType forge_type;
+	const gchar *owner;
+
+	if (!gctl_cmd_parse_mirror_url(url, out_host, out_owner, out_repo))
+		return FALSE;
+
+	/* an SSH URL never has the path of the web pages */
+	if (g_ascii_strncasecmp(url, "http://", 7) != 0 &&
+	    g_ascii_strncasecmp(url, "https://", 8) != 0)
+		return TRUE;
+	config = gctl_app_get_config(app);
+	forge_type = gctl_config_get_forge_for_host(config, *out_host);
+	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+		return TRUE;
+	prefix = gctl_config_dup_web_prefix(config, forge_type, *out_host);
+	owner = gctl_skip_path_prefix(*out_owner, prefix);
+	if (owner != *out_owner && *owner != '\0') {
+		gchar *rest;
+
+		rest = g_strdup(owner);
+		g_free(*out_owner);
+		*out_owner = rest;
+	}
+	return TRUE;
+}
+
+/*
+ * api_is_on:
+ * @api: the address of an API
+ * @host: a hostname, or HOST:PORT
+ *
+ * Returns: %TRUE if @api is on @host
+ */
+static gboolean
+api_is_on(
+	GUri        *api,
+	const gchar *host
+){
+	g_autofree gchar *named = NULL;
+
+	named = g_strdup_printf("%s:%d", g_uri_get_host(api), uri_port(api));
+	return gctl_same_host(g_uri_get_host(api), host) ||
+	       gctl_same_host(named, host);
+}
+
 /*
  * gctl_cmd_check_url_port:
  * @app: the #GctlApp instance
@@ -553,7 +608,7 @@ gctl_cmd_check_url_port(
 		return NULL;
 
 	api = api_uri_of_host(app, forge_type, host);
-	if (api != NULL && gctl_same_host(g_uri_get_host(api), host) &&
+	if (api != NULL && api_is_on(api, host) &&
 	    uri_port(api) == port)
 		return NULL;
 
@@ -611,7 +666,7 @@ gctl_cmd_check_password_url(
 		api = api_uri_of_host(app, forge_type, host);
 		if (!has_address || api == NULL ||
 		    g_ascii_strcasecmp(g_uri_get_scheme(api), "http") != 0 ||
-		    !gctl_same_host(g_uri_get_host(api), host))
+		    !api_is_on(api, host))
 			return g_strdup("the URL is http, which sends a "
 				"password in clear text, and the config has "
 				"no http API address on that host");
@@ -1018,6 +1073,52 @@ gctl_cmd_own_accounts(void)
 	return names != NULL ? names : "";
 }
 
+/*
+ * source_is_empty:
+ * @app: the #GctlApp instance
+ * @source: the repository to mirror from
+ *
+ * Asks the forge whether the repository has no code.  Forgejo and Gitea
+ * say "empty", GitLab "empty_repo".
+ *
+ * Returns: %TRUE if it says so; %FALSE also if it cannot be read
+ */
+static gboolean
+source_is_empty(
+	GctlApp          *app,
+	GctlForgeContext *source
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	g_autofree gchar *failure = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlForge *forge;
+	GctlHttpAnswer answer;
+	JsonObject *obj;
+	gboolean empty;
+
+	forge = gctl_module_manager_find_forge(
+		gctl_app_get_module_manager(app),
+		gctl_forge_context_get_forge_type(source));
+	if (forge == NULL)
+		return FALSE;
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+	result = gctl_cmd_forge_call_for_answer(app, forge, source,
+		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_GET, params,
+		&answer, &error);
+	failure = describe_failure(result, &answer, error);
+	if (failure != NULL)
+		return FALSE;
+
+	parser = json_parser_new();
+	obj = load_object(parser, gctl_command_result_get_stdout(result));
+	return obj != NULL &&
+	       (json_bool(obj, "empty", &empty) ||
+	        json_bool(obj, "empty_repo", &empty)) && empty;
+}
+
 gboolean
 gctl_cmd_prepare_mirror_destination(
 	GctlApp            *app,
@@ -1027,6 +1128,7 @@ gctl_cmd_prepare_mirror_destination(
 	const gchar        *owner,
 	const gchar        *repo,
 	GctlDestVisibility  visibility,
+	GctlForgeContext   *source,
 	gboolean            must_be_new
 ){
 	g_autoptr(GctlForgeContext) context = NULL;
@@ -1126,11 +1228,11 @@ gctl_cmd_prepare_mirror_destination(
 	is_new = gctl_app_get_dry_run(app) || (answer.status == 201 &&
 		!names_other_repo(gctl_command_result_get_stdout(result),
 		                  context));
-	if (must_be_new && !is_new) {
+	if (!is_new && (must_be_new || source_is_empty(app, source))) {
 		g_printerr("error: %s/%s on %s was not created now, so it may "
 		           "have code. A mirror from a repository that is still "
 		           "empty would delete its branches and tags: no mirror "
-		           "to it was added. Push to the new repository first, "
+		           "to it was added. Push to the source repository first, "
 		           "and then use 'mirror add'\n", owner, repo, host);
 		return FALSE;
 	}
@@ -1820,6 +1922,7 @@ gctl_cmd_remote_is_context_repo(
 	    !gctl_parse_remote_url(remote_url, &remote_host, &remote_owner,
 	                           &remote_repo, NULL))
 		return FALSE;
+	gctl_config_name_host_with_port(config, ft, remote_url, &remote_host);
 
 	if (g_ascii_strcasecmp(remote_host, host) != 0 &&
 	    !gctl_same_host(host, gctl_config_get_server_name(

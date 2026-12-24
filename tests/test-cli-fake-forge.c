@@ -1732,6 +1732,7 @@ static const NamespaceCase mirror_owner_cases[] = {
 	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL }, { NULL }, 0 },
 	{ "organization", NULL, "me", "{\"full_name\":\"dst/copy\"}", NULL,
 	  NULL, ADD_MIRROR, "POST /api/v1/orgs/dst/repos\n"
+	  "GET /api/v1/repos/acme/tools\n"
 	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL },
 	  { "note: 'dst' was taken as an organization. If it is your own "
 	    "account, add it to GITCTL_USER.\n", NULL }, 0 },
@@ -1893,34 +1894,31 @@ static const NamespaceCase repo_migrate_cases[] = {
 	{ "gitlab-owner", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"group/sub/tools\"}", GROUP_SUB, NULL,
 	  { "--verbose", "repo", "migrate", SRC_URL, "--to=gitlab",
-	    "--owner=group/sub", "--private", "--mirror-back",
-	    MIRROR_TO_GROUP, NULL },
+	    "--owner=group/sub", "--private", MIRROR_TO_GROUP, NULL },
 	  "GET /api/v1/namespaces/group/sub\n"
 	  "POST /api/v1/projects\n"
 	  "PUT /api/v1/projects/group/sub/tools\n"
-	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n"
 	  "GET /api/v1/namespaces/group/sub\n"
 	  "POST /api/v1/projects\n"
 	  "PUT /api/v1/projects/group/sub/copy\n"
 	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n",
 	  { "POST /api/v1/projects {\"name\":\"tools\",\"namespace_id\":42,",
 	    "POST /api/v1/projects {\"name\":\"copy\",\"namespace_id\":42,",
-	    "remote_mirrors {\"url\":\"" SRC_URL "\",", NULL },
+	    NULL },
 	  { NULL }, 0 },
 	{ "gitlab-source-owner", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"src/tools\"}",
 	  "{\"id\":7,\"full_path\":\"src\"}", NULL,
 	  { "repo", "migrate", SRC_URL, "--to=gitlab", "--private",
-	    "--mirror-back", NULL },
+	    NULL },
 	  "GET /api/v1/namespaces/src\n"
 	  "POST /api/v1/projects\n"
-	  "PUT /api/v1/projects/src/tools\n"
-	  "POST /api/v1/projects/src/tools/remote_mirrors\n",
+	  "PUT /api/v1/projects/src/tools\n",
 	  { "\"namespace_id\":7,", NULL }, { NULL }, 0 },
 	{ "gitlab-unknown-group", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"nogroup/tools\"}", NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=gitlab", "--owner=nogroup",
-	    "--private", "--mirror-back", NULL },
+	    "--private", NULL },
 	  "GET /api/v1/namespaces/nogroup\n", { NULL },
 	  { "error: could not look up the GitLab namespace 'nogroup'",
 	    NULL }, 1 },
@@ -2410,6 +2408,11 @@ static const CredentialCase own_token_cases[] = {
 	"  gitlab:\n    hosts:\n      - one.fake.test\n      - " two "\n" \
 	"    ssh_host: one-ssh\n"
 #define PLAIN_TWO MIRROR_CONFIG("two.fake.test")
+#define BELOW_PATH \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
+	"    api_url: \"@API@\"\n" \
+	"  gitlab:\n    hosts:\n      - { host: lab.fake.test, token: " OWN ",\n" \
+	"          api_url: \"https://lab.fake.test/gitlab/api/v4\" }\n"
 #define ONE_API_TOKEN \
 	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
 	"    api_url: \"@API@\"\n" \
@@ -2451,6 +2454,18 @@ static const CredentialCase mirror_token_cases[] = {
 	  { "note: using no token for codeberg.org: FORGEJO_TOKEN belongs to ",
 	    "the server of its api_url", NULL }, 0 },
 	/* the token of the API is given to no other server, and that is said */
+	/* a forge below a path: it is in the pages' URLs and in no owner */
+	{ "add-below-path", BELOW_PATH, { NULL }, GIT_REMOTE,
+	  { "-n", "mirror", "add", "--private", "--url",
+	    "https://lab.fake.test/gitlab/grp/dst.git", NULL }, "", { NULL },
+	  FALSE, { "/gitlab/api/v4/namespaces/grp",
+	  "/gitlab/api/v4/projects/grp%2Fdst", NULL }, 0 },
+	{ "migrate-below-path-ssh", BELOW_PATH, { NULL }, GIT_REMOTE,
+	  { "-n", "--verbose", "repo", "migrate",
+	    "git@lab.fake.test:grp/dst.git", "--to=forgejo", "--owner=me",
+	    NULL }, "", { NULL }, FALSE,
+	  { "\"clone_addr\":\"https://lab.fake.test/gitlab/grp/dst.git\"",
+	    NULL }, 0 },
 	{ "add-api-token", ONE_API_TOKEN, { NULL }, MIRROR_ADD(ONE_URL),
 	  MIRROR_POST, { "\"remote_username\":", NULL }, FALSE,
 	  { "using no token for one.fake.test: the one of forges.gitlab is",
@@ -4928,7 +4943,16 @@ vis_handle(
 	path = g_uri_unescape_string(raw_path, NULL);
 	method = soup_server_message_get_method(msg);
 	request_body = soup_server_message_get_request_body(msg);
-	g_string_append_printf(fx->requests, "%s %s\n", method, path);
+	/*
+	 * Whether the source is empty is asked when the destination was there
+	 * before.  /cli/hunt/three has that; it is left out here.
+	 */
+	if (g_strcmp0(method, "GET") != 0 ||
+	    !g_str_has_prefix(path, "/src/repos/") ||
+	    !(g_str_has_suffix(fx->requests->str,
+	                       "POST /dest/orgs/dst/repos\n") ||
+	      g_str_has_suffix(fx->requests->str, "POST /dest/projects\n")))
+		g_string_append_printf(fx->requests, "%s %s\n", method, path);
 	g_string_append_printf(fx->log, "%s %s\n%.*s\n", method, path,
 		(int)request_body->length, request_body->data);
 
@@ -5856,13 +5880,13 @@ static const TwoCase two_cases[] = {
 	 * address, which is not there, and never the config's server.
 	 */
 	{ "override/private", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
-	  X_URL), FALSE, "", "", NOT_PRIVATE, 1 },
+	  X_URL), FALSE, X_GET, "", NOT_PRIVATE, 1 },
 	{ "override/public", PLAIN_HOST, OVERRIDE_ADD("--public", "--url", X_URL),
-	  FALSE, X_MIRROR, "", NOT_MADE, 0 },
+	  FALSE, X_GET X_MIRROR, "", NOT_MADE, 0 },
 	{ "override/match", PLAIN_HOST, OVERRIDE_ADD("--url", X_URL), FALSE,
-	  X_GET, "", NOT_PRIVATE, 1 },
+	  X_GET X_GET, "", NOT_PRIVATE, 1 },
 	{ "override/not-in-hosts", "", OVERRIDE_ADD("--public", "--url", X_URL),
-	  TRUE, X_MIRROR, "", { NULL }, 0 },
+	  TRUE, X_GET X_MIRROR, "", { NULL }, 0 },
 	{ "override/create-private", PLAIN_HOST, { OVERRIDE, "repo",
 	  "create", "me/y",
 	  "--private", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
@@ -5873,7 +5897,7 @@ static const TwoCase two_cases[] = {
 	  ALL_OF("y"), "", NOT_NEW, 1 },
 	/* without an ssh_host in the config, its getter has the override */
 	{ "override/no-ssh-host", PLAIN_HOST "      - fake-ssh-alias\n",
-	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, X_MIRROR, "", NOT_MADE,
+	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, X_GET X_MIRROR, "", NOT_MADE,
 	  0 },
 	/* its own api_url counts */
 	{ "override/own-api-url", HOST_ON("dest.fake.test",
@@ -9750,6 +9774,36 @@ static const HuntCase hunt_cases[] = {
 	  "\"runners_token\":\"not-shown\"}" },
 	  "POST /projects {\"name\":\"tools\",\"path\":\"tools\"}\n", 0,
 	  "{\"path_with_namespace\":\"me/tools\"}" },
+	/* the review of the fixes: an empty source, and one with code */
+	{ .name = "three/add-empty", FJ_, { "mirror", "add", "--url",
+	  "https://git.fake.test/a/old", "--private", NULL },
+	  { "POST /orgs/a/repos", "409 {}",
+	    "GET */o/r", "{\"full_name\":\"o/r\",\"empty\":true}" },
+	  "POST /orgs/a/repos {\"name\":\"old\",\"private\":true}\n"
+	  "GET /repos/o/r\n", 1, NULL, "would delete its branches and tags" },
+	{ .name = "three/add-empty-gitlab", GL_, { "mirror", "add", "--url",
+	  "https://git.fake.test/a/old", "--public", NULL },
+	  { "GET */namespaces/*", "{\"id\":7,\"full_path\":\"a\"}",
+	    "POST /projects", "400 {}",
+	    "GET */projects/o%2Fr", "{\"empty_repo\":true}" },
+	  "GET /namespaces/a\n"
+	  "POST /projects {\"name\":\"old\",\"namespace_id\":7,"
+	  "\"path\":\"old\",\"visibility\":\"public\"}\n"
+	  "GET /projects/o%2Fr\n", 1, NULL, "would delete its branches" },
+	{ .name = "three/add-not-empty", FJ_, { "mirror", "add", "--url",
+	  "https://git.fake.test/a/old", "--private", NULL },
+	  { "POST /orgs/a/repos", "409 {}",
+	    "GET */o/r", "{\"full_name\":\"o/r\",\"empty\":false}",
+	    "PATCH *", "{\"private\":true}", "POST *", "201 {\"id\":1}" },
+	  "POST /orgs/a/repos {\"name\":\"old\",\"private\":true}\n"
+	  "GET /repos/o/r\n"
+	  "PATCH /repos/a/old {\"private\":true}\n"
+	  "POST /repos/o/r/push_mirrors {\"remote_address\":"
+	  "\"https://git.fake.test/a/old\",\"remote_username\":\"a\","
+	  "\"interval\":\"8h0m0s\",\"sync_on_commit\":false}\n", 0 },
+	{ .name = "three/back-blank", GL_, { "repo", "migrate",
+	  "https://git.fake.test/a/old", "--to", "gitlab", "--mirror-back",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "of the source" },
 	/* the hunt in 0.5.0 */
 	{ .name = "second/issue-is-pr", GH_, { "issue", "close", "5", NULL },
 	  { "GET *", "{\"number\":5,\"pull_request\":{\"url\":\"x\"}}" },

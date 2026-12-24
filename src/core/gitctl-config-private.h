@@ -62,6 +62,25 @@ gctl_config_dup_web_prefix(
 );
 
 /*
+ * gctl_config_name_host_with_port:
+ * @self: a #GctlConfig
+ * @forge_type: the forge of @host, or %GCTL_FORGE_TYPE_UNKNOWN
+ * @url: the URL that @host is from
+ * @host: (inout) (transfer full): the host of @url
+ *
+ * The config can list one server of a host as HOST:PORT.  If it has the
+ * port of an http or https @url, that is the name of the server; the port
+ * of an ssh URL says nothing about the API.
+ */
+void
+gctl_config_name_host_with_port(
+	GctlConfig     *self,
+	GctlForgeType   forge_type,
+	const gchar    *url,
+	gchar         **host
+);
+
+/*
  * gctl_config_list_aliases:
  * @self: a #GctlConfig
  *

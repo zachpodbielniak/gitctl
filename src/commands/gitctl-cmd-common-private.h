@@ -1070,6 +1070,28 @@ gctl_cmd_parse_mirror_url(
 );
 
 /*
+ * gctl_cmd_parse_forge_url:
+ * @app: the #GctlApp instance
+ * @url: a repository's URL
+ * @out_host: (out) (transfer full): its host
+ * @out_owner: (out) (transfer full): its owner or nested namespace
+ * @out_repo: (out) (transfer full): its name
+ *
+ * Like gctl_cmd_parse_mirror_url(), but the path that the config's forge
+ * is installed below is not a part of the owner.
+ *
+ * Returns: %TRUE if @url names a repository
+ */
+gboolean
+gctl_cmd_parse_forge_url(
+	GctlApp      *app,
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo
+);
+
+/*
  * gctl_cmd_host_has_address:
  * @config: the #GctlConfig
  * @forge_type: the forge of @host
@@ -1229,8 +1251,12 @@ typedef enum {
  * @owner: its owner or nested namespace
  * @repo: its repository name
  * @visibility: what the repository has to be
- * @must_be_new: whether the source is still empty, so that a mirror to a
- *     repository that was there before would delete what it has
+ * @source: the repository to mirror from
+ * @must_be_new: whether @source is known to be still empty
+ *
+ * A mirror of an empty repository would delete what the destination has.
+ * If that was there before, @source is asked whether it is empty, unless
+ * @must_be_new says so already, and there is no mirror then.
  *
  * Creates the destination of a push mirror and sees to its visibility.
  * If the config does not say that the API it names for @host is that of
@@ -1250,6 +1276,7 @@ gctl_cmd_prepare_mirror_destination(
 	const gchar        *owner,
 	const gchar        *repo,
 	GctlDestVisibility  visibility,
+	GctlForgeContext   *source,
 	gboolean            must_be_new
 );
 
