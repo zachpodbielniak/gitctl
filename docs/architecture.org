@@ -206,13 +206,19 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - =--output= / =gctl_app_set_output_format()= is forwarded to the formatter even after =gctl_app_initialize()=.
 - Subprocess output that is not valid UTF-8 is replaced rather than failing the call.
 
+* Shell Completion
+=gitctl completion bash= has no list of verbs and options of its own. It calls each noun with =--help= and each verb with =VERB --help= while a capture is active; =gctl_cmd_print_verb_table()= and =gctl_cmd_parse_verb_options()= then hand over their tables (=gctl_cmd_completion_take_verbs()=, =gctl_cmd_completion_take_options()=) and the verb returns. So a verb must parse its options with that function before it does anything else, and a new option is offered without further work. Only the values of options are a table in =gitctl-cmd-completion.c=. The test =/cli-config/completion-is-help= compares what is offered for every verb with its =--help-all= and names each difference.
+
 * Configuration System
 Configuration is loaded from YAML with the following precedence:
 
 1. Command-line flags (highest priority)
-2. The file of =--config= or =GITCTL_CONFIG=
-3. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
-4. Built-in defaults (lowest priority)
+2. =GITCTL_*= environment variables
+3. The file of =--config= or =GITCTL_CONFIG=
+4. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
+5. Built-in defaults (lowest priority)
+
+A file can be loaded after options were applied (=--config= behind the verb), so =main.c= keeps the output format and the remote that an option or a variable chose, and applies them again after each file. =gctl_app_initialize()= takes the format of the default file unless =gctl_app_set_output_format()= was called before it.
 
 =gctl_config_load()= puts a file on top of what the =GctlConfig= has. A forge's section that names a server replaces what earlier files said about that forge, tokens included; see "Configuration Files" in [[file:commands.org][commands.org]]. Everything that can fail is checked first, so a file that is refused changes nothing. Refused are two sections for one forge, a section that takes the server of an earlier file away and names none, and a =hosts= that is not a list in a section without =default_host=. In each of these a token could go to a server that nobody named for it. For the same reason =apply_global_options()= in =main.c= makes any failed load of a =--config= or =GITCTL_CONFIG= file an error with exit status 1, before a command runs. That includes =GCTL_ERROR_CONFIG_NOT_FOUND=, a file that does not exist; only the default file may be missing. =gctl_config_load()= takes that from the error of reading the file, not from a separate check.
 
@@ -224,7 +230,9 @@ The configuration controls:
 - Forge-to-host mappings (e.g. =github.com= -> GitHub)
 - Optional REST API origin override per host or per forge (=api_url=, see below)
 - Optional API token or =token_file= per host or per forge (see "API credentials")
-- Command aliases (e.g. =prl= -> =pr list=)
+- Command aliases (e.g. =prl= -> =pr list=), split by =gctl_config_split_alias()=
+
+=gitctl config set= does not write the file from what was parsed, which would lose comments. libyaml tells where the value of the top-level key stands (=edit_text()= in =gitctl-cmd-config.c=), and only those characters are replaced. =check_edit()= then parses the old and the new text and compares every other key; the file is written only if they are equal.
 
 ** REST API origin
 Without any =api_url= the origin is derived from the remote host

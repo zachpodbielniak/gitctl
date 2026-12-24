@@ -22,6 +22,7 @@ typedef struct _GctlAppPrivate
 	gboolean             running;
 	gboolean             dry_run;
 	GctlOutputFormat     output_format;
+	gboolean             output_format_set;	/* by the caller */
 	gboolean             verbose;
 } GctlAppPrivate;
 
@@ -279,6 +280,7 @@ gctl_app_init(GctlApp *self)
 	priv->running       = FALSE;
 	priv->dry_run       = FALSE;
 	priv->output_format = GCTL_OUTPUT_FORMAT_TABLE;
+	priv->output_format_set = FALSE;
 	priv->verbose       = FALSE;
 }
 
@@ -346,6 +348,11 @@ gctl_app_initialize(
 	/* Load user config from XDG_CONFIG_HOME/gitctl/config.yaml */
 	if (!gctl_config_load_default(priv->config, error))
 		return FALSE;
+
+	/* its "output" is the default for a caller that chose none */
+	if (!priv->output_format_set)
+		gctl_app_set_output_format(self,
+			gctl_config_get_default_output_format(priv->config));
 
 	/* 2. Executor (local git subprocesses) and REST client */
 	priv->executor = gctl_executor_new();
@@ -591,7 +598,8 @@ gctl_app_get_output_format(GctlApp *self)
  * @format: the desired #GctlOutputFormat
  *
  * Sets the output format used by the formatter.  When a formatter
- * already exists it is updated in place.
+ * already exists it is updated in place.  A format set before
+ * gctl_app_initialize() wins over the "output" of the configuration.
  */
 void
 gctl_app_set_output_format(
@@ -604,6 +612,7 @@ gctl_app_set_output_format(
 
 	priv = gctl_app_get_instance_private(self);
 
+	priv->output_format_set = TRUE;
 	if (priv->output_format == format)
 		return;
 
