@@ -796,6 +796,12 @@ gctl_cmd_repo_context_new(
 	const gchar   *host
 );
 
+/* why gctl_cmd_parse_mirror_url() refuses a URL, for the error message */
+#define GCTL_CMD_MIRROR_URL_RULE \
+	"give it as https://HOST/OWNER/REPO, ssh://HOST/OWNER/REPO or " \
+	"[USER@]HOST:OWNER/REPO, with no query, fragment, '.' or '..', " \
+	"no '%' in the path and none of []@:?# in the owner or name"
+
 /*
  * gctl_cmd_parse_mirror_url:
  * @url: the URL of a mirror's destination, or of a repository to migrate

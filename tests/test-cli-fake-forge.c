@@ -5745,6 +5745,50 @@ static const SecretCase secret_cases[] = {
 	  SECRET_CONFIG, { NULL }, NULL, { "api", "GET", "/version", NULL },
 	  { NULL }, "unknown output format '" HUSH_SHOWN "'", NULL, NULL, 0 },
 
+	/* an '@' behind a '?': its end is not a host (VENTURE #983) */
+	{ "at-mirror-add", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url",
+	    "https://h.test/o/a?token=AB@" HUSH "query", NULL }, { NULL },
+	  "cannot check that 'https://***' is private", NULL, NULL, 1 },
+	{ "at-mirror-add-password", NULL, { NULL }, NULL,
+	  { "mirror", "add", "--url",
+	    "https://bob:" HUSH "pw?" HUSH "pw@h.test/a", NULL }, { NULL },
+	  "cannot check that 'https://***' is private", NULL, NULL, 1 },
+	{ "at-path-user-info", NULL, { NULL }, NULL,
+	  { "api", "GET", "/repos/a:b@c/issues?token=AB@" HUSH "query",
+	    NULL }, { NULL }, "/api/v1/repos/***", NULL, NULL, 1 },
+	{ "at-repo-option", NULL, { NULL }, NULL,
+	  { "-R", "git@h.test:/o/a?token=AB@" HUSH "query", "status", NULL },
+	  { NULL }, "--repo: '***' is a URL", NULL, NULL, 1 },
+	{ "at-path-one-slash", NULL, { NULL }, NULL,
+	  { "api", "GET", "/x/http:/h/a?token=AB@" HUSH "query", NULL },
+	  { NULL }, "/api/v1/x/***", NULL, NULL, 1 },
+	{ "at-fragment", NULL, { NULL }, NULL,
+	  { "api", "GET", "/x#token=http:/" HUSH "fragment@z", NULL },
+	  { NULL }, "/api/v1/x\n", NULL, NULL, 1 },
+
+	/* a refused URL says why (VENTURE #983) */
+	{ "why-mirror-to", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--private", "--mirror-to",
+	    "https://x.test/a", NULL }, { NULL },
+	  "could not parse mirror URL 'https://x.test/a', skipping: "
+	  "give it as ", NULL, NULL, 1 },
+	{ "why-mirror-to-any", NULL, { NULL }, NULL,
+	  { "repo", "create", "acme/tools", "--mirror-to",
+	    "https://x.test/a", NULL }, { NULL },
+	  "none of []@:?# in the owner or name\n", NULL, NULL, 0 },
+	{ "why-migrate", NULL, { NULL }, NULL,
+	  { "repo", "migrate", "https://x.test/a", "--to=forgejo", NULL },
+	  { NULL }, "could not parse source URL 'https://x.test/a': give it "
+	  "as ", NULL, NULL, 1 },
+
+	/* a body with a member twice is sent as it is (VENTURE #983) */
+	{ "body-twice", NULL, { NULL }, NULL,
+	  { "api", "POST", "/x", "--body",
+	    "{\"password\":\"" HUSH "pw\",\"password\":null}", NULL },
+	  { "{\"password\":\"" HUSH "pw\",\"password\":null}", NULL },
+	  "[http] body: {\"password\":null}", NULL, NULL, 1 },
+
 	/* a URL with a slash missing, which git reads as the scp form */
 	{ "slash-mirror-add", NULL, { NULL }, NULL,
 	  { "mirror", "add", "--url", "http:/bob:" HUSH "pw@h.test/a", NULL },
@@ -6398,11 +6442,43 @@ test_big_answer(Fixture *fx, gconstpointer data)
 	}
 }
 
+/*
+ * A character the console does not have is a '?' behind the end of the
+ * two-byte mode, not a byte inside of it (VENTURE #983).
+ */
+static void
+test_console_shift_state(Fixture *fx, gconstpointer data)
+{
+	static const gchar *env[] = { "CHARSET=ISO-2022-JP", NULL };
+	const gchar *args[] = { "api", "GET", "/big", NULL };
+	GIConv probe;
+
+	probe = g_iconv_open("ISO-2022-JP", "UTF-8");
+	if (probe == (GIConv)-1) {
+		g_test_skip("no ISO-2022-JP converter");
+		return;
+	}
+	g_iconv_close(probe);
+
+	fx->refuse = "/big";
+	fx->refuse_status = 404;
+	/* HIRAGANA A, a face that ISO-2022-JP has not */
+	fx->refuse_body = "\343\201\202\360\237\230\200\343\201\202";
+	fx->env = env;
+
+	run_gitctl_without_token(fx, args);
+
+	g_assert_cmpint(fx->status, ==, 1);
+	vis_assert_err(fx, "\033$B$\"\033(B?\033$B$\"\033(B");
+}
+
 static void
 add_big_tests(void)
 {
 	gsize i;
 
+	g_test_add("/cli/console/shift-state", Fixture, NULL, fixture_setup,
+		test_console_shift_state, fixture_teardown);
 	for (i = 0; i < G_N_ELEMENTS(big_cases); i++) {
 		g_autofree gchar *path = NULL;
 

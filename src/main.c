@@ -464,6 +464,39 @@ parse_output_format(const gchar *name)
 }
 
 /*
+ * convert_piece:
+ * @converter: an open converter
+ * @text: (nullable): one character in UTF-8, or %NULL to end the shift
+ *     state and get what the converter still holds
+ * @len: the length of @text
+ * @out: where the converted bytes go.  Also a refusal can write some: a
+ *     character that the converter held back until now
+ *
+ * Returns: %FALSE if the character set does not have the character
+ */
+static gboolean
+convert_piece(
+	GIConv       converter,
+	const gchar *text,
+	gsize        len,
+	GString     *out
+){
+	gchar buffer[64];
+	gchar *in;
+	gchar *next;
+	gsize left;
+	gsize result;
+
+	in = (gchar *)text;
+	next = buffer;
+	left = sizeof buffer;
+	result = g_iconv(converter, text != NULL ? &in : NULL, &len,
+		&next, &left);
+	g_string_append_len(out, buffer, next - buffer);
+	return result != (gsize)-1;
+}
+
+/*
  * convert_for_console:
  * @text: a text in UTF-8
  * @charset: the character set of the console
@@ -483,9 +516,6 @@ convert_for_console(
 	GString *out;
 	GIConv converter;
 	const gchar *p;
-	gchar buffer[64];
-	gchar *next;
-	gsize left;
 
 	if (!g_utf8_validate(text, -1, NULL))
 		return NULL;
@@ -499,25 +529,18 @@ convert_for_console(
 	 */
 	out = g_string_sized_new(strlen(text));
 	for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
-		gchar *in;
-		gsize in_left;
-
-		in = (gchar *)p;
-		in_left = (gsize)(g_utf8_next_char(p) - p);
-		next = buffer;
-		left = sizeof buffer;
-		if (g_iconv(converter, &in, &in_left, &next, &left) ==
-		    (gsize)-1)
-			g_string_append_c(out, '?');
-		else
-			g_string_append_len(out, buffer, next - buffer);
+		if (convert_piece(converter, p,
+		    (gsize)(g_utf8_next_char(p) - p), out))
+			continue;
+		/*
+		 * The '?' goes through the converter too: it ends a two-byte
+		 * mode first where the character set has one.
+		 */
+		convert_piece(converter, "?", 1, out);
 	}
 
 	/* some character sets end with a sequence of their own */
-	next = buffer;
-	left = sizeof buffer;
-	g_iconv(converter, NULL, NULL, &next, &left);
-	g_string_append_len(out, buffer, next - buffer);
+	convert_piece(converter, NULL, 0, out);
 	g_iconv_close(converter);
 	return g_string_free(out, FALSE);
 }

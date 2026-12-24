@@ -966,8 +966,9 @@ setup_mirror_to(
 	if (!gctl_cmd_parse_mirror_url(mirror_url, &dest_host, &dest_owner,
 	                               &dest_repo))
 	{
-		g_printerr("%s: could not parse mirror URL '%s', skipping\n",
-		           make_private ? "error" : "warning", shown_url);
+		g_printerr("%s: could not parse mirror URL '%s', skipping: "
+		           "%s\n", make_private ? "error" : "warning",
+		           shown_url, GCTL_CMD_MIRROR_URL_RULE);
 		return !make_private;
 	}
 
@@ -2785,8 +2786,8 @@ cmd_repo_migrate(
 	if (!gctl_cmd_parse_mirror_url(source_url, &source_host,
 	                               &source_owner, &source_repo))
 	{
-		g_printerr("error: could not parse source URL '%s'\n",
-		           shown_source);
+		g_printerr("error: could not parse source URL '%s': %s\n",
+		           shown_source, GCTL_CMD_MIRROR_URL_RULE);
 		ret = 1;
 		goto cleanup;
 	}

@@ -424,15 +424,10 @@ redact_string(const gchar *text)
  *
  * Replaces the value of every secret member below @node with "***", and
  * every other string by redact_string() of it.
- *
- * Returns: %TRUE if anything was replaced
  */
-static gboolean
+static void
 redact_node(JsonNode *node)
 {
-	gboolean changed;
-
-	changed = FALSE;
 	if (JSON_NODE_HOLDS_OBJECT(node)) {
 		JsonObject *obj;
 		JsonObjectIter iter;
@@ -448,34 +443,26 @@ redact_node(JsonNode *node)
 		json_object_iter_init(&iter, obj);
 		while (json_object_iter_next(&iter, &member, &child)) {
 			if (gctl_name_is_secret(member) &&
-			    !JSON_NODE_HOLDS_NULL(child)) {
+			    !JSON_NODE_HOLDS_NULL(child))
 				json_node_init_string(child, "***");
-				changed = TRUE;
-			} else if (redact_node(child)) {
-				changed = TRUE;
-			}
+			else
+				redact_node(child);
 		}
 	} else if (JSON_NODE_HOLDS_ARRAY(node)) {
 		JsonArray *arr;
 		guint i;
 
 		arr = json_node_get_array(node);
-		for (i = 0; i < json_array_get_length(arr); i++) {
-			if (redact_node(json_array_get_element(arr, i)))
-				changed = TRUE;
-		}
+		for (i = 0; i < json_array_get_length(arr); i++)
+			redact_node(json_array_get_element(arr, i));
 	} else if (JSON_NODE_HOLDS_VALUE(node) &&
 	           json_node_get_value_type(node) == G_TYPE_STRING) {
 		g_autofree gchar *shown = NULL;
 
 		shown = redact_string(json_node_get_string(node));
-		if (g_strcmp0(shown, json_node_get_string(node)) != 0) {
+		if (g_strcmp0(shown, json_node_get_string(node)) != 0)
 			json_node_set_string(node, shown);
-			changed = TRUE;
-		}
 	}
-
-	return changed;
 }
 
 /**
@@ -488,8 +475,9 @@ redact_node(JsonNode *node)
  * without its user info, query and fragment, and a URL inside a longer
  * string without its user info.
  *
- * A body with nothing of that is returned unchanged, byte for byte.  In
- * one that is not JSON no member can be told from another: if it has one
+ * JSON is always returned as parsed and serialized again, not as it came:
+ * of a member that is there twice the parser keeps one, and the text
+ * would still show the other.  In a body that is not JSON no member can be told from another: if it has one
  * of those words in it, nothing of it is returned.
  *
  * Returns: (transfer full) (nullable): the text to print
@@ -512,9 +500,11 @@ gctl_api_json_redact(const gchar *json)
 		return gctl_text_for_message(json, TRUE);
 	}
 
+	/* %NULL for a body with no value in it */
 	root = json_parser_get_root(parser);
-	if (root == NULL || !redact_node(root))
+	if (root == NULL)
 		return g_strdup(json);
+	redact_node(root);
 
 	gen = json_generator_new();
 	json_generator_set_root(gen, root);
