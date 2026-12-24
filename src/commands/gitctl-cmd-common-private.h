@@ -1164,19 +1164,21 @@ gctl_cmd_ensure_repo_visibility(
 
 /*
  * GctlDestVisibility:
- * @GCTL_DEST_VISIBILITY_ANY: whatever the forge makes of it
  * @GCTL_DEST_VISIBILITY_PRIVATE: private, or there is no mirror
  * @GCTL_DEST_VISIBILITY_PUBLIC: public, also if the repository exists
  * @GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW: public if this creates it; a
  *     repository that exists, or may exist, is left alone
  *
+ * @GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW: private, or there is no mirror;
+ *     a repository that exists is only asked for, not changed
+ *
  * What the destination of a push mirror has to be.
  */
 typedef enum {
-	GCTL_DEST_VISIBILITY_ANY,
 	GCTL_DEST_VISIBILITY_PRIVATE,
 	GCTL_DEST_VISIBILITY_PUBLIC,
-	GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW
+	GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW,
+	GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW
 } GctlDestVisibility;
 
 /*
@@ -1281,6 +1283,37 @@ gctl_cmd_check_host_token(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
 	const gchar    *host
+);
+
+/**
+ * gctl_cmd_url_has_password:
+ * @url: the URL of a push mirror
+ *
+ * A login in an http or https URL is used as it is, instead of the token
+ * that the config or the environment has for the host.
+ *
+ * Returns: whether @url has a user name and a password
+ */
+gboolean
+gctl_cmd_url_has_password(const gchar *url);
+
+/**
+ * gctl_cmd_check_mirror_branches:
+ * @forge_type: the forge of the mirrored repository
+ * @params: the parameters of the request, with its "body"
+ * @result: the answer to it
+ *
+ * GitLab ignores the branch filter without Premium, and then pushes the
+ * branches that were to be left out.
+ *
+ * Returns: %FALSE after printing the error if the filter was sent and is
+ *     not in the answer
+ */
+gboolean
+gctl_cmd_check_mirror_branches(
+	GctlForgeType            forge_type,
+	GHashTable              *params,
+	const GctlCommandResult *result
 );
 
 /**

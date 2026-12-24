@@ -263,6 +263,7 @@ list_has(
 /*
  * matches_people_and_labels:
  * @obj: a pull request or an issue
+ * @forge_type: the forge; GitHub's labels are the same in any case
  * @params: the request parameters
  *
  * Returns: whether @obj is by the author, for the assignee and has every
@@ -270,8 +271,9 @@ list_has(
  */
 static gboolean
 matches_people_and_labels(
-	JsonObject *obj,
-	GHashTable *params
+	JsonObject    *obj,
+	GctlForgeType  forge_type,
+	GHashTable    *params
 ){
 	const gchar *author;
 	const gchar *assignee;
@@ -310,7 +312,7 @@ matches_people_and_labels(
 			g_strstrip(wanted[i]);
 			if (wanted[i][0] != '\0' &&
 			    !list_has(obj, "labels", label_names, wanted[i],
-			              FALSE))
+			              forge_type == GCTL_FORGE_TYPE_GITHUB))
 				return FALSE;
 		}
 	}
@@ -397,7 +399,7 @@ is_wanted(
 		    forge_type != GCTL_FORGE_TYPE_GITLAB &&
 		    !is_set(obj, "merged_at") && !is_true(obj, "merged"))
 			return FALSE;
-		return matches_people_and_labels(obj, params);
+		return matches_people_and_labels(obj, forge_type, params);
 	case GCTL_RESOURCE_KIND_ISSUE:
 		/* these have the pull requests in the list of issues */
 		if (forge_type != GCTL_FORGE_TYPE_GITLAB &&
@@ -405,7 +407,7 @@ is_wanted(
 			return FALSE;
 		/* the others know "none" and "*" as well */
 		return !uses_gitea_api(forge_type) ||
-		       matches_people_and_labels(obj, params);
+		       matches_people_and_labels(obj, forge_type, params);
 	case GCTL_RESOURCE_KIND_REPO:
 		return matches_repo(obj, forge_type, params);
 	default:
@@ -675,6 +677,12 @@ gctl_cmd_fetch_endpoint(
 			return NULL;
 		}
 		n = list != NULL ? json_array_get_length(list) : 0;
+		/* the whole list again: Forgejo has no pages for some */
+		if (page_number > 1 && n > 0 && !page.has_links &&
+		    page.total < 0 && json_node_equal(
+		        json_array_get_element(list, 0),
+		        (JsonNode *)g_ptr_array_index(found, 0)))
+			return (GPtrArray *)g_steal_pointer(&found);
 		for (i = 0; i < n; i++)
 			g_ptr_array_add(found, json_node_copy(
 				json_array_get_element(list, i)));
@@ -701,7 +709,9 @@ gctl_cmd_fetch_list(
 	GctlForgeType forge_type;
 	JsonArray *all;
 	const gchar *limit_text;
+	const gchar *owner;
 	const gchar *sort;
+	gboolean may_be_user;
 	gboolean sorts;
 	gint64 limit;
 	gint64 seen;
@@ -741,6 +751,20 @@ gctl_cmd_fetch_list(
 		size = (guint)limit;
 	put(params, "limit", g_strdup_printf("%u", size));
 
+	/* GitLab has a list for groups and one for users */
+	owner = kind == GCTL_RESOURCE_KIND_REPO
+		? gctl_api_param(params, "owner") : NULL;
+	may_be_user = owner != NULL && forge_type == GCTL_FORGE_TYPE_GITLAB &&
+		strchr(owner, '/') == NULL;
+	if (may_be_user && !gctl_cmd_owner_is_org(owner)) {
+		put(params, "is_user", g_strdup("true"));
+		may_be_user = FALSE;
+	}
+	if (owner != NULL && forge_type == GCTL_FORGE_TYPE_GITHUB)
+		g_printerr("note: GitHub lists only the public repositories of "
+		           "an owner; 'repo list' without one has your private "
+		           "ones\n");
+
 	found = g_ptr_array_new_with_free_func((GDestroyNotify)json_node_unref);
 	seen = 0;
 	for (page_number = 1; ; page_number++) {
@@ -765,6 +789,13 @@ gctl_cmd_fetch_list(
 			return NULL;
 		list = read_page(app, forge, request, &page, &parser,
 		                 &page_error);
+		if (page_error != NULL && may_be_user && page_number == 1 &&
+		    page.status == 404) {
+			put(params, "is_user", g_strdup("true"));
+			may_be_user = FALSE;
+			page_number = 0;
+			continue;
+		}
 		if (page_error != NULL) {
 			g_propagate_error(error,
 				(GError *)g_steal_pointer(&page_error));

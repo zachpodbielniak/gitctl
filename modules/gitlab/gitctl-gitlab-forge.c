@@ -778,6 +778,15 @@ gitlab_forge_build_request(
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/releases/{tag}", params, NULL);
 		case GCTL_VERB_CREATE:
+			/* a release that was to be a draft must not go public */
+			if (gctl_api_param(params, "draft") != NULL ||
+			    gctl_api_param(params, "prerelease") != NULL) {
+				g_set_error_literal(error, GCTL_ERROR,
+					GCTL_ERROR_FORGE_UNSUPPORTED,
+					"GitLab has no draft or pre-release: "
+					"the release would be public at once");
+				return NULL;
+			}
 			return req(context, "POST", "/projects/{project}/releases", params, body);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/projects/{project}/releases/{tag}", params, NULL);
@@ -850,6 +859,14 @@ gitlab_forge_build_request(
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/hooks/{number}", params, NULL);
 		case GCTL_VERB_CREATE:
+			if (gctl_api_param(params, "content_type") != NULL &&
+			    strcmp(gctl_api_param(params, "content_type"),
+			           "json") != 0) {
+				g_set_error_literal(error, GCTL_ERROR,
+					GCTL_ERROR_FORGE_UNSUPPORTED,
+					"GitLab sends webhooks as JSON only");
+				return NULL;
+			}
 			return req(context, "POST", "/projects/{project}/hooks", params, body);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/projects/{project}/hooks/{number}", params, NULL);

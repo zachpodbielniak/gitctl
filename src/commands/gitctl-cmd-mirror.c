@@ -127,7 +127,8 @@ prepare_destination(
 	GctlForge *forge;
 	gboolean needs_private;
 
-	needs_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+	needs_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE ||
+		visibility == GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW;
 	if (host == NULL)
 	{
 		g_autofree gchar *shown_url = NULL;
@@ -352,6 +353,15 @@ cmd_mirror_add(
 		g_autofree gchar *repo = NULL;
 		GctlForgeType host_forge;
 
+		if (opt_username != NULL && opt_token == NULL &&
+		    gctl_cmd_url_has_password(mirror_urls[url_idx]))
+		{
+			g_printerr("error: --username would replace the login "
+			           "in the --url; give --token with it, or "
+			           "leave it out\n");
+			ret = 1;
+			goto out;
+		}
 		if (!gctl_cmd_parse_mirror_url(mirror_urls[url_idx],
 		                               &host, &owner, &repo))
 			continue;
@@ -379,10 +389,11 @@ cmd_mirror_add(
 	/*
 	 * What the destination has to be, unless --no-create-repo leaves it
 	 * alone: private with --private (it wins over --public) and when the
-	 * source is not known to be public, else public.  Only --public may
-	 * change a repository that exists.
+	 * source is not known to be public, else public.  Only the options
+	 * may change a repository that exists.
 	 */
-	visibility = GCTL_DEST_VISIBILITY_PRIVATE;
+	visibility = opt_private ? GCTL_DEST_VISIBILITY_PRIVATE
+		: GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW;
 	if (!skip_create_repo && !opt_private && opt_public)
 	{
 		visibility = GCTL_DEST_VISIBILITY_PUBLIC;
@@ -407,7 +418,7 @@ cmd_mirror_add(
 		else if (gctl_app_get_verbose(app))
 			g_printerr("note: source repo is %s, mirrored repos "
 			           "will match\n",
-			           visibility != GCTL_DEST_VISIBILITY_PRIVATE
+			           visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW
 			               ? "public" : "not public");
 	}
 

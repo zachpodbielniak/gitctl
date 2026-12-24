@@ -913,6 +913,7 @@ read_page_headers(
 
 	headers = soup_message_get_response_headers(msg);
 	links = soup_message_headers_get_list(headers, "Link");
+	page->status = soup_message_get_status(msg);
 	page->has_links = links != NULL;
 	page->has_next = links != NULL &&
 		(strstr(links, "rel=\"next\"") != NULL ||

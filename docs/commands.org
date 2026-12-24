@@ -140,7 +140,7 @@ extra:
 
 YAML values have the types of =json=: only =number= and the counts of =status= are numbers, everything else is a string. A string is quoted when a plain one would not be read back as the same string: when it has =: = in it, for instance, or when it looks like a null, a boolean, a number or a date (='true'=, ='42'=, ='2026-12-23'=). Control characters are written as escapes in double quotes. Readers of YAML 1.1 (PyYAML) and 1.2 (=yq=) both get the same text back.
 
-A table is made for a terminal. Control characters in a text of the forge or of git are written out, =\x1b= for an escape, and so are the characters that turn the direction of the text, =\u202e=. A line break or a tab in a cell becomes a space. =commit get= does the same but keeps line breaks and tabs. A column that does not fit is cut between two characters and ends with =…=. =json=, =yaml= and =csv= keep every character.
+A table is made for a terminal. Control characters in a text of the forge or of git are written out, =\x1b= for an escape, and so are the characters that turn the direction of the text, =\u202e=. A line break or a tab in a cell becomes a space. =commit get= and error messages do the same but keep line breaks and tabs. A column that does not fit is cut between two characters and ends with =…=. =json=, =yaml= and =csv= keep every character.
 
 The =url= is always the page for the browser, never the address in the API, and is missing where there is no page (a label or an SSH key). That of a webhook or a mirror is its target. The =state= of a merged pull request is =merged= on every forge.
 
@@ -149,7 +149,7 @@ A change (=create=, =edit=, =close= and so on) that is answered with anything bu
 If the output cannot be written, for example because the disk is full, gitctl says so on stderr and exits with status 1. The command itself may have been done by then. A reader that stops early, as in =gitctl pr list | head -1=, is no error.
 
 * Pager
-The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (default =less -FRSX=), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal.
+The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (default =less -FRSX=), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal. If it fails, there is a warning too.
 
 * Lists
 Every =list= reads as many pages from the forge as it needs. With =--limit N= it stops at N entries; lists without that option (labels, keys, webhooks, mirrors, notifications) and the counts of =gitctl status= are complete. If one page fails, the command fails and prints no list, so a list is never cut without a word.
@@ -161,10 +161,10 @@ An answer that is not a list, such as a sign-in page with status 200, is an erro
 * status -- Repository Overview
 =gitctl status= shows the repository, its forge and host, the number of open pull requests and issues, and the last commits. It takes the global options after the word =status= too, such as =--config=, =--forge=, =--repo= and =--dry-run=. Any other option or argument is an error. A dry run sends no request, so it shows no counts.
 
-With =-o json= or =-o yaml= it prints one object, always with the same keys: =forge=, =host=, =repository=, =open_prs=, =open_issues= and =recent_commits=, a list of objects with =sha=, =title=, =author= and =created_at=. A count or a list that could not be read is =null=. =-o csv= prints a header (=FORGE,HOST,REPOSITORY,OPEN_PRS,OPEN_ISSUES=) and one row without the commits; a count that could not be read is empty. A count is of the first 100 at most.
+With =-o json= or =-o yaml= it prints one object, always with the same keys: =forge=, =host=, =repository=, =open_prs=, =open_issues= and =recent_commits=, a list of objects with =sha=, =title=, =author= and =created_at=. A count or a list that could not be read is =null=. =-o csv= prints a header (=FORGE,HOST,REPOSITORY,OPEN_PRS,OPEN_ISSUES=) and one row without the commits; a count that could not be read is empty. If a count could not be read, the reason is on stderr and the exit status is 1. The commits are those of the checkout, so there are none (=null=) if =--repo= names another repository than its remote.
 
 * commit -- Local History
-=commit list= and =commit get= ask the local git, not the forge.
+=commit list= and =commit get= ask the local git, not the forge. =--repo= has no effect on them, and a note says so. The argument of =commit get= is a commit, never a file.
 
 #+begin_src bash
 gitctl commit list                               # the last 20 commits of HEAD
@@ -345,7 +345,7 @@ The forge comes from the current checkout's remote or =--forge=, never from the 
 | =--enable-projects= / =--disable-projects= | Projects on or off                | =has_projects=       | =has_projects=      | refused                         |
 | =--archive= / =--unarchive=                | Archive or unarchive              | =archived=           | =archived=          | =POST .../archive=, =unarchive= |
 
-At least one is required. A refused option or value gives exit status 1 and no request is sent.
+At least one is required. Two options that contradict each other, such as =--archive= and =--unarchive=, are an error. A refused option or value gives exit status 1 and no request is sent.
 
 - *Forgejo, Gitea:* there is no internal visibility for a repository (it follows from the owner's), so only =public= and =private= are accepted.
 - *GitHub:* =public=, =private= and =internal= are sent; GitHub rejects =internal= where the account has no such visibility.
@@ -377,7 +377,7 @@ The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) 
 ** Create: private
 With =--private= the forge has to confirm that the new repository is private before anything else happens to it. If it does not, gitctl stops with exit status 1: there are no push mirrors and no clone, and the message says that the repository was created, why it is not confirmed and what was not done. With =--public= a change that fails is only a warning.
 
-The destinations of =--mirror-to= have to be private as well. One that is not confirmed gets no mirror; the others are still handled, and the exit status is 1. The same goes for a destination whose host is in no =forges.<name>.hosts=, because it cannot be checked. "Visibility" under =mirror= says what counts as confirmed. Without =--private= the visibility of a destination is not looked at.
+The destinations of =--mirror-to= have to be private as well. One that is not confirmed gets no mirror; the others are still handled, and the exit status is 1. The same goes for a destination whose host is in no =forges.<name>.hosts=, because it cannot be checked. "Visibility" under =mirror= says what counts as confirmed. Without =--private= and =--public= gitctl asks for the visibility of the new repository, and the rules of =mirror add= apply: a destination is public only if the new repository is. A mirror that is not added makes the exit status 1.
 
 With or without =--private=, a destination gets no mirror and the exit status is 1 if the config does not say where the API of its host is; see "Visibility" under =mirror=.
 
@@ -404,7 +404,7 @@ With or without =--private=, a destination gets no mirror and the exit status is
 *** Visibility
 On Forgejo and Gitea the code is there as soon as the repository is. Without =--private= or =--public= gitctl therefore asks the source's forge: the copy is public if everybody can read the source, and private in every other case: also if the source cannot be asked, if its owner is visible only to signed-in users (Forgejo, Gitea), or if only members can read the code of a public project (GitLab). The answer to the migration must confirm a private copy. If it does not, gitctl asks the forge to change the visibility, and if that is not confirmed either it adds no mirrors, says that the code is there and exits with status 1. A =--mirror-to= repository of a private copy has to be private too, as with =--private=.
 
-On GitHub and GitLab the new repository gets the forge's default without either option. =--private= works as for =create= (see "Create: private"): if it is not confirmed, gitctl adds no mirrors, prints no =git push= commands and exits with status 1.
+On GitHub and GitLab the new repository gets the forge's default without either option, which is public on GitHub; a note says so before you push. =--private= works as for =create= (see "Create: private"): if it is not confirmed, gitctl adds no mirrors, prints no =git push= commands and exits with status 1.
 
 The source is not a destination in this sense: =--mirror-back= pushes to it whatever its visibility is.
 
@@ -417,7 +417,7 @@ The destination reads a private source with a token that gitctl sends to it. A n
 On Forgejo and Gitea the owner can be an organization or your own account. It must exist, and a nested GitLab group as the source needs =--owner=. On GitHub and GitLab the owner follows the rules of =create=: it is taken as an organization or group unless it is in =GITCTL_USER=. On GitLab the namespace is looked up first. The visibility and both kinds of mirror act on the owner and name in the forge's response. If the response names another owner, gitctl stops with exit status 1, says that the repository was created and lists what was not done.
 
 *** Mirrors
-=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is, and for the URLs (another port, =http=) that get none. A mirror that cannot be set up is a warning and does not change the exit status, unless the copy is private and the destination is not confirmed private, or the config does not say where the API of the destination's host is.
+=--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is, and for the URLs (another port, =http=) that get none. A mirror that cannot be set up is an error: the repository stays, the other mirrors are still handled, and the exit status is 1.
 
 *** All repositories of an owner
 =--mass-migrate= takes =https://HOST/OWNER=, on GitLab also a nested group, whose subgroups are not included. The host must be in the config, and a port in the URL must be that of its API. gitctl reads the whole list first and then migrates one repository after the other, under the same name. The visibility is decided for each. One that fails, for example because it exists already, does not stop the others, but the exit status is then 1. With =--mirror-to https://HOST/OWNER= each is mirrored to the repository of its name there.
@@ -425,7 +425,7 @@ On Forgejo and Gitea the owner can be an organization or your own account. It mu
 For your own account (=GITCTL_USER=) the list includes private repositories, if there is a token for the source. GitHub shows only the public ones of any other owner, and a note says so. =--dry-run= shows the request for the list but no repositories, because it sends nothing.
 
 ** List: owner or URL
-=repo list= without an argument lists your own repositories, and =repo list OWNER= those of a user, organization or group, both on the forge of the current checkout or =--forge=.
+=repo list= without an argument lists your own repositories, and =repo list OWNER= those of a user, organization or group, both on the forge of the current checkout or =--forge=. GitLab has a list for groups and one for users; gitctl asks for the second if there is no such group. GitHub lists only the public repositories of a named owner, and a note says so.
 
 =repo list URL= lists the owner named in the URL on the URL's host, whatever checkout it runs in. The host must belong to a forge in the config (=hosts=, =default_host= or =ssh_host=, or a built-in host), in any letter case, and =ssh_host= stands for =default_host=. A host that two forges list is the one listed last, unless =--forge= names the other. A port in the URL is not used: set =api_url= for a forge that is not on the standard port.
 
@@ -511,7 +511,7 @@ gitctl repo browse user/project             # Open another repository
 | =--draft= (=-d=)      | Create as draft (not on GitLab)              |
 | =--prerelease= (=-p=) | Mark as pre-release (not on GitLab)          |
 
-GitLab releases have no draft or pre-release flag, so =--draft= and =--prerelease= are not sent there; the notes become the release description.
+GitLab releases have no draft or pre-release flag, so =--draft= and =--prerelease= are errors there: the release would be public at once. The notes become the release description.
 
 ** Delete
 =release delete TAG= deletes the release and leaves the git tag. The argument is always a tag, also if it is a number. GitHub deletes by id, so gitctl asks for the release of the tag first and deletes that one; a draft on GitHub has no such address and cannot be deleted this way.
@@ -589,7 +589,7 @@ The =ID= differs by forge, because the APIs do:
 
 The source forge has to have push mirrors. GitHub has none, so =mirror add= there, =--mirror-to= and =--mirror-back= stop with exit status 1 before the first request. So does =--direction pull=: no forge here has a request that makes an existing repository pull from another one. =repo migrate --mirror= creates a repository on Forgejo or Gitea that does.
 
-GitLab takes the user name and the token as a part of the mirror's URL. gitctl writes them there for an =http= or =https= URL, in place of any that the URL has, and prints the URL without them. GitLab mirrors by itself after a push; =--interval= has no effect there and prints a warning.
+GitLab takes the user name and the token as a part of the mirror's URL. gitctl writes them there for an =http= or =https= URL, in place of any that the URL has if =--token= is given, and prints the URL without them. GitLab mirrors by itself after a push; =--interval= has no effect there and prints a warning.
 
 =mirror sync= without an ID syncs all mirrors on Forgejo and Gitea, which cannot sync a single one; =mirror sync ID= syncs one on GitLab, which has no request for all. The other form is an error.
 
@@ -605,11 +605,11 @@ Set =api_url= on the host's entry, or use =--no-create-repo=. A URL without a po
 | Given       | Source                    | Destination                                                        |
 |-------------+---------------------------+--------------------------------------------------------------------|
 | =--private= | any                       | has to be private                                                  |
-| neither     | private, internal, unread | has to be private                                                  |
+| neither     | private, internal, unread | created as private; one that exists has to be private already      |
 | neither     | public                    | created as public; one that exists, or may exist, is left as it is |
 | =--public=  | any                       | is made public; if that fails it is a warning                      |
 
-=--private= wins if both are given.
+=--private= wins if both are given. Only the options change a repository that exists: on GitHub, for one, a public repository that is made private loses its stars and its forks. Without them gitctl only asks for the visibility of such a one, and adds no mirror if it is not private.
 
 *Has to be private* means that the push mirror is added only after the destination's forge has confirmed it. gitctl asks the forge to make the repository private and reads the visibility in the answer; if that does not say private, or the request fails, it reads the repository once more with a =GET=. A status 200 alone is not a confirmation. Neither are "internal", an answer without a visibility, and an answer that names another repository (=full_name=, on GitLab =path_with_namespace=; case does not matter, and an answer without a name is accepted). GitHub and GitLab have to say =visibility: private=, Forgejo and Gitea =private: true=.
 
@@ -635,7 +635,7 @@ Everything else cannot be checked: a local path, =file://=, =git://=, a remote h
 ** Token
 The source forge signs in to the remote with this password, for =mirror add= as well as for =--mirror-to= and =--mirror-back= of =repo=:
 
-1. the token option on the command line, if given
+1. the token option on the command line, if given; else a user name and password in the URL, which are used as they are, without any token of the config or the environment (=--username= then needs =--token=)
 2. the =token= or =token_file= of the remote host's own entry under =forges.<name>.hosts=
 3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo hosts) or =GITEA_TOKEN= (Gitea hosts only), only if the remote host is that forge's =default_host= (or its =ssh_host=)
 4. none, with a note if the variable is set
@@ -672,7 +672,7 @@ gitctl mirror add --url <url> --branches master --branches 'fix/*'
 Forge support differs:
 
 - *Forgejo* -- native; sent as the mirror's =branch_filter=
-- *GitLab* -- translated to =mirror_branch_regex=, since GitLab matches branch names by regex; =master,fix/*= becomes =^(master|fix/.*)$= (Premium/Ultimate only)
+- *GitLab* -- translated to =mirror_branch_regex=, since GitLab matches branch names by regex; =master,fix/*= becomes =^(master|fix/.*)$= (Premium/Ultimate only). Without Premium GitLab ignores it and mirrors every branch: gitctl then says that the mirror was added without the filter, and exits with status 1
 - *Gitea* -- not supported by its API; a warning is printed and the filter is ignored
 - *GitHub* -- no push mirror API at all
 
@@ -707,7 +707,7 @@ gitctl --dry-run mirror add --url <url> --branches master
 | =--url URL= (=-u=)        | Payload URL (required)                                 |
 | =--events LIST= (=-e=)    | Comma-separated events; default =push=                 |
 | =--secret TEXT= (=-s=)    | Signing secret (GitLab: the hook's secret token)       |
-| =--content-type TYPE=   | =json= (default) or =form=; not used on GitLab         |
+| =--content-type TYPE=   | =json= (default) or =form=; only =json= on GitLab      |
 
 The hook is created active.  =--events push,pull_request= is sent as the array =["push","pull_request"]= on GitHub, Forgejo and Gitea.  GitLab has a flag per event instead; these names are accepted and anything else is refused:
 

@@ -174,7 +174,7 @@ find_labels(
 /*
  * look_up_labels:
  * @app: the #GctlApp instance
- * @forge: the module of Forgejo or Gitea
+ * @forge: the module of Forgejo, Gitea or GitLab
  * @context: the repository
  * @label: label names, separated by commas, or a single one
  * @is_list: whether a comma in @label separates names
@@ -195,9 +195,10 @@ look_up_labels(
 	gboolean           is_list,
 	GError           **error
 ){
-	static const gchar *const lists[] = {
+	const gchar *lists[] = {
 		"/repos/{owner}/{repo}/labels", "/orgs/{owner}/labels"
 	};
+	const gchar *size_name;
 	g_auto(GStrv) names = NULL;
 	g_autofree gint64 *ids = NULL;
 	g_autoptr(GString) found = NULL;
@@ -206,6 +207,12 @@ look_up_labels(
 	guint which;
 	guint page;
 	guint i;
+
+	size_name = "limit";
+	if (gctl_forge_get_forge_type(forge) == GCTL_FORGE_TYPE_GITLAB) {
+		lists[0] = "/projects/{project}/labels";
+		size_name = "per_page";
+	}
 
 	names = g_strsplit(label, is_list ? "," : "\n", -1);
 	n_names = 0;
@@ -233,8 +240,8 @@ look_up_labels(
 				;
 			if (i == n_names)
 				break;
-			endpoint = g_strdup_printf("%s?limit=%d&page=%u",
-				lists[which], LABEL_PAGE_SIZE, page);
+			endpoint = g_strdup_printf("%s?%s=%d&page=%u",
+				lists[which], size_name, LABEL_PAGE_SIZE, page);
 			/* a user has no labels: that is no error */
 			if (!get_json(app, forge, context, endpoint,
 			              "the labels", &parser,
@@ -564,8 +571,12 @@ gctl_cmd_prepare_params(
 	if (kind == GCTL_RESOURCE_KIND_LABEL && verb == GCTL_VERB_CREATE)
 		prepare_label_color(forge_type, params);
 
+	/* GitLab takes a name too, but "42" is the label with that id first */
+	label = gctl_api_param(params, "number");
 	if (kind == GCTL_RESOURCE_KIND_LABEL && verb == GCTL_VERB_DELETE &&
-	    uses_gitea_api(forge_type)) {
+	    (uses_gitea_api(forge_type) ||
+	     (forge_type == GCTL_FORGE_TYPE_GITLAB && label != NULL &&
+	      label[strspn(label, "0123456789")] == '\0'))) {
 		ids = look_up_labels(app, forge, context,
 			gctl_api_param(params, "number"), FALSE, error);
 		if (ids == NULL)
@@ -585,6 +596,22 @@ gctl_cmd_prepare_params(
 		put(params, "label_ids", ids);
 	}
 	assignee = gctl_api_param(params, "assignee");
+	/* this edit goes to the issue of that number, which may be no PR */
+	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT &&
+	    forge_type == GCTL_FORGE_TYPE_GITHUB &&
+	    (label != NULL || assignee != NULL)) {
+		g_autoptr(JsonParser) parser = NULL;
+		g_autofree gchar *number = NULL;
+		g_autofree gchar *endpoint = NULL;
+
+		number = gctl_api_percent_encode(
+			gctl_api_param(params, "number"));
+		endpoint = g_strconcat("/repos/{owner}/{repo}/pulls/", number,
+		                       NULL);
+		if (!get_json(app, forge, context, endpoint,
+		              "the pull request", &parser, error))
+			return FALSE;
+	}
 	if (assignee != NULL && forge_type == GCTL_FORGE_TYPE_GITLAB) {
 		ids = look_up_users(app, forge, context, assignee, error);
 		if (ids == NULL)

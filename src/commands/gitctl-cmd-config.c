@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <yaml.h>
 #include <yaml-glib.h>
@@ -756,6 +757,7 @@ cmd_config_set(
 	GStatBuf info;
 	gsize length;
 	gint mode;
+	gint lock_fd;
 	gint i;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
@@ -820,6 +822,24 @@ cmd_config_set(
 	}
 	shown_path = gctl_arg_for_message(config_path);
 
+	real_path = follow_links(config_path, &error);
+	if (real_path == NULL)
+	{
+		g_printerr("error: could not write '%s': %s\n",
+		           shown_path, error->message);
+		return 1;
+	}
+
+	/*
+	 * Another gitctl may be setting something else: what it writes
+	 * between the read and the write here would be lost.  The file is
+	 * replaced, so the lock is on the directory.  It ends with gitctl.
+	 */
+	config_dir = g_path_get_dirname(real_path);
+	lock_fd = open(config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (lock_fd >= 0)
+		flock(lock_fd, LOCK_EX);
+
 	/* Read it, and refuse what cannot be replaced, such as a pipe */
 	mode = -1;
 	if (g_stat(config_path, &info) == 0)
@@ -849,13 +869,6 @@ cmd_config_set(
 	{
 		contents = g_strdup("# gitctl configuration\n");
 	}
-	real_path = follow_links(config_path, &error);
-	if (real_path == NULL)
-	{
-		g_printerr("error: could not write '%s': %s\n",
-		           shown_path, error->message);
-		return 1;
-	}
 
 	/* Make the new text, and see that nothing else comes out changed */
 	quoted = quote_value(value);
@@ -876,7 +889,6 @@ cmd_config_set(
 		return 0;
 	}
 
-	config_dir = g_path_get_dirname(real_path);
 	if (g_mkdir_with_parents(config_dir, 0755) != 0)
 	{
 		g_printerr("error: could not create config directory '%s'\n",

@@ -878,6 +878,37 @@ sorted_extra_keys(GctlResource *resource)
 }
 
 /*
+ * escape_c1:
+ * @json: (transfer full): a JSON text
+ *
+ * json-glib escapes the control characters up to U+001F, but a terminal
+ * obeys those from U+0080 to U+009F too.  They are only in strings.
+ *
+ * Returns: (transfer full): the same data without them
+ */
+static gchar *
+escape_c1(gchar *json)
+{
+	GString *out;
+	const gchar *p;
+
+	out = g_string_sized_new(strlen(json));
+	for (p = json; *p != '\0'; p++) {
+		/* in UTF-8 they are C2 80 to C2 9F */
+		if ((guchar)p[0] == 0xc2 && (guchar)p[1] >= 0x80 &&
+		    (guchar)p[1] < 0xa0) {
+			p++;
+			g_string_append_printf(out, "\\u%04x",
+				(guint)(guchar)*p);
+		} else {
+			g_string_append_c(out, *p);
+		}
+	}
+	g_free(json);
+	return g_string_free(out, FALSE);
+}
+
+/*
  * format_as_json:
  * @resources: array of #GctlResource pointers
  *
@@ -995,7 +1026,7 @@ format_as_json(GPtrArray *resources)
 
 	json_str = json_generator_to_data(gen, NULL);
 
-	return json_str;
+	return escape_c1(json_str);
 }
 
 /* ── YAML formatting ──────────────────────────────────────────────── */

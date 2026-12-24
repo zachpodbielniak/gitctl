@@ -1029,10 +1029,12 @@ gctl_cmd_prepare_mirror_destination(
 	const gchar *forge_name;
 	gboolean want_private;
 	gboolean names_owner;
+	gboolean is_new;
 
 	forge_type = gctl_forge_get_forge_type(forge);
 	forge_name = gctl_forge_type_to_string(forge_type);
-	want_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+	want_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE ||
+		visibility == GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW;
 
 	/* another server's repository of that name is not to be touched */
 	if (!gctl_cmd_host_has_address(
@@ -1071,7 +1073,7 @@ gctl_cmd_prepare_mirror_destination(
 	if (want_private)
 		g_hash_table_insert(params, g_strdup("private"),
 			g_strdup("true"));
-	else if (visibility != GCTL_DEST_VISIBILITY_ANY)
+	else
 		g_hash_table_insert(params, g_strdup("public"),
 			g_strdup("true"));
 
@@ -1105,10 +1107,28 @@ gctl_cmd_prepare_mirror_destination(
 		return FALSE;
 	}
 
-	if (visibility == GCTL_DEST_VISIBILITY_ANY)
-		return TRUE;
-
 	/* only a 201 says that the repository was not there before */
+	is_new = gctl_app_get_dry_run(app) || (answer.status == 201 &&
+		!names_other_repo(gctl_command_result_get_stdout(result),
+		                  context));
+	if (visibility == GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW && !is_new) {
+		GctlRepoVisibility found;
+
+		/* to make it private could cost it its stars and forks */
+		found = gctl_cmd_get_repo_visibility(
+			app, forge, context, &reason);
+		if (found == GCTL_REPO_VISIBILITY_PRIVATE)
+			return TRUE;
+		if (reason == NULL)
+			reason = g_strdup_printf("the forge says that it is %s",
+				visibility_name(found));
+		g_printerr("error: %s/%s on %s is not confirmed private: %s. "
+		           "The source is not known to be public, so no "
+		           "mirror to it was added. --private changes the "
+		           "repository to private first, --public mirrors to "
+		           "a public one\n", owner, repo, host, reason);
+		return FALSE;
+	}
 	if (visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW) {
 		if (answer.status != 201)
 			return TRUE;
@@ -1319,6 +1339,21 @@ say_token_used(
 }
 
 gboolean
+gctl_cmd_url_has_password(const gchar *url)
+{
+	const gchar *start;
+	const gchar *at;
+
+	/* git uses no password over SSH */
+	start = strstr(url, "://");
+	if (start == NULL || g_ascii_strncasecmp(url, "http", 4) != 0)
+		return FALSE;
+	start += strlen("://");
+	at = g_strrstr_len(start, (gssize)strcspn(start, "/?#"), "@");
+	return at != NULL && memchr(start, ':', (gsize)(at - start)) != NULL;
+}
+
+gboolean
 gctl_cmd_check_mirror_password(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
@@ -1330,7 +1365,8 @@ gctl_cmd_check_mirror_password(
 	g_autofree gchar *token = NULL;
 	const gchar *env_name;
 
-	if (choose_host_token(app, forge_type, host, &token, &env_name,
+	if (gctl_cmd_url_has_password(url) ||
+	    choose_host_token(app, forge_type, host, &token, &env_name,
 	                      &error))
 		return TRUE;
 
@@ -1359,6 +1395,9 @@ gctl_cmd_choose_mirror_password(
 	const gchar *env_name;
 
 	*out_token = NULL;
+	/* a login in the URL may be a limited one, given on purpose */
+	if (gctl_cmd_url_has_password(url))
+		return TRUE;
 	choose_host_token(app, forge_type, host, &token, &env_name, &error);
 	/* there is no token, and nothing to say about it */
 	if (token == NULL && env_name == NULL && error == NULL)
@@ -1450,6 +1489,10 @@ gctl_cmd_build_push_mirror_body(
 	g_autofree gchar *full_url = NULL;
 	gchar *json_str;
 
+	/* a user name alone would take the place of the URL's whole login */
+	if (token == NULL && gctl_cmd_url_has_password(url))
+		username = NULL;
+
 	builder = json_builder_new();
 
 	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
@@ -1533,6 +1576,39 @@ gctl_cmd_build_push_mirror_body(
 
 	json_str = json_generator_to_data(gen, NULL);
 	return json_str;
+}
+
+gboolean
+gctl_cmd_check_mirror_branches(
+	GctlForgeType            forge_type,
+	GHashTable              *params,
+	const GctlCommandResult *result
+){
+	g_autoptr(JsonParser) parser = NULL;
+	const gchar *body;
+	const gchar *text;
+	JsonNode *root;
+
+	body = gctl_api_param(params, "body");
+	text = gctl_command_result_get_stdout(result);
+	if (forge_type != GCTL_FORGE_TYPE_GITLAB || body == NULL ||
+	    strstr(body, "\"mirror_branch_regex\"") == NULL ||
+	    text == NULL || text[0] == '\0')
+		return TRUE;
+
+	parser = json_parser_new();
+	root = json_parser_load_from_data(parser, text, -1, NULL)
+		? json_parser_get_root(parser) : NULL;
+	if (root != NULL && JSON_NODE_HOLDS_OBJECT(root) &&
+	    json_text(json_node_get_object(root),
+	              "mirror_branch_regex") != NULL)
+		return TRUE;
+
+	g_printerr("error: the mirror WAS added, but GitLab did not confirm "
+	           "the branches, so it may push every branch. The filter "
+	           "needs GitLab Premium. 'mirror list' shows the mirror, and "
+	           "'mirror remove' removes it\n");
+	return FALSE;
 }
 
 gboolean
@@ -2229,6 +2305,11 @@ gctl_cmd_execute_verb(
 	} else {
 		if (verb != GCTL_VERB_DIFF && verb != GCTL_VERB_LOG &&
 		    !gctl_cmd_check_change_answer(result))
+			return 1;
+		if (kind == GCTL_RESOURCE_KIND_MIRROR &&
+		    verb == GCTL_VERB_CREATE &&
+		    !gctl_cmd_check_mirror_branches(
+		        gctl_forge_get_forge_type(forge), params, result))
 			return 1;
 		gctl_output_write_answer(
 			gctl_command_result_get_stdout_bytes(result),

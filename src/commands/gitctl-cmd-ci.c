@@ -203,6 +203,7 @@ compare_jobs(
  * @forge: the forge module
  * @context: the repository
  * @job_id: the id of a job
+ * @end_line: whether to add a line break if the log does not end in one
  *
  * Returns: 0 on success, 1 on error
  */
@@ -211,10 +212,12 @@ print_job_log(
 	GctlApp          *app,
 	GctlForge        *forge,
 	GctlForgeContext *context,
-	const gchar      *job_id
+	const gchar      *job_id,
+	gboolean          end_line
 ){
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
+	const gchar *text;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("number"), g_strdup(job_id));
@@ -224,6 +227,10 @@ print_job_log(
 		return 1;
 	gctl_output_write_answer(gctl_command_result_get_stdout_bytes(result),
 	                         gctl_command_result_get_stdout(result));
+	text = gctl_command_result_get_stdout(result);
+	if (end_line && text != NULL && text[0] != '\0' &&
+	    !g_str_has_suffix(text, "\n"))
+		g_print("\n");
 	return 0;
 }
 
@@ -308,7 +315,8 @@ print_run_logs(
 			g_print("==> %s <==\n", shown);
 		job_id = g_strdup_printf("%" G_GINT64_FORMAT,
 			json_object_get_int_member_with_default(job, "id", 0));
-		if (print_job_log(app, forge, context, job_id) != 0)
+		if (print_job_log(app, forge, context, job_id,
+		                  jobs->len > 1) != 0)
 			status = 1;
 	}
 	return status;
@@ -372,7 +380,7 @@ cmd_ci_log(
 	}
 
 	return job_id != NULL
-		? print_job_log(app, forge, context, job_id)
+		? print_job_log(app, forge, context, job_id, FALSE)
 		: print_run_logs(app, forge, context, argv[1]);
 }
 

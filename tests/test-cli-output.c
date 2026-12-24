@@ -35,6 +35,7 @@ typedef struct {
 	gchar       *repo;		/* the working directory */
 	const gchar *pager;		/* $PAGER */
 	gint         out_fd;		/* stdout of the next run, or -1 */
+	gboolean     merge;		/* stderr goes to out_fd too */
 	gchar       *out;		/* stdout, if out_fd was -1 */
 	gchar       *err;
 	gint         status;
@@ -203,7 +204,9 @@ run_gitctl(Fixture *fx, const gchar *line)
 	if (fx->pager != NULL)
 		env = g_environ_setenv(env, "PAGER", fx->pager, TRUE);
 
-	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_PIPE |
+	launcher = g_subprocess_launcher_new(
+		(fx->merge ? G_SUBPROCESS_FLAGS_STDERR_MERGE
+		           : G_SUBPROCESS_FLAGS_STDERR_PIPE) |
 		(fx->out_fd < 0 ? G_SUBPROCESS_FLAGS_STDOUT_PIPE : 0));
 	g_subprocess_launcher_set_environ(launcher, env);
 	g_subprocess_launcher_set_cwd(launcher, fx->repo);
@@ -383,6 +386,17 @@ test_api_bytes(Fixture *fx, gconstpointer data)
 	g_assert_cmpint(fx->status, ==, 0);
 	g_assert_true(g_file_get_contents(path, &got, &length, NULL));
 	g_assert_cmpmem(got, length, fx->answer, strlen(fx->answer));
+}
+
+/* The same for what a server sends with an error */
+static void
+test_error_terminal(Fixture *fx, gconstpointer data)
+{
+	fx->answer = "\x1b]0;t\a";
+	fx->merge = TRUE;
+	run_on_terminal(fx, "pr get 1");
+	g_assert_null(strchr(fx->out, '\x1b'));
+	g_assert_nonnull(strstr(fx->out, "\\x1b]0;t\\x07"));
 }
 
 /* A terminal gets the colors, and nothing else that it would obey */
@@ -635,6 +649,7 @@ main(
 
 	ADD("answer/bytes", NULL, test_api_bytes);
 	ADD("answer/terminal", NULL, test_api_terminal);
+	ADD("answer/error-terminal", NULL, test_error_terminal);
 
 	ADD("list/empty-csv", NULL, test_empty_list_csv);
 

@@ -100,15 +100,22 @@ gctl_output_write_answer(
 	}
 
 	/* what is between two colors is made safe on its own */
-	copy = g_strndup(data, length);
+	copy = (gchar *)g_malloc(length + 1);
+	memcpy(copy, data, length);
+	copy[length] = '\0';
 	out = g_string_new(NULL);
 	colored = FALSE;
-	for (p = copy; *p != '\0'; ) {
+	for (p = copy; p < copy + length; ) {
 		g_autofree gchar *part = NULL;
 		g_autofree gchar *shown = NULL;
 		const gchar *end;
 		gsize n;
 
+		if (*p == '\0') {
+			g_string_append(out, "\\x00");
+			p++;
+			continue;
+		}
 		n = color_length(p);
 		if (n > 0) {
 			g_string_append_len(out, p, (gssize)n);
@@ -216,6 +223,10 @@ run_pager(const GString *text)
 		g_printerr("warning: cannot start the pager '%s'\n", pager);
 		return FALSE;
 	}
+	if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0)
+		g_printerr("warning: the pager '%s' failed with status %d, so "
+		           "the output may not have been shown\n", pager,
+		           WEXITSTATUS(status));
 
 	return TRUE;
 }

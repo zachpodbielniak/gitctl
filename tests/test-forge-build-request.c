@@ -103,8 +103,13 @@ build_release_create(GctlForgeType type)
 	g_hash_table_insert(params, g_strdup("title"), g_strdup("Title"));
 	g_hash_table_insert(params, g_strdup("notes"),
 		g_strdup("line one\nline two"));
-	g_hash_table_insert(params, g_strdup("draft"), g_strdup("true"));
-	g_hash_table_insert(params, g_strdup("prerelease"), g_strdup("true"));
+	/* GitLab refuses these */
+	if (type != GCTL_FORGE_TYPE_GITLAB) {
+		g_hash_table_insert(params, g_strdup("draft"),
+			g_strdup("true"));
+		g_hash_table_insert(params, g_strdup("prerelease"),
+			g_strdup("true"));
+	}
 
 	ctx = gctl_forge_context_new(type, NULL, "me", "tools",
 		(type == GCTL_FORGE_TYPE_GITHUB) ? "github.com" :

@@ -45,6 +45,21 @@ print_usage(void)
 	gctl_cmd_print_verb_table("commit", commit_verbs, N_COMMIT_VERBS);
 }
 
+/*
+ * note_repo:
+ * @app: the #GctlApp instance
+ *
+ * These verbs ask git, which knows the checkout only.
+ */
+static void
+note_repo(GctlApp *app)
+{
+	if (gctl_context_resolver_get_forced_repo(
+	        gctl_app_get_resolver(app), NULL, NULL))
+		g_printerr("note: the commits are those of the checkout; "
+		           "--repo and GITCTL_REPO have no effect on them\n");
+}
+
 /* ── Reading commits ─────────────────────────────────────────────────── */
 
 /* The lines that git prints for one commit */
@@ -235,6 +250,7 @@ cmd_commit_get(
 		return 1;
 	}
 
+	note_repo(app);
 	if (argc < 2)
 	{
 		g_printerr("error: commit SHA required\n");
@@ -253,7 +269,8 @@ cmd_commit_get(
 
 	{
 		const gchar *git_argv[] = {
-			"git", "show", "--stat", sha, NULL
+			"git", "show", "--no-color", "--stat",
+			"--end-of-options", sha, "--", NULL
 		};
 
 		result = gctl_executor_run(executor, git_argv, &error);

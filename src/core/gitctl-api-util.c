@@ -1801,6 +1801,28 @@ gctl_api_make_request(
 	return request;
 }
 
+/*
+ * is_resource:
+ * @obj: the answer to a request for one thing
+ *
+ * Returns: whether @obj has any of what names a thing on a forge
+ */
+static gboolean
+is_resource(JsonObject *obj)
+{
+	static const gchar * const names[] = {
+		"id", "number", "iid", "name", "title", "tag_name",
+		"remote_name", "sha"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		if (json_object_has_member(obj, names[i]))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /**
  * gctl_api_parse_get:
  * @dialect: JSON dialect
@@ -1845,11 +1867,13 @@ gctl_api_parse_get(
 		return NULL;
 
 	root = json_parser_get_root(parser);
-	if (JSON_NODE_HOLDS_OBJECT(root))
+	if (JSON_NODE_HOLDS_OBJECT(root) &&
+	    is_resource(json_node_get_object(root)))
 		return parse_resource(json_node_get_object(root), kind, dialect);
 
 	if (JSON_NODE_HOLDS_ARRAY(root)) {
 		JsonArray *array;
+		JsonNode *first;
 
 		array = json_node_get_array(root);
 		if (json_array_get_length(array) == 0) {
@@ -1859,12 +1883,16 @@ gctl_api_parse_get(
 			return NULL;
 		}
 
-		return parse_resource(
-			json_array_get_object_element(array, 0), kind, dialect);
+		first = json_array_get_element(array, 0);
+		if (JSON_NODE_HOLDS_OBJECT(first) &&
+		    is_resource(json_node_get_object(first)))
+			return parse_resource(json_node_get_object(first),
+			                      kind, dialect);
 	}
 
 	g_set_error_literal(
 		error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
-		"Expected a JSON object in get output");
+		"the answer does not describe what was asked for, so it may "
+		"not come from the API of the forge");
 	return NULL;
 }

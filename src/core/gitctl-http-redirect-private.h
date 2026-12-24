@@ -86,6 +86,7 @@ typedef struct {
 
 /*
  * GctlHttpPage:
+ * @status: the HTTP status, or 0 if there was no answer
  * @has_links: whether the answer has a Link header, which names the next
  *     page if there is one
  * @has_next: whether it does
@@ -95,6 +96,7 @@ typedef struct {
  * What the last answer says about a list that comes in pages.
  */
 typedef struct {
+	guint    status;
 	gboolean has_links;
 	gboolean has_next;
 	gint64   total;

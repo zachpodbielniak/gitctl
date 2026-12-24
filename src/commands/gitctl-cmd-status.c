@@ -66,12 +66,41 @@ count_open_resources(
 ){
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GPtrArray) resources = NULL;
+	g_autoptr(GError) error = NULL;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("state"), g_strdup("open"));
 
-	resources = gctl_cmd_fetch_list(app, forge, context, kind, params, NULL);
+	resources = gctl_cmd_fetch_list(app, forge, context, kind, params,
+	                                &error);
+	if (resources == NULL)
+		g_printerr("error: could not count the open %ss: %s\n",
+			kind == GCTL_RESOURCE_KIND_PR ? "pull request" : "issue",
+			error != NULL ? error->message : "unknown error");
 	return resources != NULL ? (gint)resources->len : -1;
+}
+
+/*
+ * is_checkout:
+ * @context: the context, whose repository is one from --repo
+ *
+ * Returns: whether that is the repository of the checkout's remote
+ */
+static gboolean
+is_checkout(GctlForgeContext *context)
+{
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	const gchar *url;
+
+	url = gctl_forge_context_get_remote_url(context);
+	return url != NULL &&
+	       gctl_cmd_parse_mirror_url(url, &host, &owner, &repo) &&
+	       g_ascii_strcasecmp(owner,
+	           gctl_forge_context_get_owner(context)) == 0 &&
+	       g_ascii_strcasecmp(repo,
+	           gctl_forge_context_get_repo_name(context)) == 0;
 }
 
 /* ── Output ──────────────────────────────────────────────────────────── */
@@ -474,7 +503,11 @@ gctl_cmd_status(
 		g_print("─────────────────────────────────────\n");
 	}
 
-	commits = gctl_cmd_load_commits(app, RECENT_COMMITS, NULL, NULL);
+	/* git has the commits of the checkout only */
+	if (!gctl_context_resolver_get_forced_repo(resolver, NULL, NULL) ||
+	    is_checkout(context))
+		commits = gctl_cmd_load_commits(app, RECENT_COMMITS, NULL,
+		                                NULL);
 	report.commits = commits;
 
 	/* A dry run has shown its requests and has no data */
@@ -497,5 +530,7 @@ gctl_cmd_status(
 		break;
 	}
 
-	return 0;
+	/* the reason is on stderr */
+	return forge != NULL && report.open_prs >= 0 && report.open_issues >= 0
+		? 0 : 1;
 }

@@ -159,6 +159,11 @@ handle(
 	            g_str_has_prefix(path, "/api/v4/groups/"))) {
 		/* repo list */
 		body = "[]";
+	} else if (g_strcmp0(method, "GET") == 0 &&
+	           (g_str_has_suffix(path, "/tools") ||
+	            g_str_has_suffix(path, "/copy"))) {
+		/* a new repository, and the one it is mirrored to */
+		body = "{\"private\":true,\"visibility\":\"private\"}";
 	} else if (g_str_has_suffix(path, "/api/v1/version")) {
 		body = "{\"version\":\"16.0.6+fake\"}";
 	} else if (g_strcmp0(path,
@@ -1379,7 +1384,9 @@ static const RepoCreateCase repo_create_cases[] = {
 	    NULL },
 	  "POST /api/v1/user/repos\n"
 	  "PATCH /api/v1/repos/me/tools\n"
+	  "GET /api/v1/repos/me/tools\n"
 	  "POST /api/v1/orgs/dst/repos\n"
+	  "GET /api/v1/repos/dst/copy\n"
 	  "POST /api/v1/repos/me/tools/push_mirrors\n", "", 0 },
 	{ "login-only", NULL, NULL,
 	  "{\"id\":1,\"owner\":{\"login\":\"me\"}}",
@@ -1660,18 +1667,23 @@ static const NamespaceCase gitlab_create_cases[] = {
 	  "{\"path_with_namespace\":\"me/tools\"}", GROUP_SUB, NULL,
 	  { "repo", "create", "tools", MIRROR_TO_GROUP, NULL },
 	  "POST /api/v1/projects\n"
+	  "GET /api/v1/projects/me/tools\n"
 	  "GET /api/v1/namespaces/group/sub\n"
 	  "POST /api/v1/projects\n"
+	  "GET /api/v1/projects/group/sub/copy\n"
 	  "POST /api/v1/projects/me/tools/remote_mirrors\n",
 	  { "POST /api/v1/projects {\"name\":\"copy\","
-	    "\"namespace_id\":42,\"path\":\"copy\"}\n", NULL },
+	    "\"namespace_id\":42,\"path\":\"copy\",\"visibility\":\"private\"}\n",
+	    NULL },
 	  { NULL }, 0 },
-	/* only a warning: the repository may exist already */
+	/* only a warning: the repository exists already, and is private */
 	{ "mirror-to-unknown-group", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"me/tools\"}", NULL, NULL,
 	  { "repo", "create", "tools", MIRROR_TO_GROUP, NULL },
 	  "POST /api/v1/projects\n"
+	  "GET /api/v1/projects/me/tools\n"
 	  "GET /api/v1/namespaces/group/sub\n"
+	  "GET /api/v1/projects/group/sub/copy\n"
 	  "POST /api/v1/projects/me/tools/remote_mirrors\n", { NULL },
 	  { "warning: repo creation on gitlab failed: could not look up the "
 	    "GitLab namespace 'group/sub'", NULL }, 0 },
@@ -1796,8 +1808,8 @@ static const NamespaceCase repo_migrate_cases[] = {
 	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/tools\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n", { NULL },
-	  { "warning: push mirror setup failed for " SRC_URL
-	    ": {\"message\":\"refused by the test\"}", NULL }, 0 },
+	  { "error: push mirror setup failed for " SRC_URL
+	    ": {\"message\":\"refused by the test\"}", NULL }, 1 },
 	/* everything the options say is sent (VENTURE #950) */
 	{ "options", NULL, NULL,
 	  "{\"full_name\":\"acme/tools\",\"private\":true}", NULL, NULL,
@@ -2466,7 +2478,9 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "to-second-host", TWO_WITH("api_url: \"@API@\""), GITLAB_ENV,
 	  CREATE_WITH_MIRROR,
 	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/repos/acme/tools\n"
 	  "GET /api/v1/namespaces/dst\n"
+	  "GET /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
 	  { "\"remote_address\":\"" TWO_URL "\"", NULL }, FALSE,
 	  { "note: using no token for two.fake.test: GITLAB_TOKEN",
@@ -2474,7 +2488,9 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "to-own-token", TWO_WITH("api_url: \"@API@\", token: " OWN),
 	  GITLAB_ENV, CREATE_WITH_MIRROR,
 	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/repos/acme/tools\n"
 	  "GET /api/v1/namespaces/dst\n"
+	  "GET /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
 	  { "PRIVATE-TOKEN: " OWN "\n", PASSWORD(OWN), NULL }, FALSE,
 	  { NULL }, 0 },
@@ -2632,7 +2648,9 @@ static const CredentialCase host_record_cases[] = {
 	  ALIAS_ENTRY("api_url: \"@GW@/b/api/v1\", token: " OWN), { NULL },
 	  CREATE_TO_ALIAS("git-ssh"),
 	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/repos/acme/tools\n"
 	  "POST /b/api/v1/orgs/dst/repos\n"
+	  "GET /b/api/v1/repos/dst/copy\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
 	  { "Authorization: token " OWN "\n", PASSWORD(OWN), NULL }, FALSE,
 	  { NULL }, 0 },
@@ -2748,7 +2766,9 @@ static const CredentialCase verbose_mirror_cases[] = {
 	  GITLAB_ENV, GIT_REMOTE, { "--verbose", "repo", "create",
 	  "acme/tools", "--mirror-to=" TWO_URL, NULL },
 	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/repos/acme/tools\n"
 	  "GET /api/v1/namespaces/dst\n"
+	  "GET /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
 	  { PASSWORD(OWN), NULL }, FALSE, { MASKED }, 0 },
 	{ "mirror-back", PLAIN_TWO, GITLAB_ENV, GIT_REMOTE,
@@ -5036,11 +5056,15 @@ vis_generated_setup(Fixture *fx, gconstpointer data)
 	vis_setup(fx, &g->c);
 }
 
+#define NOT_CONFIRMED_BY_ASKING \
+	"error: dst/copy on dest.fake.test is not confirmed private: the "
+
 static void
 test_visibility_generated(Fixture *fx, gconstpointer data)
 {
 	const VisGenerated *g = data;
 	const VisForge *forge = &vis_forges[g->c.forge];
+	gboolean is_asked;
 	g_autoptr(GString) want = NULL;
 	g_autofree gchar *change = NULL;
 	g_autofree gchar *reason = NULL;
@@ -5060,8 +5084,10 @@ test_visibility_generated(Fixture *fx, gconstpointer data)
 		                      "PATCH /src/repos/me/tools\n");
 	else if (g->c.source.word != V_NONE)
 		g_string_append(want, "GET /src/repos/lightsite/journeys\n");
-	g_string_append_printf(want, "%s%s%s",
-		forge->create, forge->change, forge->get);
+	/* without --private one that exists is not changed */
+	is_asked = g->command != VIS_CREATE && g->c.source.word != V_NONE;
+	g_string_append_printf(want, "%s%s%s", forge->create,
+		is_asked ? "" : forge->change, forge->get);
 	if (g->word == V_PRIVATE)
 		g_string_append(want, g->command == VIS_CREATE
 			? "POST /src/repos/me/tools/push_mirrors\n"
@@ -5072,7 +5098,7 @@ test_visibility_generated(Fixture *fx, gconstpointer data)
 	change = g_strdup_printf("%.*s\n%s\n",
 		(int)strlen(forge->change) - 1, forge->change,
 		forge->want_private);
-	if (strstr(fx->log->str, change) == NULL)
+	if (!is_asked && strstr(fx->log->str, change) == NULL)
 		g_error("not in the log: %s\n%s", change, fx->log->str);
 
 	if (g->word == V_PRIVATE) {
@@ -5081,6 +5107,10 @@ test_visibility_generated(Fixture *fx, gconstpointer data)
 		return;
 	}
 	g_assert_cmpint(fx->status, ==, 1);
+	if (is_asked) {
+		vis_assert_err(fx, NOT_CONFIRMED_BY_ASKING);
+		return;
+	}
 	vis_assert_err(fx,
 		"error: dst/copy on dest.fake.test is not confirmed private: "
 		"the change to private failed (");
@@ -5203,7 +5233,7 @@ static const VisCase vis_cases[] = {
 	  { NULL }, "error:", 0 },
 	{ "name/source-other", 0, ADD("--url", VIS_URL),
 	  PUBLIC_NAMED("lightsite/old"), P, EXISTS, PUB, PUB,
-	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  SOURCE_GET DEST_CREATE DEST_GET,
 	  { "warning: could not read the visibility of the source (the answer "
 	    "names another repository)", NOT_CONFIRMED, NULL }, NULL, 1 },
 	{ "name/source-same", 0, ADD("--url", VIS_URL),
@@ -5270,12 +5300,12 @@ static const VisCase vis_cases[] = {
 	  { NOT_CONFIRMED, MOVED("307"), NULL }, "/moved", 1 },
 	{ "redirect/source-301", 0, ADD("--url", VIS_URL),
 	  { 301, V_PUBLIC, NULL }, P, EXISTS, PUB, PUB,
-	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  SOURCE_GET DEST_CREATE DEST_GET,
 	  { "warning: could not read the visibility of the source (",
 	    MOVED("301"), NOT_CONFIRMED, NULL }, "/moved", 1 },
 	{ "redirect/source-307", 0, ADD("--url", VIS_URL),
 	  { 307, V_PUBLIC, NULL }, P, EXISTS, PUB, PUB,
-	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  SOURCE_GET DEST_CREATE DEST_GET,
 	  { MOVED("307"), NOT_CONFIRMED, NULL }, "/moved", 1 },
 	{ "redirect/create-307", 0, ADD("--url", VIS_URL),
 	  PUB, P, { 307, V_NONE, NULL }, PUB, P,
@@ -5312,11 +5342,11 @@ static const VisCase vis_cases[] = {
 	/* a source that is not public, or that cannot be read */
 	{ "source-internal", 0, ADD("--url", VIS_URL),
 	  { 200, V_INTERNAL, NULL }, P, EXISTS, FAILS, PUB,
-	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  SOURCE_GET DEST_CREATE DEST_GET,
 	  { NOT_CONFIRMED, NULL }, NULL, 1 },
 	{ "source-unread", 0, ADD("--url", VIS_URL),
 	  NOT_FOUND, P, EXISTS, FAILS, PUB,
-	  SOURCE_GET DEST_CREATE DEST_CHANGE DEST_GET,
+	  SOURCE_GET DEST_CREATE DEST_GET,
 	  { "warning: could not read the visibility of the source (HTTP 404)",
 	    NOT_CONFIRMED, NULL }, NULL, 1 },
 
@@ -5742,7 +5772,8 @@ static const TwoCase two_cases[] = {
 	    "Not done: push mirror to https://dest.fake.test/me/y.git\n",
 	    NULL }, 1 },
 	{ "no-address/create", PLAIN_HOST, { "repo", "create", "me/y",
-	  "--mirror-to", X_URL, NULL }, FALSE, "POST /api/orgs/me/repos\n",
+	  "--mirror-to", X_URL, NULL }, FALSE,
+	  "POST /api/orgs/me/repos\nGET /api/repos/me/y\n",
 	  "", NO_ADDRESS, 1 },
 	{ "no-address/create-public", PLAIN_HOST, { "repo", "create", "me/y",
 	  "--public", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
@@ -5831,7 +5862,8 @@ static const TwoCase two_cases[] = {
 	  OTHER_PORT("@A@"), 1 },
 	{ "port/other-create", ON_B, { "repo", "create", "me/y",
 	  "--mirror-to=http://127.0.0.1:1/me/x.git", NULL }, FALSE,
-	  "POST /api/orgs/me/repos\n", "", OTHER_PORT("1"), 1 },
+	  "POST /api/orgs/me/repos\nGET /api/repos/me/y\n", "",
+	  OTHER_PORT("1"), 1 },
 	{ "port/api-has-none", HOST_ON("127.0.0.1", "https://127.0.0.1/api"),
 	  TWO_ADD("--private", "--url", "https://127.0.0.1:@B@/me/x.git"),
 	  FALSE, "", "", OTHER_PORT("@B@"), 1 },
@@ -6014,7 +6046,7 @@ static const SecretCase secret_cases[] = {
 	  NULL, NULL, NULL, 1 },
 	{ "pr-number", NULL, { NULL }, NULL,
 	  { "pr", "get", HUSH_FULL("number"), NULL }, { "/pulls/", NULL },
-	  "/pulls/" HUSH_SHOWN "\n", NULL, NULL, 0 },
+	  "/pulls/" HUSH_SHOWN "\n", NULL, NULL, 1 },
 	{ "api-url", "forges:\n  forgejo:\n    hosts: [git.fake.test]\n"
 	  "    api_url: \"http://bob:" HUSH "api@@APIHOST@/api/v1\"\n",
 	  { NULL }, NULL, { "api", "GET", "/version", NULL },
@@ -6087,7 +6119,7 @@ static const SecretCase secret_cases[] = {
 	  { "repo", "create", "acme/tools", "--mirror-to", HUSH_FULL("to"),
 	    NULL }, { "POST http://127.0.0.1", NULL },
 	  "could not parse mirror URL 'https://git.fake.test/acme/copy.git'",
-	  NULL, NULL, 0 },
+	  NULL, NULL, 1 },
 	{ "create-mirror-to-user-info", NULL, { NULL }, NULL,
 	  { "repo", "create", "acme/tools", "--mirror-to", HUSH_URL("to"),
 	    "--token-forgejo=" HUSH "to-token", NULL },
@@ -6351,7 +6383,7 @@ static const SecretCase secret_cases[] = {
 	{ "why-mirror-to-any", NULL, { NULL }, NULL,
 	  { "repo", "create", "acme/tools", "--mirror-to",
 	    "https://x.test/a", NULL }, { NULL },
-	  "none of []@:?# in the owner or name\n", NULL, NULL, 0 },
+	  "none of []@:?# in the owner or name\n", NULL, NULL, 1 },
 	{ "why-migrate", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://x.test/a", "--to=forgejo", NULL },
 	  { NULL }, "could not parse source URL 'https://x.test/a': give it "
@@ -6388,17 +6420,17 @@ static const SecretCase secret_cases[] = {
 	{ "slash-create-mirror-to-any", NULL, { NULL }, NULL,
 	  { "repo", "create", "acme/tools", "--mirror-to",
 	    "http:/bob:" HUSH "pw@h.test/a", NULL }, { NULL },
-	  "could not parse mirror URL 'h.test/a'", NULL, NULL, 0 },
+	  "could not parse mirror URL 'h.test/a'", NULL, NULL, 1 },
 	{ "slash-migrate", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "http:/bob:" HUSH "pw@h.test/a",
 	    "--to=forgejo", NULL }, { NULL },
 	  "could not parse source URL 'h.test/a'", NULL, NULL, 1 },
 	{ "slash-pr-number", NULL, { NULL }, NULL,
 	  { "pr", "get", "http:/bob:" HUSH "pw@h.test/a", NULL },
-	  { "/pulls/", NULL }, "/pulls/h.test/a\n", NULL, NULL, 0 },
+	  { "/pulls/", NULL }, "/pulls/h.test/a\n", NULL, NULL, 1 },
 	{ "slash-pr-number-ssh", NULL, { NULL }, NULL,
 	  { "pr", "get", "ssh:/bob:" HUSH "pw@h.test/a", NULL },
-	  { "/pulls/", NULL }, "/pulls/h.test/a\n", NULL, NULL, 0 },
+	  { "/pulls/", NULL }, "/pulls/h.test/a\n", NULL, NULL, 1 },
 	{ "slash-pr-checkout", NULL, { NULL }, NULL,
 	  { "pr", "checkout", "http:/bob:" HUSH "pw@h.test/a", NULL },
 	  { NULL }, NULL, NULL, NULL, 1 },
@@ -6409,7 +6441,7 @@ static const SecretCase secret_cases[] = {
 	  0 },
 	{ "slash-remote", NULL, { NULL }, "http:/bob:" HUSH "pw@h.test/a",
 	  { "--forge=forgejo", "status", NULL }, { NULL }, NULL, NULL, NULL,
-	  0 },
+	  1 },
 
 	/* git's command line, and its answer */
 	{ "pr-checkout", NULL, { NULL },
@@ -8401,15 +8433,16 @@ typedef struct {
 } StatusCase;
 
 static const StatusCase status_cases[] = {
-	{ "plain", { "status", NULL }, 0, TRUE, "Host:       git.fake.test", NULL },
+	{ "plain", { "status", NULL }, 1, TRUE, "Host:       git.fake.test",
+	  "could not count the open pull requests: " },
 	{ "dry-run", { "status", "--dry-run", NULL }, 0, FALSE,
 	  "Open PRs:   (dry run)", "[dry-run] GET http://127.0.0.1:" },
 	{ "dry-run-before", { "--dry-run", "status", NULL }, 0, FALSE,
 	  "Open Issues: (dry run)", "[dry-run] GET http://127.0.0.1:" },
 	{ "forge", { "status", "--dry-run", "--forge", "github", NULL }, 0,
 	  FALSE, "Host:       github.com", "https://api.github.com/" },
-	{ "repo", { "status", "-R", "other/thing", NULL }, 0, TRUE,
-	  "Repository: other/thing", NULL },
+	{ "repo", { "status", "-R", "other/thing", NULL }, 1, TRUE,
+	  "(unable to retrieve recent commits)", NULL },
 	{ "config", { "status", "--config", "/nonexistent/x.yaml", NULL }, 1,
 	  FALSE, NULL, "error: --config: failed to load config" },
 	{ "unknown-option", { "status", "--nope", NULL }, 1, FALSE, NULL,
@@ -9033,7 +9066,7 @@ static const HuntCase hunt_cases[] = {
 	  "push mirrors not supported on github" },
 	{ .name = "create/gitea-branches", GT_, { "-n", "repo", "create", "r",
 	  "--mirror-to", MURL, "--mirror-branches", "main", NULL }, NO_REPLY,
-	  NULL, 0, NULL, "--mirror-branches will be ignored" },
+	  NULL, 1, NULL, "--mirror-branches will be ignored" },
 	{ .name = "create/branch-refused", FJ_, { "repo", "create", "r",
 	  "--default-branch", "trunk", NULL },
 	  { "POST *", "201 {\"full_name\":\"o/r\"}", "PATCH *",
@@ -9174,7 +9207,7 @@ static const HuntCase hunt_cases[] = {
 	  "GET /repos/o/r/labels?limit=50&page=1\n"
 	  "PATCH /repos/o/r/pulls/5 {\"assignees\":[\"me\"],\"labels\":[7]}\n", 0 },
 	{ .name = "edit/pr-gh", GH_, { "pr", "edit", "5", "-l", "bug", NULL },
-	  NO_REPLY,
+	  NO_REPLY, "GET /repos/o/r/pulls/5\n"
 	  "PATCH /repos/o/r/issues/5 {\"labels\":[\"bug\"]}\n", 0 },
 	{ .name = "edit/pr-gh-title", GH_, { "pr", "edit", "5", "-t", "T", NULL },
 	  NO_REPLY,
@@ -9278,7 +9311,8 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "list/status-sign-in", FJ_, { "-o", "json", "status", NULL },
 	  { "GET *", "<html>" },
 	  "GET /repos/o/r/pulls?state=open&limit=50\n"
-	  "GET /repos/o/r/issues?type=issues&state=open&limit=50\n", 0, "\"open_prs\" : null", NULL },
+	  "GET /repos/o/r/issues?type=issues&state=open&limit=50\n", 1, "\"open_prs\" : null",
+	  "could not count the open issues" },
 	{ .name = "list/ci-running-gh", GH_, { "ci", "list", "-s", "running", NULL },
 	  { "GET *", "{\"total_count\":0,\"workflow_runs\":[]}" },
 	  "GET /repos/o/r/actions/runs?status=in_progress&per_page=20\n", 0, NULL, NULL },
@@ -9433,6 +9467,76 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "answer/empty-error", FJ_, { "issue", "close", "5", NULL },
 	  { "PATCH *", "502 " },
 	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 1, NULL, "error: HTTP 502 Bad Gateway" },
+	/* review of #1004 to #1012 */
+	{ .name = "review/url-login", GL_, { "mirror", "add", "--url",
+	  "https://bot:LIMITED@github.com/x/y.git", "--no-create-repo", NULL },
+	  NO_REPLY, "POST /projects/o%2Fr/remote_mirrors {\"url\":"
+	  "\"https://bot:LIMITED@github.com/x/y.git\",\"enabled\":true}\n",
+	  0, NULL, NULL, NULL, { "GITHUB_TOKEN=whole-account", NULL } },
+	{ .name = "review/url-login-fj", FJ_, { "mirror", "add", "--url",
+	  "https://bot:LIMITED@github.com/x/y.git", "--no-create-repo", NULL },
+	  NO_REPLY, "POST /repos/o/r/push_mirrors {\"remote_address\":"
+	  "\"https://bot:LIMITED@github.com/x/y.git\",\"interval\":"
+	  "\"8h0m0s\",\"sync_on_commit\":false}\n",
+	  0, NULL, NULL, NULL, { "GITHUB_TOKEN=whole-account", NULL } },
+	{ .name = "review/url-login-username", FJ_, { "mirror", "add", "--url",
+	  "https://bot:LIMITED@github.com/x/y.git", "--no-create-repo",
+	  "--username", "me", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "--username would replace the login" },
+	{ .name = "review/draft-gitlab", GL_, { "release", "create", "v2",
+	  "--draft", NULL }, NO_REPLY, NULL, 1, NULL, "no draft" },
+	{ .name = "review/two-tags", FJ_, { "release", "create", "v1", "--tag",
+	  "v2", NULL }, NO_REPLY, NULL, 1, NULL, "name two tags" },
+	{ .name = "review/hook-form", GL_, { "webhook", "create", "--url",
+	  "https://x.test/", "--content-type", "form", NULL }, NO_REPLY, NULL,
+	  1, NULL, "as JSON only" },
+	{ .name = "review/edit-both", FJ_, { "repo", "edit", "--archive",
+	  "--unarchive", NULL }, NO_REPLY, NULL, 1, NULL, "exclude each other" },
+	{ .name = "review/pr-is-issue", GH_, { "pr", "edit", "5", "--label",
+	  "bug", NULL }, { "*pulls/5", "404 {}" },
+	  "GET /repos/o/r/pulls/5\n", 1, NULL, "nothing was changed" },
+	{ .name = "review/label-number", GL_, { "label", "delete", "--yes",
+	  "42", NULL }, { "*labels?*",
+	  "[{\"id\":42,\"name\":\"bug\"},{\"id\":7,\"name\":\"42\"}]" },
+	  "GET /projects/o%2Fr/labels?per_page=50&page=1\n"
+	  "DELETE /projects/o%2Fr/labels/7\n", 0 },
+	{ .name = "review/branches-free", GL_, { "mirror", "add", "--url",
+	  "https://other.test/a/b.git", "--no-create-repo", "--branches",
+	  "main", NULL }, { "*remote_mirrors", "{\"id\":3}" },
+	  "POST /projects/o%2Fr/remote_mirrors {\"url\":"
+	  "\"https://other.test/a/b.git\",\"enabled\":true,"
+	  "\"mirror_branch_regex\":\"^(main)$\"}\n", 1,
+	  NULL, "may push every branch" },
+	{ .name = "review/user-list", GL_, { "repo", "list", "ann", NULL },
+	  { "*groups/ann/*", "404 {}", "*users/ann/*", "[]" },
+	  "GET /groups/ann/projects?per_page=30\n"
+	  "GET /users/ann/projects?per_page=30\n", 0 },
+	{ .name = "review/github-owner", GH_, { "repo", "list", "ann", NULL },
+	  { "*users/ann/*", "[]" }, "GET /users/ann/repos?per_page=30\n", 0,
+	  NULL,
+	  "only the public repositories" },
+	{ .name = "review/label-case", GH_, { "-o", "csv", "pr", "list",
+	  "--label", "Bug", NULL }, { "*pulls?*",
+	  "[{\"number\":4,\"title\":\"hit\",\"labels\":[{\"name\":\"bug\"}]}]" },
+	  "GET /repos/o/r/pulls?state=open&per_page=100\n", 0, "hit" },
+	{ .name = "review/other-answer", FJ_, { "pr", "get", "5", NULL },
+	  { "GET *", "{\"message\":\"moved\"}" },
+	  "GET /repos/o/r/pulls/5\n", 1, NULL, "does not describe" },
+	{ .name = "review/array-answer", FJ_, { "pr", "get", "5", NULL },
+	  { "GET *", "[[1]]" },
+	  "GET /repos/o/r/pulls/5\n", 1, NULL, "does not describe" },
+	{ .name = "review/log-no-newline", FJ_, { "ci", "log", "3", NULL },
+	  { "*page=1", "{\"jobs\":[{\"id\":1,\"name\":\"a\"},"
+	    "{\"id\":2,\"name\":\"b\"}]}", "*logs", "x" },
+	  "GET /repos/o/r/actions/runs/3/jobs?limit=50&page=1\n"
+	  "GET /repos/o/r/actions/jobs/1/logs\n"
+	  "GET /repos/o/r/actions/jobs/2/logs\n", 0, "x\n==> b <==" },
+	{ .name = "review/commit-path", FJ_, { "commit", "get", "nosuch*", NULL },
+	  NO_REPLY, NULL, 1, NULL, "error:" },
+	{ .name = "review/empty-env", FJ_, { "issue", "close", "5", NULL },
+	  NO_REPLY, "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0,
+	  NULL, NULL, NULL,
+	  { "GITCTL_FORGE=", "GITCTL_OUTPUT=", "GITCTL_REPO=", NULL } },
 	/* #1012: signals and long runs of git */
 	{ .name = "signal/int", FJ_, { "repo", "create", "new", "--mirror-to",
 	  "https://git.fake.test/a/new.git", NULL }, NO_REPLY,

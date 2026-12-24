@@ -12,6 +12,7 @@
 
 #define GCTL_COMPILATION
 
+#include <fcntl.h>
 #include <glib.h>
 #include <glib-object.h>
 #include <locale.h>
@@ -670,6 +671,14 @@ print_error_text(const gchar *text)
 	const gchar *charset;
 
 	shown = gctl_text_for_message(text, FALSE);
+	/* an error answer of a server can have anything in it */
+	if (isatty(STDERR_FILENO)) {
+		gchar *safe;
+
+		safe = gctl_text_for_terminal(shown, TRUE);
+		g_free(shown);
+		shown = safe;
+	}
 	if (!g_get_console_charset(&charset))
 		converted = convert_for_console(shown, charset);
 	fputs(converted != NULL ? converted : shown, stderr);
@@ -711,6 +720,21 @@ finish_at_exit(void)
 	status = gctl_output_finish(0);
 	if (status != 0)
 		_exit(status);
+}
+
+/*
+ * env_or_null:
+ * @name: an environment variable
+ *
+ * Returns: (transfer full) (nullable): its value; empty is unset
+ */
+static gchar *
+env_or_null(const gchar *name)
+{
+	const gchar *value;
+
+	value = g_getenv(name);
+	return value != NULL && value[0] != '\0' ? g_strdup(value) : NULL;
 }
 
 /*
@@ -773,16 +797,16 @@ run_command_line(
 		early_opts.config_from_env = TRUE;
 	}
 	if (early_opts.forge == NULL)
-		early_opts.forge = g_strdup(g_getenv("GITCTL_FORGE"));
+		early_opts.forge = env_or_null("GITCTL_FORGE");
 	if (early_opts.remote == NULL)
 		early_opts.remote = g_strdup(g_getenv("GITCTL_REMOTE"));
 	/* an empty variable is unset; `--remote ''` gets here too */
 	if (early_opts.remote != NULL && early_opts.remote[0] == '\0')
 		g_clear_pointer(&early_opts.remote, g_free);
 	if (early_opts.output == NULL)
-		early_opts.output = g_strdup(g_getenv("GITCTL_OUTPUT"));
+		early_opts.output = env_or_null("GITCTL_OUTPUT");
 	if (early_opts.repo == NULL) {
-		early_opts.repo = g_strdup(g_getenv("GITCTL_REPO"));
+		early_opts.repo = env_or_null("GITCTL_REPO");
 		early_opts.repo_from_env = TRUE;
 	}
 
@@ -900,6 +924,8 @@ main(
 	int     argc,
 	char  **argv
 ){
+	gint fd;
+
 	/*
 	 * Take the character set from the user's locale before any
 	 * option is parsed.  GOption converts string values from the
@@ -908,6 +934,18 @@ main(
 	 * comment body) fails with "Invalid byte sequence".
 	 */
 	setlocale(LC_ALL, "");
+
+	/*
+	 * The next file or socket must not get the number of a stream that
+	 * is closed, as the output would go there.  Reading only: writing
+	 * to it stays an error.
+	 */
+	do {
+		fd = open("/dev/null", O_RDONLY);
+	} while (fd >= 0 && fd <= STDERR_FILENO);
+	if (fd >= 0)
+		close(fd);
+
 	g_set_printerr_handler(print_error_text);
 	g_set_print_handler(print_output_text);
 
