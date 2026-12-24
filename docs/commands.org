@@ -161,10 +161,10 @@ An answer that is not a list, such as a sign-in page with status 200, is an erro
 * status -- Repository Overview
 =gitctl status= shows the repository, its forge and host, the number of open pull requests and issues, and the last commits. It takes the global options after the word =status= too, such as =--config=, =--forge=, =--repo= and =--dry-run=. Any other option or argument is an error. A dry run sends no request, so it shows no counts.
 
-With =-o json= or =-o yaml= it prints one object, always with the same keys: =forge=, =host=, =repository=, =open_prs=, =open_issues= and =recent_commits=, a list of objects with =sha=, =title=, =author= and =created_at=. A count or a list that could not be read is =null=. =-o csv= prints a header (=FORGE,HOST,REPOSITORY,OPEN_PRS,OPEN_ISSUES=) and one row without the commits; a count that could not be read is empty. If a count could not be read, the reason is on stderr and the exit status is 1. The commits are those of the checkout, so there are none (=null=) if =--repo= names another repository than its remote.
+With =-o json= or =-o yaml= it prints one object, always with the same keys: =forge=, =host=, =repository=, =open_prs=, =open_issues= and =recent_commits=, a list of objects with =sha=, =title=, =author= and =created_at=. A count or a list that could not be read is =null=. =-o csv= prints a header (=FORGE,HOST,REPOSITORY,OPEN_PRS,OPEN_ISSUES=) and one row without the commits; a count that could not be read is empty. If a count could not be read, the reason is on stderr and the exit status is 1. The commits are those of the checkout, so there are none (=null=) if =--repo= or =--forge= names another repository than its remote; one of the same name on another server is another repository.
 
 * commit -- Local History
-=commit list= and =commit get= ask the local git, not the forge. =--repo= has no effect on them, and a note says so. The argument of =commit get= is a commit, never a file.
+=commit list= and =commit get= ask the local git, not the forge. =--repo= has no effect on them, and a note says so. =--limit= has to be 1 or more. The argument of =commit get= is a commit, never a file.
 
 #+begin_src bash
 gitctl commit list                               # the last 20 commits of HEAD
@@ -248,7 +248,7 @@ gitctl -R other/thing pr checkout 42        # PR #42 of another repository
 #+end_src
 
 ** Checkout
-=checkout= fetches the pull request into the local branch =pr-N= (=mr-N= on GitLab) and checks it out. It fetches from the configured remote (=--remote=, default =origin=). When =--repo= (or =GITCTL_REPO=) names a repository other than that remote's, it fetches from that repository's URL, built as for =repo clone= (see Clone URL below).
+=checkout= fetches the pull request into the local branch =pr-N= (=mr-N= on GitLab) and checks it out. It fetches from the configured remote (=--remote=, default =origin=). When =--repo= (or =GITCTL_REPO=) names a repository other than that remote's, or =--forge= means another server than the remote's, it fetches from that repository's URL, built as for =repo clone= (see Clone URL below).
 
 An existing =pr-N= is never overwritten. Git moves it forward when the pull request only adds commits to it, and otherwise refuses with exit status 1: when the branch has other commits, or when it is checked out. The branch name does not say which repository it came from, so delete or rename =pr-N= before checking out the same number of another repository.
 
@@ -276,9 +276,12 @@ An existing =pr-N= is never overwritten. Git moves it forward when the pull requ
 =--title= is required. =edit= takes the same options, each of which replaces what is set; an empty value removes all labels or assignees.
 
 ** Labels and assignees
-They are given by name. Forgejo and Gitea take labels by id, so gitctl reads the labels of the repository first, and those of its organization if one is missing; GitLab takes assignees by id, so gitctl looks up each user. A name that does not exist is an error and nothing is changed. With =--dry-run= the ids are not known: =LABEL_ID= and =USER_ID= stand for them.
+They are given by name, and gitctl reads the labels of the repository before it sends anything, because GitHub and GitLab would make a new label of a name with a typing error; create one with =label create=. On Forgejo and Gitea, which take labels by id, it also reads those of the organization if one is missing. Only GitHub takes a name in any case. GitLab takes assignees by id, so gitctl looks up each user. A name that does not exist is an error and nothing is changed. With =--dry-run= the ids are not known: =LABEL_ID= and =USER_ID= stand for them.
 
 On Forgejo and Gitea =issue edit --label= is a request of its own after the one for the other options. If only that one fails, a note says that the issue was changed but not its labels, and the exit status is 1.
+
+** Numbers of issues and pull requests
+On GitHub, Forgejo and Gitea issues and pull requests share their numbers, and the forge would do to a pull request what is meant for an issue. =issue edit=, =issue close=, =issue reopen=, =issue comment= and =pr comment= therefore ask first what the number is, one request more. If it is the other kind, nothing is changed, and the error names the right command. If the forge does not say, gitctl goes on. GitLab counts the two apart.
 
 ** List Options
 | Option            | Description                                     |
@@ -530,16 +533,16 @@ gitctl release delete v0.9.0 --yes          # Delete a release
 
 The ID in the list is the one that =ci get=, =ci log= and =ci browse= take. It is not the number that the page of the run shows, which is =run_number= in the =extra= map. STATUS is how the run ended (=success=, =failure=, ...), or what it is doing while it has not.
 
-=gitctl ci log ID= prints the log of each job of the run, one after the other, with a line ===> NAME <==== before each if there is more than one. A job without a log, because it was skipped or has not begun, is named in a note. If the log of a job cannot be read, the others are printed and the exit status is 1. =gitctl ci log --job JOB_ID= prints that of one job. Forgejo and Gitea have this only in recent versions; an older one answers 404.
+=gitctl ci log ID= prints the log of each job of the run, one after the other, with a line ===> NAME <==== before each if there is more than one. A job without a log, because it was skipped, has not begun or was cancelled before it began, is named in a note. If the log of a job cannot be read, the others are printed and the exit status is 1. =gitctl ci log --job JOB_ID= prints that of one job. Forgejo and Gitea have this only in recent versions; an older one answers 404.
 
 =gitctl ci browse ID= asks the forge for the page of the run and opens it; without an ID it opens the list of runs.
 
 * label -- Labels
 =gitctl label list=, =label create --name NAME [--color HEX] [--description TEXT]= and =label delete NAME --yes= work on the labels of the repository.
 
-The color is given with or without a =#=; gitctl sends it as the forge wants it. Without =--color= GitHub picks one, and the other forges, which insist on a color, get the same grey (=#ededed=).
+The color is given with or without a =#=; gitctl sends it as the forge wants it. The short form =f00= is =ff0000=. Without =--color= GitHub picks one, and the other forges, which insist on a color, get the same grey (=#ededed=).
 
-=label delete= takes the name, also if it is a number. Forgejo and Gitea delete by id, so gitctl looks the name up in the labels of the repository first. A name that is not there is an error, and nothing is deleted.
+=label delete= takes the name, also if it is a number. Forgejo and Gitea delete by id, so gitctl looks the name up in the labels of the repository first. It does so on GitLab too if the name begins with a digit, because GitLab would take =3d printing= for the label with the id 3. A name that is not there is an error, and nothing is deleted.
 
 * notification -- Notifications
 =gitctl notification list= shows the notifications of your account (on GitLab the to-do items). =gitctl notification read ID= marks that one as read. *Without an ID =notification read= marks all of them.*
