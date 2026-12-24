@@ -1190,6 +1190,8 @@ typedef enum {
  * @owner: its owner or nested namespace
  * @repo: its repository name
  * @visibility: what the repository has to be
+ * @must_be_new: whether the source is still empty, so that a mirror to a
+ *     repository that was there before would delete what it has
  *
  * Creates the destination of a push mirror and sees to its visibility.
  * If the config does not say that the API it names for @host is that of
@@ -1208,7 +1210,8 @@ gctl_cmd_prepare_mirror_destination(
 	const gchar        *host,
 	const gchar        *owner,
 	const gchar        *repo,
-	GctlDestVisibility  visibility
+	GctlDestVisibility  visibility,
+	gboolean            must_be_new
 );
 
 /**
@@ -1368,6 +1371,27 @@ gctl_cmd_choose_mirror_password(
 	const gchar    *url,
 	const gchar    *instead,
 	gchar         **out_token
+);
+
+/*
+ * gctl_cmd_note_api_token:
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: a host that no credential was found for
+ * @option: how else the user can give one, after "or "
+ *
+ * The token under forges.NAME is for gitctl's own requests, and no other
+ * server gets it.  Says so if there is one for @host, since a mirror or a
+ * migration without a credential would fail later and elsewhere.
+ *
+ * Returns: whether there is such a token
+ */
+gboolean
+gctl_cmd_note_api_token(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *option
 );
 
 /**

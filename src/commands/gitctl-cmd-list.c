@@ -559,7 +559,7 @@ compare_repos(
  * @error: return location for a #GError
  *
  * Returns: (transfer none) (nullable): the list; %NULL with @error set, or
- *     without it in a dry run and for an empty answer
+ *     without it in a dry run and for a 204 or a null
  */
 static JsonArray *
 read_page(
@@ -588,9 +588,16 @@ read_page(
 	}
 
 	text = gctl_command_result_get_stdout(result);
-	if (gctl_app_get_dry_run(app) || text == NULL ||
-	    text[strspn(text, " \t\r\n")] == '\0')
+	if (gctl_app_get_dry_run(app) ||
+	    page->status == 204)
 		return NULL;
+	/* an empty list is "[]"; no answer at all is not the end of one */
+	if (text == NULL || text[strspn(text, " \t\r\n")] == '\0') {
+		g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
+			"the answer is empty and not a list, so the list is "
+			"not complete");
+		return NULL;
+	}
 
 	/* a sign-in page with 200 is no empty list */
 	parser = json_parser_new();

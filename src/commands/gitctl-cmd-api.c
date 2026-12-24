@@ -63,7 +63,8 @@ is_valid_method(const gchar *method)
  *
  * Refuses an endpoint that would be sent as another one: a placeholder
  * without a value is an empty part of the path, and a '#' ends the path
- * (VENTURE #1004).
+ * (VENTURE #1004).  A whole URL would be appended to that of the API, and
+ * a '%' that encodes nothing makes no URL at all.
  *
  * Returns: %FALSE after an error message
  */
@@ -75,6 +76,7 @@ api_check_endpoint(
 	static const gchar * const never[] = {
 		"{number}", "{tag}", "{mirror_id}"
 	};
+	const gchar *percent;
 	gsize i;
 
 	if (strchr(endpoint, '#') != NULL)
@@ -82,6 +84,28 @@ api_check_endpoint(
 		g_printerr("error: a '#' ends the path of a URL, so the rest "
 		           "of the endpoint would not be sent; write it as "
 		           "%%23\n");
+		return FALSE;
+	}
+
+	if (g_ascii_strncasecmp(endpoint, "http://", 7) == 0 ||
+	    g_ascii_strncasecmp(endpoint, "https://", 8) == 0)
+	{
+		g_printerr("error: the endpoint is a path of the API and not a "
+		           "whole URL; give what follows the address of the "
+		           "API, such as /user\n");
+		return FALSE;
+	}
+
+	for (percent = strchr(endpoint, '%'); percent != NULL;
+	     percent = strchr(percent + 1, '%'))
+	{
+		if (g_ascii_isxdigit(percent[1]) &&
+		    g_ascii_isxdigit(percent[2]) &&
+		    strncmp(percent, "%00", 3) != 0)
+			continue;
+		g_printerr("error: a '%%' in the endpoint has to begin an "
+		           "encoded character other than %%00; write a "
+		           "literal one as %%25\n");
 		return FALSE;
 	}
 

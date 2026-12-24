@@ -181,7 +181,7 @@ prepare_destination(
 	}
 
 	return gctl_cmd_prepare_mirror_destination(
-		app, forge, url, host, owner, repo, visibility);
+		app, forge, url, host, owner, repo, visibility, FALSE);
 }
 
 /**

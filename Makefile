@@ -140,7 +140,7 @@ modules: lib $(OUTDIR)/modules
 				OUTDIR=$(abspath $(OUTDIR)/modules) \
 				LIBDIR=$(abspath $(OUTDIR)) \
 				CFLAGS='$(MODULE_CFLAGS)' \
-				LDFLAGS='$(MODULE_LDFLAGS)'; \
+				LDFLAGS='$(MODULE_LDFLAGS)' || exit 1; \
 		fi; \
 	done
 

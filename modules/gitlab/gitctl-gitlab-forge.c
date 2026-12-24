@@ -440,8 +440,9 @@ gitlab_build_body(
 			first = FALSE;
 			g_string_append(out, "\"visibility\":\"private\"");
 		}
-		val = gctl_api_param(params, "public");
-		if (val != NULL && g_strcmp0(val, "true") == 0) {
+		/* private wins, and a second member would replace the first */
+		if (g_strcmp0(val, "true") != 0 && g_strcmp0(
+		        gctl_api_param(params, "public"), "true") == 0) {
 			if (!first) g_string_append_c(out, ',');
 			first = FALSE;
 			g_string_append(out, "\"visibility\":\"public\"");

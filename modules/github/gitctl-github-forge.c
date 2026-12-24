@@ -449,8 +449,14 @@ github_forge_build_request(
 			return req(context, "POST", "/repos/{owner}/{repo}/issues/{number}/comments", params, body);
 		case GCTL_VERB_REVIEW:
 			return req(context, "POST", "/repos/{owner}/{repo}/pulls/{number}/reviews", params, body);
-		case GCTL_VERB_DIFF:
-			return req(context, "GET", "/repos/{owner}/{repo}/pulls/{number}.diff", params, NULL);
+		case GCTL_VERB_DIFF: {
+			GctlHttpRequest *diff;
+
+			/* the API has no .diff address: the media type says it */
+			diff = req(context, "GET", "/repos/{owner}/{repo}/pulls/{number}", params, NULL);
+			gctl_http_request_set_accept(diff, "application/vnd.github.diff");
+			return diff;
+		}
 		default:
 			set_unsupported(error, resource, verb);
 			return NULL;

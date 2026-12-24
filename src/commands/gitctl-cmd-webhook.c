@@ -144,6 +144,18 @@ cmd_webhook_create(
 		return 1;
 	}
 
+	/* a hook for no event would never be called */
+	if (events != NULL && events[strspn(events, ", \t")] == '\0')
+	{
+		g_printerr("error: --events names no event; leave it out for "
+		           "push\n");
+		g_free(url);
+		g_free(events);
+		g_free(secret);
+		g_free(content_type);
+		return 1;
+	}
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("url"), g_strdup(url));
 

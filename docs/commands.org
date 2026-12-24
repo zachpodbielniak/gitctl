@@ -152,7 +152,7 @@ If the output cannot be written, for example because the disk is full, gitctl sa
 The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (default =less -FRSX=), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal. If it fails, there is a warning too.
 
 * Lists
-Every =list= reads as many pages from the forge as it needs. With =--limit N= it stops at N entries; lists without that option (labels, keys, webhooks, mirrors, notifications) and the counts of =gitctl status= are complete. If one page fails, the command fails and prints no list, so a list is never cut without a word.
+Every =list= reads as many pages from the forge as it needs. With =--limit N= it stops at N entries; lists without that option (labels, keys, webhooks, mirrors, notifications) and the counts of =gitctl status= are complete. If one page fails, the command fails and prints no list, so a list is never cut without a word. A page with nothing in it, not even =[]=, is such a failure.
 
 A filter or an order that the forge has is sent to it. What it does not have, gitctl does itself on the pages it reads, before it counts to =--limit=: for example =pr list --author= on GitHub, or =repo list --sort= on Forgejo and Gitea. In a large repository this can take many requests. A list of 1000 pages is given up with an error.
 
@@ -219,7 +219,7 @@ An empty value (=--label ''=) removes them all. An edit without an option is an 
 =--approve=, =--request-changes= and =--comment= exclude each other. All but =--approve= need a =--body=. GitLab is not supported.
 
 ** Diff
-=gitctl pr diff N= prints the unified diff as the forge makes it. GitLab has the request (=raw_diffs=) only in recent versions; an older one answers 404.
+=gitctl pr diff N= prints the unified diff as the forge makes it. GitLab has the request (=raw_diffs=) only in recent versions; an older one answers 404. On GitHub it is the pull request itself, asked for as =application/vnd.github.diff=.
 
 ** List Options
 | Option            | Description                                         |
@@ -322,6 +322,8 @@ gitctl issue comment 42 --body "$(cat review.md)"   # Multi-line comment
 ** Choosing the repository
 =get=, =edit=, =fork=, =clone=, =delete=, =star=, =unstar= and =browse= act on the repository named by their argument, whatever checkout they run in. Where the argument is optional and left out, they act on the =--repo= (=-R=) repository, or else on the current checkout's.
 
+=edit= and =delete= stop with exit status 1 if the forge redirects them, which is how it answers for the old name of a renamed repository: give the present name. So does every other command that deletes something, such as =webhook delete=. Nothing is changed or deleted then.
+
 The argument is split like =--repo=: everything before the last slash is the owner, so nested groups work (=group/sub/repo=). These are refused with exit status 1, before any request is sent:
 
 - a name without a slash, or with an empty, =.= or =..= component;
@@ -370,6 +372,8 @@ Without an owner the repository is created in the authenticated user's account. 
 
 The steps after creation (default branch, visibility, =--mirror-to=, =--clone=) act on the owner and name in the forge's response, on the forge and host the request went to. They never use the current checkout's owner. A clone that fails is an error, and so is a default branch from =--default-branch= that the forge does not set; one from the config is only a warning, because GitHub refuses a branch that does not exist yet. If the response names no owner, or another one than you asked for, gitctl stops with exit status 1; the message says that the repository was created and lists what was not done.
 
+A =--mirror-to= destination has to be a new repository, which gitctl creates. The repository that =create= makes is empty, and a mirror of it would delete the branches and tags of one that has some. If the destination was there already, or could not be created, gitctl adds no mirror to it, changes nothing there, and exits with status 1. Push your code first and then use =mirror add=. The same goes for =repo migrate= to GitHub or GitLab, where the new repository is blank.
+
 =--dry-run= has no response. It shows the owner you gave, else =GITCTL_USER=, else the placeholder =OWNER=.
 
 *GitLab* gets the name as the path too, so =my.site= stays =my.site=; a name that is no path, such as one with a space, is left for GitLab to convert. It takes the group of a new project only as a numeric id, so an owner costs one more request: =GET /namespaces/PATH= first, then =POST /projects= with that =namespace_id=. Nested groups work (=group/sub/tools=). If GitLab does not know the namespace, or its answer has no id, gitctl names the namespace, stops with exit status 1 and creates nothing. For the destination of a =--mirror-to= it is only a warning, because the repository may already exist. With =--dry-run= the id is not known: gitctl shows the lookup, then the create, and says that =NAMESPACE_ID= stands for the id.
@@ -409,7 +413,7 @@ On GitHub and GitLab the new repository gets the forge's default without either 
 The source is not a destination in this sense: =--mirror-back= pushes to it whatever its visibility is.
 
 *** The source's token
-The destination reads a private source with a token that gitctl sends to it. A note says so. It is =--token=, which gitctl also uses for its own requests to the source, or else the token that the config has for the source's host, under the rule for a mirror's password: not for another port, and not for =http= unless the API is =http= too (see "Token" under =mirror=). A user name and password in the source URL are sent as such, and then no token of the config. A source that is known to be public gets none, because the copy is public too: it must have only what everybody can read. With =--include= the forge of a public source may want a token all the same, for its request limits. Give it with =--token=; the copy is then private unless =--public= is given, since a token can also read confidential issues.
+The destination reads a private source with a token that gitctl sends to it. A note says so. It is =--token=, which gitctl also uses for its own requests to the source, or else the token that the config has for the source's host, under the rule for a mirror's password: not for another port, and not for =http= unless the API is =http= too (see "Token" under =mirror=). A user name and password in the source URL are sent as such, and then no token of the config. A source that is known to be public gets none, also with =--public= or =--private=: a public copy must have only what everybody can read. The shared token of a forge (=forges.<forge>.token=) is for gitctl's own requests and is not sent to another server; a note says so if a private source has no other. With =--include= the forge of a public source may want a token all the same, for its request limits. Give it with =--token=; the copy is then private unless =--public= is given, since a token can also read confidential issues.
 
 =--service git= has no issues, pull requests, milestones, labels or releases, so =--include= with one of these needs a host in the config or =--service=. A forge leaves most of them out of a pull mirror.
 
@@ -420,7 +424,7 @@ On Forgejo and Gitea the owner can be an organization or your own account. It mu
 =--mirror-back= signs in to the source with the owner in the source URL and the source host's token; =--mirror-to= uses =--token-github=, =--token-gitlab=, =--token-forgejo= or =--token-gitea=, else the destination host's token. See "Token" under =mirror= for which token that is, and for the URLs (another port, =http=) that get none. A mirror that cannot be set up is an error: the repository stays, the other mirrors are still handled, and the exit status is 1.
 
 *** All repositories of an owner
-=--mass-migrate= takes =https://HOST/OWNER=, on GitLab also a nested group, whose subgroups are not included. The host must be in the config, and a port in the URL must be that of its API. gitctl reads the whole list first and then migrates one repository after the other, under the same name. The visibility is decided for each. One that fails, for example because it exists already, does not stop the others, but the exit status is then 1. With =--mirror-to https://HOST/OWNER= each is mirrored to the repository of its name there.
+=--mass-migrate= takes =https://HOST/OWNER=, on GitLab also a nested group, whose subgroups are not included. The host must be in the config, and a port in the URL must be that of its API. gitctl reads the whole list first and then migrates one repository after the other, under the same name. The visibility is decided for each. One that fails, for example because it exists already, does not stop the others, but the exit status is then 1. With =--mirror-to https://HOST/OWNER= each is mirrored to the repository of its name there. If =GITCTL_USER= has the owner, gitctl asks the forge whose token it has (=GET /user=), since only that account's own list has every private repository.
 
 For your own account (=GITCTL_USER=) the list includes private repositories, if there is a token for the source. GitHub shows only the public ones of any other owner, and a note says so. =--dry-run= shows the request for the list but no repositories, because it sends nothing.
 
@@ -542,7 +546,7 @@ The color is given with or without a =#=; gitctl sends it as the forge wants it.
 =label delete= takes the name, also if it is a number. Forgejo and Gitea delete by id, so gitctl looks the name up in the labels of the repository first. A name that is not there is an error, and nothing is deleted.
 
 * notification -- Notifications
-=gitctl notification list= shows the notifications of your account (on GitLab the to-do items). =gitctl notification read ID= marks that one as read. *Without an ID =notification read= marks all of them.*
+=gitctl notification list= shows the notifications of your account (on GitLab the to-do items). =gitctl notification read ID= marks that one as read. *Without an ID =notification read= marks all of them.* Only unread ones are listed, on Forgejo and Gitea also of the pinned.
 
 * mirror -- Push Mirrors
 Push mirrors keep a copy of the repository on another forge in sync. The source forge does the pushing, so =mirror= verbs act on the forge the current repository lives on.
@@ -638,7 +642,7 @@ The source forge signs in to the remote with this password, for =mirror add= as 
 1. the token option on the command line, if given; else a user name and password in the URL, which are used as they are, without any token of the config or the environment (=--username= then needs =--token=)
 2. the =token= or =token_file= of the remote host's own entry under =forges.<name>.hosts=
 3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo hosts) or =GITEA_TOKEN= (Gitea hosts only), only if the remote host is that forge's =default_host= (or its =ssh_host=)
-4. none, with a note if the variable is set
+4. none, with a note if the variable is set, or if the forge has a =token= or =token_file= of its own (=forges.<forge>.token=): that one is for gitctl's own requests and is not given to another server
 
 A token of 2. or 3. is given to the URL only if the URL is the server that the config knows the host as:
 
@@ -754,6 +758,8 @@ gitctl -o json api GET /user                           # Get authenticated user
 #+end_src
 
 A file or a pipe gets every byte of the answer as it came. On a terminal, control characters other than colors are written out, as for =ci log= and =pr diff=.
+
+The endpoint is a path below the address of the API. A whole URL is an error, and so are a =#= and a =%= that does not begin an encoded character: write them as =%23= and =%25=.
 
 * config -- Configuration
 The =config= command shows and changes the four settings below. =set= writes to the last configuration file that was read, see [[*Configuration Files][Configuration Files]]; without =--config= and =GITCTL_CONFIG= that is =~/.config/gitctl/config.yaml=, which is made if it is not there.

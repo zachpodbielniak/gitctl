@@ -60,6 +60,7 @@ gctl_http_request_copy(const GctlHttpRequest *src)
 
 	copy = gctl_http_request_new(src->method, src->url, src->body);
 	copy->host = g_strdup(src->host);
+	copy->accept = g_strdup(src->accept);
 	return copy;
 }
 
@@ -79,6 +80,7 @@ gctl_http_request_free(GctlHttpRequest *self)
 	g_free(self->url);
 	g_free(self->body);
 	g_free(self->host);
+	g_free(self->accept);
 	g_free(self);
 }
 
@@ -141,4 +143,38 @@ gctl_http_request_get_host(const GctlHttpRequest *self)
 	g_return_val_if_fail(self != NULL, NULL);
 
 	return self->host;
+}
+
+/**
+ * gctl_http_request_set_accept:
+ * @self: a #GctlHttpRequest
+ * @accept: (nullable): a media type, or %NULL for JSON
+ *
+ * Asks for the answer in another form than JSON, such as the diff of a
+ * pull request on GitHub.
+ */
+void
+gctl_http_request_set_accept(
+	GctlHttpRequest *self,
+	const gchar     *accept
+){
+	g_return_if_fail(self != NULL);
+
+	g_free(self->accept);
+	self->accept = g_strdup(accept);
+}
+
+/**
+ * gctl_http_request_get_accept:
+ * @self: a #GctlHttpRequest
+ *
+ * Returns: (transfer none) (nullable): the media type to ask for, or
+ *     %NULL for JSON
+ */
+const gchar *
+gctl_http_request_get_accept(const GctlHttpRequest *self)
+{
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return self->accept;
 }

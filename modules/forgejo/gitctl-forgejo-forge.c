@@ -169,7 +169,8 @@ run_status(GHashTable *params)
 		{ "failed", "failure" },
 		{ "canceled", "cancelled" },
 		{ "in_progress", "running" },
-		{ "pending", "waiting" }
+		{ "pending", "waiting" },
+		{ "queued", "waiting" }
 	};
 	const gchar *state;
 	guint i;
@@ -463,7 +464,7 @@ forgejo_forge_build_request(
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/repos/{owner}/{repo}", params, NULL);
 		case GCTL_VERB_FORK:
-			return req(context, "POST", "/repos/{owner}/{repo}/forks", params, NULL);
+			return req(context, "POST", "/repos/{owner}/{repo}/forks", params, "{}");
 		case GCTL_VERB_STAR:
 			return req(context, "PUT", "/user/starred/{owner}/{repo}", params, NULL);
 		case GCTL_VERB_UNSTAR:
@@ -550,7 +551,8 @@ forgejo_forge_build_request(
 	case GCTL_RESOURCE_KIND_NOTIFICATION:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return list_req(context, "/notifications", params);
+			/* the default has the pinned ones as well, read or not */
+			return list_req(context, "/notifications?status-types=unread", params);
 		case GCTL_VERB_READ:
 			if (gctl_api_param(params, "number") != NULL)
 				return req(context, "PATCH", "/notifications/threads/{number}", params, NULL);
