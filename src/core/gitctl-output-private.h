@@ -43,6 +43,21 @@ gctl_output_write(
 );
 
 /*
+ * gctl_output_write_answer:
+ * @bytes: (nullable): what a forge sent
+ * @text: (nullable): the same as valid UTF-8, for when @bytes is %NULL
+ *
+ * Writes a log, a diff or a raw answer.  A file or a pipe gets every byte
+ * as it came.  On a terminal, control characters are written out as in
+ * gctl_text_for_terminal(), except for colors.
+ */
+void
+gctl_output_write_answer(
+	GBytes      *bytes,
+	const gchar *text
+);
+
+/*
  * gctl_output_finish:
  * @status: the exit status of the command
  *

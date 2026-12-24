@@ -551,9 +551,7 @@ compare_repos(
  * read_page:
  * @app: the #GctlApp instance
  * @forge: the forge module
- * @context: the forge context
- * @kind: what is listed
- * @params: the request parameters, with the page
+ * @request: the request for the page
  * @page: (out): what the answer says about other pages
  * @out_parser: (out) (transfer full): the owner of the list
  * @error: return location for a #GError
@@ -565,24 +563,17 @@ static JsonArray *
 read_page(
 	GctlApp           *app,
 	GctlForge         *forge,
-	GctlForgeContext  *context,
-	GctlResourceKind   kind,
-	GHashTable        *params,
+	GctlHttpRequest   *request,
 	GctlHttpPage      *page,
 	JsonParser       **out_parser,
 	GError           **error
 ){
-	g_autoptr(GctlHttpRequest) request = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
 	g_autoptr(JsonParser) parser = NULL;
 	const gchar *text;
 	JsonNode *root;
 	JsonArray *list;
 
-	request = gctl_forge_build_request(forge, kind, GCTL_VERB_LIST, context,
-	                                   params, error);
-	if (request == NULL)
-		return NULL;
 	result = gctl_http_client_send_for_page(
 		gctl_app_get_http_client(app), request,
 		gctl_forge_get_forge_type(forge), page, error);
@@ -617,6 +608,82 @@ read_page(
 			json_node_get_object(root), "total_count", -1);
 	*out_parser = (JsonParser *)g_steal_pointer(&parser);
 	return list;
+}
+
+/*
+ * is_last_page:
+ * @page: what the answer says about other pages
+ * @n: the number of entries on this page
+ * @size: the number asked for
+ * @seen: the number of entries on all pages so far
+ *
+ * A server may give less than it was asked for, and says so in one of two
+ * headers.
+ *
+ * Returns: whether the list ends with this page
+ */
+static gboolean
+is_last_page(
+	const GctlHttpPage *page,
+	guint               n,
+	guint               size,
+	gint64              seen
+){
+	if (n == 0)
+		return TRUE;
+	if (page->has_links)
+		return !page->has_next;
+	return page->total >= 0 ? seen >= page->total : n < size;
+}
+
+GPtrArray *
+gctl_cmd_fetch_endpoint(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	const gchar       *endpoint,
+	GError           **error
+){
+	g_autoptr(GPtrArray) found = NULL;
+	GctlForgeType forge_type;
+	guint page_number;
+	guint size;
+
+	forge_type = gctl_forge_get_forge_type(forge);
+	size = uses_gitea_api(forge_type) ? 50 : 100;
+	found = g_ptr_array_new_with_free_func((GDestroyNotify)json_node_unref);
+	for (page_number = 1; page_number <= LIST_MAX_PAGES; page_number++) {
+		g_autoptr(GctlHttpRequest) request = NULL;
+		g_autoptr(JsonParser) parser = NULL;
+		g_autoptr(GError) page_error = NULL;
+		g_autofree gchar *path = NULL;
+		GctlHttpPage page;
+		JsonArray *list;
+		guint n;
+		guint i;
+
+		path = g_strdup_printf("%s?%s=%u&page=%u", endpoint,
+			uses_gitea_api(forge_type) ? "limit" : "per_page",
+			size, page_number);
+		request = gctl_api_make_request(forge_type, context, "GET",
+		                                path, NULL, NULL);
+		list = read_page(app, forge, request, &page, &parser,
+		                 &page_error);
+		if (page_error != NULL) {
+			g_propagate_error(error,
+				(GError *)g_steal_pointer(&page_error));
+			return NULL;
+		}
+		n = list != NULL ? json_array_get_length(list) : 0;
+		for (i = 0; i < n; i++)
+			g_ptr_array_add(found, json_node_copy(
+				json_array_get_element(list, i)));
+		if (is_last_page(&page, n, size, (gint64)found->len))
+			return (GPtrArray *)g_steal_pointer(&found);
+	}
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+		"the list does not end after %d pages", LIST_MAX_PAGES);
+	return NULL;
 }
 
 GPtrArray *
@@ -677,6 +744,7 @@ gctl_cmd_fetch_list(
 	found = g_ptr_array_new_with_free_func((GDestroyNotify)json_node_unref);
 	seen = 0;
 	for (page_number = 1; ; page_number++) {
+		g_autoptr(GctlHttpRequest) request = NULL;
 		g_autoptr(JsonParser) parser = NULL;
 		g_autoptr(GError) page_error = NULL;
 		GctlHttpPage page;
@@ -691,8 +759,12 @@ gctl_cmd_fetch_list(
 		}
 		if (page_number > 1)
 			put(params, "page", g_strdup_printf("%u", page_number));
-		list = read_page(app, forge, context, kind, params, &page,
-		                 &parser, &page_error);
+		request = gctl_forge_build_request(forge, kind, GCTL_VERB_LIST,
+			context, params, error);
+		if (request == NULL)
+			return NULL;
+		list = read_page(app, forge, request, &page, &parser,
+		                 &page_error);
 		if (page_error != NULL) {
 			g_propagate_error(error,
 				(GError *)g_steal_pointer(&page_error));
@@ -708,12 +780,8 @@ gctl_cmd_fetch_list(
 		}
 		seen += n;
 
-		if (n == 0 || (!sorts && (gint64)found->len >= limit))
-			break;
-		/* a server may give less than asked for, and says so here */
-		if (page.has_links ? !page.has_next
-		    : page.total >= 0 ? seen >= page.total
-		    : n < size)
+		if ((!sorts && (gint64)found->len >= limit) ||
+		    is_last_page(&page, n, size, seen))
 			break;
 	}
 

@@ -365,6 +365,37 @@ test_closed_pipe(Fixture *fx, gconstpointer data)
 	g_assert_cmpint(fx->status, ==, 0);
 }
 
+/* ── Answers as they are ──────────────────────────────────────────── */
+
+/* A file gets every byte of the answer */
+static void
+test_api_bytes(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *got = NULL;
+	gsize length;
+
+	fx->answer = "a\xff\xfe\x1b[2J\n";
+	path = g_build_filename(fx->dir, "answer", NULL);
+	fx->out_fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+	g_assert_cmpint(fx->out_fd, >=, 0);
+	run_gitctl(fx, "api GET /x");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_true(g_file_get_contents(path, &got, &length, NULL));
+	g_assert_cmpmem(got, length, fx->answer, strlen(fx->answer));
+}
+
+/* A terminal gets the colors, and nothing else that it would obey */
+static void
+test_api_terminal(Fixture *fx, gconstpointer data)
+{
+	fx->answer = "\x1b[32mok\x1b[0m\x1b[2J\x1b]0;t\a\n";
+	run_on_terminal(fx, "api GET /x");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->out, ==,
+		"\x1b[32mok\x1b[0m\\x1b[2J\\x1b]0;t\\x07\n\x1b[0m");
+}
+
 /* ── commit ───────────────────────────────────────────────────────── */
 
 /* Returns: (transfer full): the parser of fx->out, which must be JSON */
@@ -601,6 +632,9 @@ main(
 	ADD("status/csv", NULL, test_status_csv);
 	ADD("status/no-commit", NULL, test_status_no_commit);
 	ADD("status/table", NULL, test_status_table);
+
+	ADD("answer/bytes", NULL, test_api_bytes);
+	ADD("answer/terminal", NULL, test_api_terminal);
 
 	ADD("list/empty-csv", NULL, test_empty_list_csv);
 

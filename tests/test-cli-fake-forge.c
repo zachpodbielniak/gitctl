@@ -11,6 +11,7 @@
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <locale.h>
+#include <signal.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -48,6 +49,8 @@ typedef struct {
 	gchar *out;
 	gchar *err;
 	gint status;
+	GSubprocess *proc;		/* gitctl, while it runs */
+	gint         signal;		/* that may end it, or 0 */
 } Fixture;
 
 static void
@@ -299,7 +302,7 @@ on_communicated(GObject *source, GAsyncResult *res, gpointer user_data)
 	*out = g_object_ref(res);
 }
 
-/* A signal, since gitctl only notes a SIGTERM. */
+/* Ends a run that takes too long. */
 static gboolean
 on_limit(gpointer user_data)
 {
@@ -390,6 +393,7 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	proc = g_subprocess_launcher_spawnv(
 		launcher, (const gchar * const *)argv->pdata, &err);
 	g_assert_no_error(err);
+	fx->proc = proc;
 
 	limit_id = fx->limit != 0
 		? g_timeout_add_seconds_full(G_PRIORITY_HIGH, fx->limit,
@@ -404,6 +408,12 @@ run_gitctl_without_token(Fixture *fx, const gchar * const *args)
 	g_assert_true(g_subprocess_communicate_utf8_finish(
 		proc, res, &fx->out, &fx->err, &err));
 	g_assert_no_error(err);
+	fx->proc = NULL;
+	if (fx->signal != 0 && g_subprocess_get_if_signaled(proc) &&
+	    g_subprocess_get_term_sig(proc) == fx->signal) {
+		fx->status = 128 + fx->signal;
+		return;
+	}
 	/* a crash is not an exit status, whatever the test expects */
 	if (!g_subprocess_get_if_exited(proc))
 		g_error("gitctl was killed by signal %d:\n%s",
@@ -8780,6 +8790,8 @@ typedef struct {
 	const gchar *err;		/* in stderr, or NULL */
 	const gchar *setup;		/* a shell line, run in the checkout */
 	const gchar *env[4];
+	gint         signal;		/* sent to gitctl by a POST */
+	gboolean     slow;		/* only with -m slow */
 } HuntCase;
 
 /*
@@ -8818,6 +8830,12 @@ hunt_handle(
 	g_string_append_printf(fx->requests, "%s%s%.*s\n", asked,
 		sent->length > 0 ? " " : "", (gint)sent->length,
 		sent->length > 0 ? sent->data : "");
+
+	if (c->signal != 0 &&
+	    g_strcmp0(soup_server_message_get_method(msg), "POST") == 0)
+		/* at once, unlike g_subprocess_send_signal() */
+		kill((pid_t)atoi(g_subprocess_get_identifier(fx->proc)),
+		     c->signal);
 
 	status = SOUP_STATUS_OK;
 	body = "{}";
@@ -8870,6 +8888,11 @@ test_hunt(Fixture *fx, gconstpointer data)
 {
 	const HuntCase *c = (const HuntCase *)data;
 
+	if (c->slow && !g_test_slow()) {
+		g_test_skip("slow");
+		return;
+	}
+	fx->signal = c->signal;
 	if (c->setup != NULL) {
 		g_autoptr(GSubprocess) sh = NULL;
 
@@ -9297,6 +9320,123 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "list/repo-sort-typo", GH_, { "repo", "list", "-s", "size", NULL },
 	  NO_REPLY,
 	  NULL, 1, NULL, "one of: name, created, updated, stars" },
+	/* #1009, #1010: ids, columns and answers as they are */
+	{ .name = "ci/list-gh", GH_, { "-o", "csv", "ci", "list", NULL },
+	  { "GET *", "{\"total_count\":1,\"workflow_runs\":[{\"id\":17254328357,\"run_number\":9,\"name\":\"CI\",\"display_title\":\"Fix\",\"status\":\"completed\",\"conclusion\":\"failure\",\"head_branch\":\"main\",\"html_url\":\"https://h.test/run/1\"}]}" },
+	  "GET /repos/o/r/actions/runs?per_page=20\n", 0, "\n17254328357,Fix,failure,main\n", NULL },
+	{ .name = "ci/list-gh-table", GH_, { "ci", "list", NULL },
+	  { "GET *", "{\"total_count\":1,\"workflow_runs\":[{\"id\":17254328357,\"run_number\":9,\"name\":\"CI\",\"display_title\":\"Fix\",\"status\":\"completed\",\"conclusion\":\"failure\",\"head_branch\":\"main\",\"html_url\":\"https://h.test/run/1\"}]}" },
+	  "GET /repos/o/r/actions/runs?per_page=20\n", 0, "17254328357  Fix", NULL },
+	{ .name = "ci/get-json", GH_, { "-o", "json", "ci", "get", "17254328357", NULL },
+	  { "GET *", "{\"id\":17254328357,\"run_number\":9,\"name\":\"CI\",\"display_title\":\"Fix\",\"status\":\"completed\",\"conclusion\":\"failure\",\"head_branch\":\"main\",\"html_url\":\"https://h.test/run/1\"}" },
+	  "GET /repos/o/r/actions/runs/17254328357\n", 0, "\"number\" : 17254328357", NULL },
+	{ .name = "ci/list-running", GH_, { "-o", "csv", "ci", "list", NULL },
+	  { "GET *", "{\"workflow_runs\":[{\"id\":5,\"name\":\"CI\",\"status\":\"in_progress\",\"conclusion\":null,\"head_branch\":\"m\"}]}" },
+	  "GET /repos/o/r/actions/runs?per_page=20\n", 0, "\n5,CI,in_progress,m\n", NULL },
+	{ .name = "ci/list-gl", GL_, { "-o", "csv", "ci", "list", NULL },
+	  { "GET *", "[{\"id\":3000000001,\"iid\":4,\"status\":\"failed\",\"ref\":\"main\",\"source\":\"push\",\"web_url\":\"https://h.test/p/3\"}]" },
+	  "GET /projects/o%2Fr/pipelines?per_page=20\n", 0, "\n3000000001,push,failed,main\n", NULL },
+	{ .name = "ci/list-fj", FJ_, { "-o", "csv", "ci", "list", NULL },
+	  { "GET *", "{\"workflow_runs\":[{\"id\":77,\"index_in_repo\":2,\"title\":\"Fix\",\"status\":\"success\",\"prettyref\":\"main\",\"created\":\"2026-01-01T00:00:00Z\",\"trigger_user\":{\"login\":\"u\"}}]}" },
+	  "GET /repos/o/r/actions/runs?limit=20\n", 0, "\n77,Fix,success,main\n", NULL },
+	{ .name = "ci/log-gh", GH_, { "ci", "log", "7", NULL },
+	  { "*page=1", "{\"total_count\":3,\"jobs\":[{\"id\":30000000012,\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"},{\"id\":11,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"id\":13,\"name\":\"ship\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}",
+	    "*/11/logs", "one\n",
+	    "*/30000000012/logs", "two\n" },
+	  "GET /repos/o/r/actions/runs/7/jobs?per_page=100&page=1\n"
+	  "GET /repos/o/r/actions/jobs/11/logs\n"
+	  "GET /repos/o/r/actions/jobs/30000000012/logs\n", 0, "==> build <==\none\n==> test <==\ntwo\n", "no log of the job 'ship': it is skipped" },
+	{ .name = "ci/log-gl", GL_, { "ci", "log", "7", NULL },
+	  { "*page=1", "[{\"id\":5,\"name\":\"b\",\"status\":\"success\"}]",
+	    "*trace", "raw\n" },
+	  "GET /projects/o%2Fr/pipelines/7/jobs?per_page=100&page=1\n"
+	  "GET /projects/o%2Fr/jobs/5/trace\n", 0, "raw\n", NULL },
+	{ .name = "ci/log-gt", GT_, { "ci", "log", "7", NULL },
+	  { "*page=1", "{\"jobs\":[{\"id\":5,\"name\":\"b\",\"status\":\"completed\"}]}",
+	    "*logs", "raw\n" },
+	  "GET /repos/o/r/actions/runs/7/jobs?limit=50&page=1\n"
+	  "GET /repos/o/r/actions/jobs/5/logs\n", 0, "raw\n", NULL },
+	{ .name = "ci/log-one-missing", FJ_, { "ci", "log", "7", NULL },
+	  { "*page=1", "[{\"id\":30000000012,\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"},{\"id\":11,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\"}]",
+	    "*/11/logs", "404 gone",
+	    "*logs", "two\n" },
+	  "GET /repos/o/r/actions/runs/7/jobs?limit=50&page=1\n"
+	  "GET /repos/o/r/actions/jobs/11/logs\n"
+	  "GET /repos/o/r/actions/jobs/30000000012/logs\n", 1, "two\n", "gone" },
+	{ .name = "ci/log-job", GL_, { "ci", "log", "--job", "5", NULL },
+	  { "*trace", "raw\n" },
+	  "GET /projects/o%2Fr/jobs/5/trace\n", 0, "raw\n", NULL },
+	{ .name = "ci/log-both", GL_, { "ci", "log", "7", "--job", "5", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "not both" },
+	{ .name = "ci/log-dots", GL_, { "ci", "log", "..", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "'..' is not" },
+	{ .name = "ci/log-dry", GH_, { "-n", "ci", "log", "7", NULL },
+	  NO_REPLY,
+	  NULL, 0, NULL, "/actions/runs/7/jobs" },
+	{ .name = "ci/browse-id", FJ_, { "ci", "browse", "77", NULL },
+	  { "GET *", "{\"id\":77,\"html_url\":\"file:///etc/passwd\"}" },
+	  "GET /repos/o/r/actions/runs/77\n", 1, NULL, "does not say where the page" },
+	{ .name = "ci/browse-dry", GL_, { "-n", "ci", "browse", NULL },
+	  NO_REPLY,
+	  NULL, 0, NULL, "open https://git.fake.test/o/r/-/pipelines" },
+	{ .name = "columns/key-gh", GH_, { "-o", "csv", "key", "list", NULL },
+	  { "GET *", "[{\"id\":4,\"title\":\"k\",\"key\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"}]" },
+	  "GET /user/keys?per_page=100\n", 0, "\n4,k,SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU\n", NULL },
+	{ .name = "columns/key-fj", FJ_, { "-o", "csv", "key", "list", NULL },
+	  { "GET *", "[{\"id\":4,\"title\":\"k\",\"key\":\"x\",\"fingerprint\":\"SHA256:abc\",\"url\":\"https://api/x\"}]" },
+	  "GET /user/keys?limit=50\n", 0, "\n4,k,SHA256:abc\n", NULL },
+	{ .name = "columns/label-gl", GL_, { "-o", "csv", "label", "list", NULL },
+	  { "GET *", "[{\"id\":4,\"name\":\"bug\",\"color\":\"#ff0000\",\"description\":\"d\"}]" },
+	  "GET /projects/o%2Fr/labels?per_page=100\n", 0, "\nbug,ff0000,d\n", NULL },
+	{ .name = "columns/webhook-gh", GH_, { "-o", "csv", "webhook", "list", NULL },
+	  { "GET *", "[{\"id\":4,\"name\":\"web\",\"url\":\"https://api/x\",\"events\":[\"push\",\"release\"],\"active\":false,\"config\":{\"url\":\"https://me.test/h\"}}]" },
+	  "GET /repos/o/r/hooks?per_page=100\n", 0, "\n4,https://me.test/h,\"push,release\",false\n", NULL },
+	{ .name = "columns/webhook-gl", GL_, { "-o", "csv", "webhook", "list", NULL },
+	  { "GET *", "[{\"id\":4,\"url\":\"https://me.test/h\",\"push_events\":true,\"issues_events\":false,\"tag_push_events\":true,\"alert_status\":\"executable\"}]" },
+	  "GET /projects/o%2Fr/hooks?per_page=100\n", 0, "\n4,https://me.test/h,\"push,tag_push\",true\n", NULL },
+	{ .name = "columns/notification-gh", GH_, { "-o", "json", "notification", "list", NULL },
+	  { "GET *", "[{\"id\":\"17254328357\",\"subject\":{\"title\":\"T\",\"type\":\"PullRequest\",\"url\":\"https://api/repos/o/r/pulls/5\"},\"repository\":{\"full_name\":\"o/r\",\"html_url\":\"https://h.test/o/r\"},\"url\":\"https://api/n/1\"}]" },
+	  "GET /notifications?per_page=100\n", 0, "\"url\" : \"https://h.test/o/r/pull/5\"", NULL },
+	{ .name = "columns/notification-gh-id", GH_, { "-o", "csv", "notification", "list", NULL },
+	  { "GET *", "[{\"id\":\"17254328357\",\"subject\":{\"title\":\"T\",\"type\":\"Issue\"},\"repository\":{\"full_name\":\"o/r\"}}]" },
+	  "GET /notifications?per_page=100\n", 0, "\n17254328357,Issue,T,o/r\n", NULL },
+	{ .name = "columns/notification-gl", GL_, { "-o", "csv", "notification", "list", NULL },
+	  { "GET *", "[{\"id\":9,\"target_type\":\"MergeRequest\",\"target\":{\"title\":\"T\"},\"target_url\":\"https://h.test/m\",\"project\":{\"path_with_namespace\":\"g/p\"}}]" },
+	  "GET /todos?per_page=100\n", 0, "\n9,MergeRequest,T,g/p\n", NULL },
+	{ .name = "columns/url", FJ_, { "-o", "json", "pr", "get", "5", NULL },
+	  { "GET *", "{\"number\":5,\"title\":\"T\",\"state\":\"closed\",\"merged\":true,\"url\":\"https://api/x\",\"html_url\":\"https://h.test/5\"}" },
+	  "GET /repos/o/r/pulls/5\n", 0, "\"url\" : \"https://h.test/5\"", NULL },
+	{ .name = "columns/merged-gh", GH_, { "-o", "csv", "pr", "list", "-s", "all", NULL },
+	  { "GET *", "[{\"number\":5,\"title\":\"T\",\"state\":\"closed\",\"user\":{\"login\":\"u\"},\"merged_at\":\"2026-01-01T00:00:00Z\"},{\"number\":6,\"title\":\"T\",\"state\":\"closed\",\"user\":{\"login\":\"u\"},\"merged_at\":null}]" },
+	  "GET /repos/o/r/pulls?state=all&per_page=30\n", 0, "\n#5,T,merged,u\n#6,T,closed,u\n", NULL },
+	{ .name = "columns/internal-repo", FJ_, { "-o", "csv", "repo", "list", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"a\",\"private\":false,\"internal\":true}]" },
+	  "GET /user/repos?limit=30\n", 0, "\na,,internal\n", NULL },
+	{ .name = "answer/write-html", FJ_, { "issue", "close", "5", NULL },
+	  { "PATCH *", "<html>Sign in" },
+	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 1, "", "the answer is not JSON" },
+	{ .name = "answer/write-empty", FJ_, { "issue", "close", "5", NULL },
+	  { "PATCH *", "" },
+	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0, NULL, NULL },
+	{ .name = "answer/empty-error", FJ_, { "issue", "close", "5", NULL },
+	  { "PATCH *", "502 " },
+	  "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 1, NULL, "error: HTTP 502 Bad Gateway" },
+	/* #1012: signals and long runs of git */
+	{ .name = "signal/int", FJ_, { "repo", "create", "new", "--mirror-to",
+	  "https://git.fake.test/a/new.git", NULL }, NO_REPLY,
+	  "POST /user/repos {\"name\":\"new\"}\n", 128 + SIGINT,
+	  .signal = SIGINT },
+	{ .name = "signal/term", FJ_, { "repo", "create", "new", "--mirror-to",
+	  "https://git.fake.test/a/new.git", NULL }, NO_REPLY,
+	  "POST /user/repos {\"name\":\"new\"}\n", 128 + SIGTERM,
+	  .signal = SIGTERM },
+	{ .name = "signal/slow-clone", FJ_, { "repo", "clone", "a/b", NULL },
+	  NO_REPLY, NULL, 0, "", "", "mkdir bin && printf '%s\\n' '#!/bin/sh' "
+	  "'[ \"$1\" = clone ] && exec sleep 32' "
+	  "'exec /usr/bin/git \"$@\"' > bin/git && chmod +x bin/git",
+	  { "PATH=./bin:/usr/bin:/bin", NULL }, .slow = TRUE },
 };
 
 static void

@@ -142,6 +142,10 @@ YAML values have the types of =json=: only =number= and the counts of =status= a
 
 A table is made for a terminal. Control characters in a text of the forge or of git are written out, =\x1b= for an escape, and so are the characters that turn the direction of the text, =\u202e=. A line break or a tab in a cell becomes a space. =commit get= does the same but keeps line breaks and tabs. A column that does not fit is cut between two characters and ends with =…=. =json=, =yaml= and =csv= keep every character.
 
+The =url= is always the page for the browser, never the address in the API, and is missing where there is no page (a label or an SSH key). That of a webhook or a mirror is its target. The =state= of a merged pull request is =merged= on every forge.
+
+A change (=create=, =edit=, =close= and so on) that is answered with anything but JSON, such as a sign-in page, is an error: check whether it was made.
+
 If the output cannot be written, for example because the disk is full, gitctl says so on stderr and exits with status 1. The command itself may have been done by then. A reader that stops early, as in =gitctl pr list | head -1=, is no error.
 
 * Pager
@@ -524,6 +528,12 @@ gitctl release delete v0.9.0 --yes          # Delete a release
 * ci -- CI Runs
 =gitctl ci list [--limit N] [--state STATE]= lists the workflow runs (on GitLab the pipelines), the newest first, 20 by default. =--state= takes =success=, =failure=, =running=, =cancelled=, =skipped= or =all=, or a word of the forge's own; gitctl translates these to what the forge calls them.
 
+The ID in the list is the one that =ci get=, =ci log= and =ci browse= take. It is not the number that the page of the run shows, which is =run_number= in the =extra= map. STATUS is how the run ended (=success=, =failure=, ...), or what it is doing while it has not.
+
+=gitctl ci log ID= prints the log of each job of the run, one after the other, with a line ===> NAME <==== before each if there is more than one. A job without a log, because it was skipped or has not begun, is named in a note. If the log of a job cannot be read, the others are printed and the exit status is 1. =gitctl ci log --job JOB_ID= prints that of one job. Forgejo and Gitea have this only in recent versions; an older one answers 404.
+
+=gitctl ci browse ID= asks the forge for the page of the run and opens it; without an ID it opens the list of runs.
+
 * label -- Labels
 =gitctl label list=, =label create --name NAME [--color HEX] [--description TEXT]= and =label delete NAME --yes= work on the labels of the repository.
 
@@ -742,6 +752,8 @@ gitctl api POST /repos/{owner}/{repo}/issues \
     --body '{"title":"Bug","body":"Details"}'           # Create issue via API
 gitctl -o json api GET /user                           # Get authenticated user
 #+end_src
+
+A file or a pipe gets every byte of the answer as it came. On a terminal, control characters other than colors are written out, as for =ci log= and =pr diff=.
 
 * config -- Configuration
 The =config= command shows and changes the four settings below. =set= writes to the last configuration file that was read, see [[*Configuration Files][Configuration Files]]; without =--config= and =GITCTL_CONFIG= that is =~/.config/gitctl/config.yaml=, which is made if it is not there.

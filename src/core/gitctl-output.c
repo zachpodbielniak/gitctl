@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
@@ -55,6 +56,76 @@ gctl_output_write(
 	errno = 0;
 	if (fwrite(data, 1, length, stdout) != length || fflush(stdout) != 0)
 		write_errno = errno != 0 ? errno : EIO;
+}
+
+/*
+ * color_length:
+ * @text: a text
+ *
+ * Returns: the length of the escape sequence for a color or a style that
+ *     @text starts with, or 0
+ */
+static gsize
+color_length(const gchar *text)
+{
+	gsize n;
+
+	if (text[0] != '\x1b' || text[1] != '[')
+		return 0;
+	n = 2 + strspn(text + 2, "0123456789;");
+	return text[n] == 'm' ? n + 1 : 0;
+}
+
+void
+gctl_output_write_answer(
+	GBytes      *bytes,
+	const gchar *text
+){
+	g_autoptr(GString) out = NULL;
+	g_autofree gchar *copy = NULL;
+	const gchar *data;
+	const gchar *p;
+	gboolean colored;
+	gsize length;
+
+	data = text != NULL ? text : "";
+	length = strlen(data);
+	if (bytes != NULL)
+		data = (const gchar *)g_bytes_get_data(bytes, &length);
+	if (data == NULL || length == 0)
+		return;
+	if (!isatty(STDOUT_FILENO)) {
+		gctl_output_write(data, length);
+		return;
+	}
+
+	/* what is between two colors is made safe on its own */
+	copy = g_strndup(data, length);
+	out = g_string_new(NULL);
+	colored = FALSE;
+	for (p = copy; *p != '\0'; ) {
+		g_autofree gchar *part = NULL;
+		g_autofree gchar *shown = NULL;
+		const gchar *end;
+		gsize n;
+
+		n = color_length(p);
+		if (n > 0) {
+			g_string_append_len(out, p, (gssize)n);
+			colored = TRUE;
+			p += n;
+			continue;
+		}
+		for (end = p + 1; *end != '\0' && color_length(end) == 0; end++)
+			;
+		part = g_strndup(p, (gsize)(end - p));
+		shown = gctl_text_for_terminal(part, TRUE);
+		g_string_append(out, shown);
+		p = end;
+	}
+	if (colored)
+		g_string_append(out, "\x1b[0m");
+	gctl_output_write(out->str, out->len);
 }
 
 /* ── Pager ────────────────────────────────────────────────────────── */
@@ -106,6 +177,8 @@ run_pager(const GString *text)
 	gint fd;
 	gint status;
 	pid_t waited;
+	void (*interrupt)(int);
+	void (*quit)(int);
 
 	pager = g_getenv("PAGER");
 	if (pager == NULL || *pager == '\0')
@@ -125,13 +198,16 @@ run_pager(const GString *text)
 		return FALSE;
 	}
 
+	/* Ctrl-C is for the pager, which has its own use for it */
+	interrupt = signal(SIGINT, SIG_IGN);
+	quit = signal(SIGQUIT, SIG_IGN);
 	feed_pager(fd, text);
-
-	/* Ctrl-C in the pager is for the pager */
 	do {
 		waited = waitpid((pid_t)pid, &status, 0);
 	} while (waited < 0 && errno == EINTR);
 	g_spawn_close_pid(pid);
+	signal(SIGINT, interrupt);
+	signal(SIGQUIT, quit);
 
 	if (waited > 0 && WIFEXITED(status) &&
 	    (WEXITSTATUS(status) == SHELL_CANNOT_EXECUTE ||

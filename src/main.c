@@ -67,17 +67,6 @@ static const gchar *license_text =
 	"You should have received a copy of the GNU Affero General Public License\n"
 	"along with this program.  If not, see <https://www.gnu.org/licenses/>.\n";
 
-/* ===== Signal handling ===== */
-
-static volatile sig_atomic_t g_interrupted = 0;
-
-static void
-signal_handler(int signum)
-{
-	(void)signum;
-	g_interrupted = 1;
-}
-
 /* ===== Global options ===== */
 
 static gboolean opt_version = FALSE;
@@ -853,17 +842,6 @@ run_command_line(
 	gctl_cmd_completion_set_program(commands, global_entries,
 	                                verb_global_entries);
 
-	/* Install signal handlers for graceful interruption */
-	{
-		struct sigaction sa;
-		memset(&sa, 0, sizeof(sa));
-		sa.sa_handler = signal_handler;
-		sigemptyset(&sa.sa_mask);
-		sa.sa_flags = 0;
-		sigaction(SIGINT, &sa, NULL);
-		sigaction(SIGTERM, &sa, NULL);
-	}
-
 	sub_argc = argc - 2;
 	sub_argv = argv + 2;
 
@@ -910,15 +888,11 @@ run_command_line(
 		return 1;
 	}
 
-	/* Dispatch to the command handler */
-	{
-		gint ret;
-
-		ret = cmd->handler(app, sub_argc, sub_argv);
-		if (g_interrupted)
-			return 128 + SIGINT;
-		return ret;
-	}
+	/*
+	 * SIGINT and SIGTERM end the program at once, as they do by default:
+	 * a request that was not sent yet must not follow after a Ctrl-C.
+	 */
+	return cmd->handler(app, sub_argc, sub_argv);
 }
 
 int

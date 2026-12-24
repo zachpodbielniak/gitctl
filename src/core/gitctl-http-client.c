@@ -1503,8 +1503,14 @@ send_request(
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
 	/* made for an error only: every branch that prints it is one */
-	if (status >= 400)
+	if (status >= 400) {
 		shown_answer = gctl_text_for_message(stdout_text, TRUE);
+		if (shown_answer[strspn(shown_answer, " \t\r\n")] == '\0') {
+			g_free(shown_answer);
+			shown_answer = g_strdup_printf("HTTP %u %s", status,
+				soup_status_get_phrase(status));
+		}
+	}
 
 	if (without_token != NULL &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||
@@ -1573,6 +1579,7 @@ send_request(
 			stderr_text,
 			(const gchar * const *)argv,
 			g_timer_elapsed(timer, NULL));
+		gctl_command_result_set_stdout_bytes(result, response);
 		g_free(stdout_text);
 		g_free(stderr_text);
 		return result;

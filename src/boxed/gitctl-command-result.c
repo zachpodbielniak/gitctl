@@ -67,15 +67,19 @@ gctl_command_result_new(
 GctlCommandResult *
 gctl_command_result_copy(const GctlCommandResult *src)
 {
+	GctlCommandResult *copy;
+
 	g_return_val_if_fail(src != NULL, NULL);
 
-	return gctl_command_result_new(
+	copy = gctl_command_result_new(
 		src->exit_code,
 		src->stdout_text,
 		src->stderr_text,
 		(const gchar * const *)src->argv,
 		src->elapsed_seconds
 	);
+	gctl_command_result_set_stdout_bytes(copy, src->stdout_bytes);
+	return copy;
 }
 
 /**
@@ -94,7 +98,31 @@ gctl_command_result_free(GctlCommandResult *self)
 	g_free(self->stdout_text);
 	g_free(self->stderr_text);
 	g_strfreev(self->argv);
+	g_clear_pointer(&self->stdout_bytes, g_bytes_unref);
 	g_free(self);
+}
+
+/* ── Output as it came ─────────────────────────────────────────────── */
+
+void
+gctl_command_result_set_stdout_bytes(
+	GctlCommandResult *self,
+	GBytes            *bytes
+){
+	g_return_if_fail(self != NULL);
+
+	if (bytes != NULL)
+		g_bytes_ref(bytes);
+	g_clear_pointer(&self->stdout_bytes, g_bytes_unref);
+	self->stdout_bytes = bytes;
+}
+
+GBytes *
+gctl_command_result_get_stdout_bytes(const GctlCommandResult *self)
+{
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return self->stdout_bytes;
 }
 
 /* ── Accessors ─────────────────────────────────────────────────────── */

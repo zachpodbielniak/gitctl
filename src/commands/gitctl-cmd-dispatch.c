@@ -1141,7 +1141,9 @@ gctl_cmd_prepare_mirror_destination(
  * @app: application
  * @argv: git argv
  *
- * Runs a local git subprocess through #GctlExecutor.
+ * Runs a local git subprocess through #GctlExecutor, for as long as it
+ * takes: a large repository needs more than the usual time to clone, and
+ * git killed halfway leaves a broken directory.
  *
  * Returns: 0 on success
  */
@@ -1153,9 +1155,13 @@ run_git(
 	GctlExecutor *executor;
 	g_autoptr(GctlCommandResult) result = NULL;
 	g_autoptr(GError) error = NULL;
+	gint timeout;
 
 	executor = gctl_app_get_executor(app);
+	timeout = gctl_executor_get_timeout(executor);
+	gctl_executor_set_timeout(executor, 0);
 	result = gctl_executor_run(executor, argv, &error);
+	gctl_executor_set_timeout(executor, timeout);
 	if (result == NULL) {
 		g_printerr("error: %s\n",
 			error != NULL ? error->message : "git failed");
@@ -1706,6 +1712,85 @@ checkout_fetch_source(
 		remote_is_ssh(gctl_forge_context_get_remote_url(context)));
 }
 
+/*
+ * open_page:
+ * @app: the #GctlApp instance
+ * @url: an https or http address
+ *
+ * Opens @url in the browser, or prints it if there is none.
+ *
+ * Returns: 0
+ */
+static gint
+open_page(
+	GctlApp     *app,
+	const gchar *url
+){
+	g_autofree gchar *shown = NULL;
+	g_autoptr(GError) error = NULL;
+
+	/* the number may be any word, and the host one of the config */
+	shown = gctl_arg_for_message(url);
+	if (gctl_app_get_dry_run(app)) {
+		g_printerr("[dry-run] open %s\n", shown);
+		return 0;
+	}
+
+	if (!g_app_info_launch_default_for_uri(url, NULL, &error)) {
+		g_print("%s\n", shown);
+		if (error != NULL)
+			g_printerr("note: could not open browser: %s\n",
+				error->message);
+	}
+	return 0;
+}
+
+/*
+ * browse_run:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the repository
+ * @id: the id of a CI run
+ *
+ * The address of a run has its number in the repository on some forges
+ * and its id on others, so the forge is asked for it.
+ *
+ * Returns: 0 on success, 1 on error
+ */
+static gint
+browse_run(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	const gchar      *id
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GctlResource) run = NULL;
+	const gchar *url;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("number"), g_strdup(id));
+	result = gctl_cmd_send_verb(app, forge, context,
+		GCTL_RESOURCE_KIND_CI, GCTL_VERB_GET, params);
+	if (result == NULL)
+		return 1;
+	if (gctl_app_get_dry_run(app))
+		return 0;
+
+	/* the opener would take any address, also one of a local file */
+	run = gctl_forge_parse_get_output(forge, GCTL_RESOURCE_KIND_CI,
+		gctl_command_result_get_stdout(result), NULL);
+	url = run != NULL ? gctl_resource_get_url(run) : NULL;
+	if (url == NULL || (!g_str_has_prefix(url, "https://") &&
+	                    !g_str_has_prefix(url, "http://"))) {
+		g_printerr("error: the forge does not say where the page of "
+		           "this run is\n");
+		return 1;
+	}
+	return open_page(app, url);
+}
+
 /**
  * handle_local_verb:
  * @app: application
@@ -1738,8 +1823,6 @@ handle_local_verb(
 
 	if (verb == GCTL_VERB_BROWSE) {
 		g_autofree gchar *url = NULL;
-		g_autofree gchar *shown = NULL;
-		g_autoptr(GError) error = NULL;
 
 		if (host == NULL || owner == NULL || repo == NULL) {
 			g_printerr("error: cannot build browse URL without host/owner/repo\n");
@@ -1763,25 +1846,16 @@ handle_local_verb(
 			else
 				url = g_strdup_printf("https://%s/%s/%s/issues/%s",
 					host, owner, repo, id);
+		} else if (kind == GCTL_RESOURCE_KIND_CI) {
+			url = g_strdup_printf("https://%s/%s/%s/%s",
+				host, owner, repo,
+				ft == GCTL_FORGE_TYPE_GITLAB
+					? "-/pipelines" : "actions");
 		} else {
 			url = g_strdup_printf("https://%s/%s/%s", host, owner, repo);
 		}
 
-		/* the number may be any word, and the host one of the config */
-		shown = gctl_arg_for_message(url);
-		if (gctl_app_get_dry_run(app)) {
-			g_printerr("[dry-run] open %s\n", shown);
-			return 0;
-		}
-
-		if (!g_app_info_launch_default_for_uri(url, NULL, &error)) {
-			g_print("%s\n", shown);
-			if (error != NULL)
-				g_printerr("note: could not open browser: %s\n",
-					error->message);
-		}
-
-		return 0;
+		return open_page(app, url);
 	}
 
 	if (verb == GCTL_VERB_CLONE) {
@@ -2016,6 +2090,24 @@ gctl_cmd_resolve_context(
 	return (GctlForgeContext *)g_steal_pointer(&context);
 }
 
+gboolean
+gctl_cmd_check_change_answer(const GctlCommandResult *result)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	const gchar *text;
+
+	text = gctl_command_result_get_stdout(result);
+	if (text == NULL || text[strspn(text, " \t\r\n")] == '\0')
+		return TRUE;
+	parser = json_parser_new();
+	if (json_parser_load_from_data(parser, text, -1, NULL))
+		return TRUE;
+	g_printerr("error: the answer is not JSON, so it may not come from the "
+	           "API of the forge (a sign-in page, or a wrong api_url); "
+	           "check whether the change was made\n");
+	return FALSE;
+}
+
 GctlCommandResult *
 gctl_cmd_send_verb(
 	GctlApp          *app,
@@ -2087,6 +2179,10 @@ gctl_cmd_execute_verb(
 		return 1;
 	formatter = gctl_app_get_formatter(app);
 
+	if (kind == GCTL_RESOURCE_KIND_CI && verb == GCTL_VERB_BROWSE &&
+	    id != NULL)
+		return browse_run(app, forge, context, id);
+
 	local_ret = handle_local_verb(app, kind, verb, context, id);
 	if (local_ret >= 0)
 		return local_ret;
@@ -2131,11 +2227,12 @@ gctl_cmd_execute_verb(
 		}
 		gctl_output_formatter_print_resource(formatter, resource);
 	} else {
-		const gchar *stdout_text;
-
-		stdout_text = gctl_command_result_get_stdout(result);
-		if (stdout_text != NULL && stdout_text[0] != '\0')
-			g_print("%s", stdout_text);
+		if (verb != GCTL_VERB_DIFF && verb != GCTL_VERB_LOG &&
+		    !gctl_cmd_check_change_answer(result))
+			return 1;
+		gctl_output_write_answer(
+			gctl_command_result_get_stdout_bytes(result),
+			gctl_command_result_get_stdout(result));
 	}
 
 	return 0;

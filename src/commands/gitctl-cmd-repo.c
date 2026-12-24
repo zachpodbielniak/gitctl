@@ -1604,7 +1604,6 @@ cmd_repo_create(
 				"leave the owner out, or set GITCTL_USER to it");
 		goto out;
 	}
-	g_print("%s", gctl_command_result_get_stdout(result));
 
 	/* the steps left; with none, only an owner asked for is checked */
 	pending = g_string_new(NULL);
@@ -1617,6 +1616,12 @@ cmd_repo_create(
 		g_string_append(pending, ", push mirrors");
 	if (clone_after || clone_ssh)
 		g_string_append(pending, ", clone");
+
+	/* with steps left or an owner, the check below says more */
+	if (pending->len == 0 && owner == NULL &&
+	    !gctl_cmd_check_change_answer(result))
+		goto out;
+	g_print("%s", gctl_command_result_get_stdout(result));
 	if (pending->len == 0 &&
 	    (owner == NULL || gctl_app_get_dry_run(app)))
 	{
@@ -2496,20 +2501,6 @@ migrate_read_source(
 }
 
 /*
- * migrate_allow_interrupt:
- *
- * main() only notes a SIGINT or SIGTERM and lets the command end.  That
- * takes up to an hour here, and longer for many repositories, so these
- * signals end the program again, as they do by default.
- */
-static void
-migrate_allow_interrupt(void)
-{
-	signal(SIGINT, SIG_DFL);
-	signal(SIGTERM, SIG_DFL);
-}
-
-/*
  * migrate_source_visibility:
  * @app: the #GctlApp instance
  * @source: the source
@@ -3061,7 +3052,6 @@ cmd_repo_mass_migrate(
 	if (!migrate_check_dest_owner(dest_owner))
 		return 1;
 
-	migrate_allow_interrupt();
 	/* no request before every token and address is known to be usable */
 	if (!migrate_source_init(&source, app, source_url, source_type, host,
 	                         owner, NULL))
@@ -3229,7 +3219,6 @@ cmd_repo_migrate_native(
 	gboolean source_public;
 	gboolean make_private;
 
-	migrate_allow_interrupt();
 	dest_type = gctl_forge_get_forge_type(dest_forge);
 	dest_host = gctl_config_get_default_host(gctl_app_get_config(app),
 	                                         dest_type);

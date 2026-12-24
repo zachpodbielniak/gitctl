@@ -526,7 +526,8 @@ gitea_forge_build_request(
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/repos/{owner}/{repo}/actions/runs/{number}", params, NULL);
 		case GCTL_VERB_LOG:
-			return req(context, "GET", "/repos/{owner}/{repo}/actions/runs/{number}/logs", params, NULL);
+			/* of a job: that of a run is a ZIP archive */
+			return req(context, "GET", "/repos/{owner}/{repo}/actions/jobs/{number}/logs", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
 			return NULL;

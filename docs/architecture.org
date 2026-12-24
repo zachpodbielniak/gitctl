@@ -200,17 +200,21 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
 - Both print the URL through =gctl_request_url_for_message()=: with its query, but without user info and fragment, and with =***= for a parameter whose name is that of a secret, such as =private_token=.
-- The error text of a result (=gctl_command_result_get_stderr()=) is the forge's answer without the user info, query and fragment of a URL in it.  The result's =stdout= is the answer as it came.
+- The error text of a result (=gctl_command_result_get_stderr()=) is the forge's answer without the user info, query and fragment of a URL in it.  The result's =stdout= has all of the answer.
 - Redirects are followed one by one, up to 20, and the token is chosen again for each; see "Redirects" under "API credentials".
+- =gctl_http_client_send_for_page()= also returns what the =Link=, =X-Total-Count= and =X-Total= headers say; =gctl_cmd_fetch_list()= and =gctl_cmd_fetch_endpoint()= read lists with it, page by page.
+- An error answer without a body has =HTTP 502 Bad Gateway= or the like as its text.
+- =gctl_command_result_get_stdout_bytes()= has the answer as it came, the text is made valid UTF-8.
 - A final 3xx is a =GError=, not a result, except a 304 to a write.
 - HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
 
 * Executor
 =GctlExecutor= still runs local git (clone, checkout, commit).
 
-- Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=. The kill closes the child's pipes, so =g_subprocess_communicate()= returns on its own; it is cancelled only if it has not returned two seconds later (a grandchild still holding the pipes). Cancelling first left GLib's pipe reads pending and leaked their buffers.
+- Default timeout is 30 seconds. =0= disables the timeout, as for =git clone=, =git fetch= and =git checkout=, which take as long as they need. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=. The kill closes the child's pipes, so =g_subprocess_communicate()= returns on its own; it is cancelled only if it has not returned two seconds later (a grandchild still holding the pipes). Cancelling first left GLib's pipe reads pending and leaked their buffers.
 - =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning. A URL among the arguments is printed without user info, query and fragment, and so is one in what the command wrote to stderr.
 - =--output= / =gctl_app_set_output_format()= is forwarded to the formatter even after =gctl_app_initialize()=.
+- SIGINT and SIGTERM are not caught: gitctl ends at once, and sends no request that was still to come. git gets a Ctrl-C from the terminal too and removes an unfinished clone. Only while a pager runs, Ctrl-C is left to the pager.
 - Subprocess output that is not valid UTF-8 is replaced rather than failing the call.
 
 * Shell Completion

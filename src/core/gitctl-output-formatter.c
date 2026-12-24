@@ -202,7 +202,7 @@ get_resource_field(
 			 */
 			static _Thread_local gchar num_buf[32];
 
-			g_snprintf(num_buf, sizeof(num_buf), "#%d",
+			g_snprintf(num_buf, sizeof(num_buf), "#%" G_GINT64_FORMAT,
 			           gctl_resource_get_number(resource));
 			return num_buf;
 		}
@@ -290,7 +290,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar ci_buf[32];
 
-				g_snprintf(ci_buf, sizeof(ci_buf), "%d",
+				g_snprintf(ci_buf, sizeof(ci_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return ci_buf;
 			}
@@ -362,7 +362,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar notif_buf[32];
 
-				g_snprintf(notif_buf, sizeof(notif_buf), "%d",
+				g_snprintf(notif_buf, sizeof(notif_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return notif_buf;
 			}
@@ -396,7 +396,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar key_buf[32];
 
-				g_snprintf(key_buf, sizeof(key_buf), "%d",
+				g_snprintf(key_buf, sizeof(key_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return key_buf;
 			}
@@ -424,7 +424,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar hook_buf[32];
 
-				g_snprintf(hook_buf, sizeof(hook_buf), "%d",
+				g_snprintf(hook_buf, sizeof(hook_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return hook_buf;
 			}
@@ -1030,7 +1030,7 @@ format_as_yaml(GPtrArray *resources)
 			gctl_resource_kind_to_string(gctl_resource_get_kind(res)));
 
 		if (gctl_resource_get_number(res) >= 0) {
-			g_string_append_printf(buf, "number: %d\n",
+			g_string_append_printf(buf, "number: %" G_GINT64_FORMAT "\n",
 				gctl_resource_get_number(res));
 		}
 

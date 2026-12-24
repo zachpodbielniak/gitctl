@@ -170,7 +170,7 @@ gctl_resource_get_kind(const GctlResource *self)
 void
 gctl_resource_set_number(
 	GctlResource  *self,
-	gint           number
+	gint64         number
 ){
 	g_return_if_fail(self != NULL);
 
@@ -185,7 +185,7 @@ gctl_resource_set_number(
  *
  * Returns: the number
  */
-gint
+gint64
 gctl_resource_get_number(const GctlResource *self)
 {
 	g_return_val_if_fail(self != NULL, 0);

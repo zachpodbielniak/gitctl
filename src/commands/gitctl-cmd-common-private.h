@@ -826,6 +826,39 @@ gctl_cmd_fetch_list(
 );
 
 /*
+ * gctl_cmd_check_change_answer:
+ * @result: the answer to a request that changes something
+ *
+ * A forge answers it with JSON or with nothing.
+ *
+ * Returns: %FALSE after an error message if the answer is anything else
+ */
+gboolean
+gctl_cmd_check_change_answer(const GctlCommandResult *result);
+
+/*
+ * gctl_cmd_fetch_endpoint:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the forge context
+ * @endpoint: the path of a list, without a query
+ * @error: return location for a #GError
+ *
+ * Reads every page of a list that is no kind of its own.
+ *
+ * Returns: (transfer full) (nullable) (element-type JsonNode): the
+ *     entries, none in a dry run, or %NULL with @error set
+ */
+GPtrArray *
+gctl_cmd_fetch_endpoint(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	const gchar       *endpoint,
+	GError           **error
+);
+
+/*
  * gctl_cmd_prepare_params:
  * @app: the #GctlApp instance
  * @forge: the forge module

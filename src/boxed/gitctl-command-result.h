@@ -40,6 +40,7 @@ struct _GctlCommandResult
 	gchar    *stderr_text;
 	gchar   **argv;
 	gdouble   elapsed_seconds;
+	GBytes   *stdout_bytes;
 };
 
 /**
@@ -153,6 +154,29 @@ gdouble
 gctl_command_result_get_elapsed(const GctlCommandResult *self);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GctlCommandResult, gctl_command_result_free)
+
+/**
+ * gctl_command_result_set_stdout_bytes:
+ * @self: a #GctlCommandResult
+ * @bytes: (nullable): the output as it came
+ *
+ * Keeps the output beside its text, which has to be valid UTF-8.
+ */
+void
+gctl_command_result_set_stdout_bytes(
+	GctlCommandResult *self,
+	GBytes            *bytes
+);
+
+/**
+ * gctl_command_result_get_stdout_bytes:
+ * @self: a #GctlCommandResult
+ *
+ * Returns: (transfer none) (nullable): the output as it came, or %NULL if
+ *     only its text is known
+ */
+GBytes *
+gctl_command_result_get_stdout_bytes(const GctlCommandResult *self);
 
 G_END_DECLS
 

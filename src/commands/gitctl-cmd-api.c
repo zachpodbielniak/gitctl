@@ -286,13 +286,8 @@ gctl_cmd_api(
 		return 1;
 	}
 
-	{
-		const gchar *stdout_text;
-
-		stdout_text = gctl_command_result_get_stdout(result);
-		if (stdout_text != NULL && stdout_text[0] != '\0')
-			g_print("%s", stdout_text);
-	}
+	gctl_output_write_answer(gctl_command_result_get_stdout_bytes(result),
+	                         gctl_command_result_get_stdout(result));
 
 	return 0;
 }
