@@ -751,6 +751,79 @@ gctl_cmd_add_namespace_id(
 );
 
 /*
+ * gctl_cmd_prepare_params:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the context the request will be sent with
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): the request parameters, which this completes
+ * @error: return location for a #GError
+ *
+ * Adds what the forge needs and the user did not give: the id of a
+ * release, label or user that was named ("number", "label_ids",
+ * "assignee_ids"), the colour of a label, the branches of a pull request.
+ * Most requests need nothing.  In a dry run an id is a placeholder, and
+ * a note says so.
+ *
+ * Returns: %FALSE with @error set if the request must not be sent
+ */
+gboolean
+gctl_cmd_prepare_params(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GError           **error
+);
+
+/*
+ * gctl_cmd_sets_labels_apart:
+ * @forge: the forge module
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): the prepared request parameters
+ *
+ * Returns: whether gctl_cmd_set_issue_labels() has to follow the request
+ */
+gboolean
+gctl_cmd_sets_labels_apart(
+	GctlForge        *forge,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	GHashTable       *params
+);
+
+/*
+ * gctl_cmd_set_issue_labels:
+ * @app: the #GctlApp instance
+ * @forge: the module of Forgejo or Gitea
+ * @context: the repository
+ * @params: the prepared request parameters
+ * @error: return location for a #GError
+ *
+ * Replaces the labels of an issue.
+ *
+ * Returns: (transfer full) (nullable): the answer
+ */
+GctlCommandResult *
+gctl_cmd_set_issue_labels(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GHashTable        *params,
+	GError           **error
+);
+
+gboolean
+gctl_cmd_remote_is_context_repo(
+	GctlConfig       *config,
+	GctlForgeContext *context
+);
+
+/*
  * gctl_cmd_forge_call_for_answer:
  * @app: the #GctlApp instance
  * @forge: the forge module

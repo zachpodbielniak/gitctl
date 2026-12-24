@@ -259,7 +259,9 @@ gctl_cmd_forge_call_for_answer(
 	GError           **error
 ){
 	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
 	GctlHttpClient *http;
+	gboolean labels_apart;
 
 	/* the request may fail before it reaches the client */
 	if (answer != NULL)
@@ -280,13 +282,39 @@ gctl_cmd_forge_call_for_answer(
 	    !gctl_cmd_add_namespace_id(app, forge, context, params, error))
 		return NULL;
 
+	if (!gctl_cmd_prepare_params(app, forge, context, kind, verb, params,
+	                             error))
+		return NULL;
+
+	/* Forgejo and Gitea change the labels of an issue by another request */
+	labels_apart = gctl_cmd_sets_labels_apart(forge, kind, verb, params);
+	if (labels_apart && gctl_api_param(params, "title") == NULL &&
+	    gctl_api_param(params, "body") == NULL &&
+	    gctl_api_param(params, "assignee") == NULL)
+		return gctl_cmd_set_issue_labels(app, forge, context, params,
+		                                 error);
+
 	req = gctl_forge_build_request(
 		forge, kind, verb, context, params, error);
 	if (req == NULL)
 		return NULL;
 
-	return gctl_http_client_send_for_answer(
+	result = gctl_http_client_send_for_answer(
 		http, req, gctl_forge_get_forge_type(forge), answer, error);
+	if (labels_apart && result != NULL &&
+	    gctl_command_result_get_exit_code(result) == 0) {
+		g_autoptr(GctlCommandResult) labels = NULL;
+
+		labels = gctl_cmd_set_issue_labels(app, forge, context, params,
+		                                   error);
+		if (labels == NULL ||
+		    gctl_command_result_get_exit_code(labels) != 0) {
+			g_printerr("note: the issue was changed, but not its "
+			           "labels\n");
+			return (GctlCommandResult *)g_steal_pointer(&labels);
+		}
+	}
+	return (GctlCommandResult *)g_steal_pointer(&result);
 }
 
 GctlForgeContext *
@@ -1598,7 +1626,7 @@ remote_is_ssh(const gchar *remote_url)
 }
 
 /*
- * remote_is_context_repo:
+ * gctl_cmd_remote_is_context_repo:
  * @config: the configuration, for the forge's host names
  * @context: the context, with any -R repository already applied
  *
@@ -1608,8 +1636,8 @@ remote_is_ssh(const gchar *remote_url)
  *
  * Returns: %TRUE if both are the same repository on the same host
  */
-static gboolean
-remote_is_context_repo(
+gboolean
+gctl_cmd_remote_is_context_repo(
 	GctlConfig       *config,
 	GctlForgeContext *context
 ){
@@ -1664,7 +1692,7 @@ checkout_fetch_source(
 	config = gctl_app_get_config(app);
 	if (!gctl_context_resolver_get_forced_repo(
 	        gctl_app_get_resolver(app), NULL, NULL) ||
-	    remote_is_context_repo(config, context))
+	    gctl_cmd_remote_is_context_repo(config, context))
 		return g_strdup(gctl_config_get_default_remote(config));
 
 	host = gctl_forge_context_get_host(context);

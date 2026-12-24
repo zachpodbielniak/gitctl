@@ -108,6 +108,22 @@ json_keys(
 	return gctl_api_json_object_from_params(params, keys);
 }
 
+/*
+ * edits_as_issue:
+ * @params: (nullable): the parameters of a pull request edit
+ *
+ * A pull request is an issue on GitHub, and only the request for the
+ * issue takes assignees and labels.
+ *
+ * Returns: whether the edit has to go there
+ */
+static gboolean
+edits_as_issue(GHashTable *params)
+{
+	return gctl_api_param(params, "assignee") != NULL ||
+	       gctl_api_param(params, "label") != NULL;
+}
+
 static gchar *
 github_build_body(
 	GctlResourceKind  kind,
@@ -116,8 +132,7 @@ github_build_body(
 ){
 	static const gchar *pr_create[] = { "title", "body", "head", "base", "draft", NULL };
 	static const gchar *pr_edit[] = { "title", "body", "base", NULL };
-	static const gchar *issue_create[] = { "title", "body", NULL };
-	static const gchar *issue_edit[] = { "title", "body", NULL };
+	static const gchar *issue_text[] = { "title", "body", NULL };
 	static const gchar *repo_create[] = { "name", "description", "private", "homepage", NULL };
 	static const gchar *release_create[] = { "tag_name", "name", "body", "draft", "prerelease", NULL };
 	static const gchar *label_create[] = { "name", "color", "description", NULL };
@@ -178,12 +193,19 @@ github_build_body(
 
 	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_CREATE)
 		return json_keys(params, pr_create);
-	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT)
+	if (verb == GCTL_VERB_EDIT &&
+	    kind == GCTL_RESOURCE_KIND_PR && !edits_as_issue(params))
 		return json_keys(params, pr_edit);
-	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_CREATE)
-		return json_keys(params, issue_create);
-	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_EDIT)
-		return json_keys(params, issue_edit);
+	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
+	    (verb == GCTL_VERB_EDIT || verb == GCTL_VERB_CREATE)) {
+		gchar *json;
+
+		json = json_keys(params, issue_text);
+		json = gctl_api_json_add_list(json, "assignees",
+			gctl_api_param(params, "assignee"), FALSE);
+		return gctl_api_json_add_list(json, "labels",
+			gctl_api_param(params, "label"), FALSE);
+	}
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE)
 		return json_keys(params, repo_create);
 	if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
@@ -303,6 +325,9 @@ github_forge_build_request(
 	GHashTable         *params,
 	GError            **error
 ){
+	static const gchar * const merge_methods[] = {
+		"merge", "squash", "rebase", NULL
+	};
 	g_autofree gchar *body = NULL;
 	const gchar *path;
 
@@ -318,10 +343,17 @@ github_forge_build_request(
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/repos/{owner}/{repo}/pulls", params, body);
 		case GCTL_VERB_EDIT:
+			if (edits_as_issue(params))
+				return req(context, "PATCH", "/repos/{owner}/{repo}/issues/{number}", params, body);
+			return req(context, "PATCH", "/repos/{owner}/{repo}/pulls/{number}", params, body);
 		case GCTL_VERB_CLOSE:
 		case GCTL_VERB_REOPEN:
 			return req(context, "PATCH", "/repos/{owner}/{repo}/pulls/{number}", params, body);
 		case GCTL_VERB_MERGE:
+			if (!gctl_api_check_merge_method("GitHub",
+			        gctl_api_param(params, "strategy"),
+			        merge_methods, error))
+				return NULL;
 			return req(context, "PUT", "/repos/{owner}/{repo}/pulls/{number}/merge", params, body);
 		case GCTL_VERB_COMMENT:
 			return req(context, "POST", "/repos/{owner}/{repo}/issues/{number}/comments", params, body);
@@ -425,6 +457,13 @@ github_forge_build_request(
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/repos/{owner}/{repo}/releases", params, body);
 		case GCTL_VERB_DELETE:
+			/* {number} would stand for the tag, which is no id */
+			if (gctl_api_param(params, "number") == NULL) {
+				g_set_error_literal(error, GCTL_ERROR,
+					GCTL_ERROR_INVALID_ARGS,
+					"deleting a release on GitHub needs its id");
+				return NULL;
+			}
 			return req(context, "DELETE", "/repos/{owner}/{repo}/releases/{number}", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
@@ -466,6 +505,8 @@ github_forge_build_request(
 		case GCTL_VERB_LIST:
 			return req(context, "GET", "/notifications", params, NULL);
 		case GCTL_VERB_READ:
+			if (gctl_api_param(params, "number") != NULL)
+				return req(context, "PATCH", "/notifications/threads/{number}", params, NULL);
 			return req(context, "PUT", "/notifications", params, "{}");
 		default:
 			set_unsupported(error, resource, verb);

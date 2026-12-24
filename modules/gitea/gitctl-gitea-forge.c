@@ -113,10 +113,9 @@ gitea_build_body(
 	GctlVerb          verb,
 	GHashTable       *params
 ){
-	static const gchar *pr_create[] = { "title", "body", "head", "base", "draft", NULL };
+	static const gchar *pr_create[] = { "title", "body", "head", "base", NULL };
 	static const gchar *pr_edit[] = { "title", "body", "base", NULL };
-	static const gchar *issue_create[] = { "title", "body", NULL };
-	static const gchar *issue_edit[] = { "title", "body", NULL };
+	static const gchar *issue_text[] = { "title", "body", NULL };
 	static const gchar *repo_create[] = { "name", "description", "private", "homepage", NULL };
 	static const gchar *release_create[] = { "tag_name", "name", "body", "draft", "prerelease", NULL };
 	static const gchar *label_create[] = { "name", "color", "description", NULL };
@@ -151,7 +150,7 @@ gitea_build_body(
 			g_autofree gchar *esc = NULL;
 
 			esc = gctl_api_json_escape(val);
-			return g_strdup_printf("{\"merge_method\":\"%s\"}", esc);
+			return g_strdup_printf("{\"do\":\"%s\"}", esc);
 		}
 	}
 
@@ -162,7 +161,7 @@ gitea_build_body(
 
 		action = gctl_api_param(params, "action");
 		if (g_strcmp0(action, "approve") == 0)
-			event = "APPROVE";
+			event = "APPROVED";
 		else if (g_strcmp0(action, "request-changes") == 0)
 			event = "REQUEST_CHANGES";
 		else
@@ -183,12 +182,20 @@ gitea_build_body(
 
 	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_CREATE)
 		return json_keys(params, pr_create);
-	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT)
-		return json_keys(params, pr_edit);
-	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_CREATE)
-		return json_keys(params, issue_create);
-	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_EDIT)
-		return json_keys(params, issue_edit);
+	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
+	    (verb == GCTL_VERB_EDIT || verb == GCTL_VERB_CREATE)) {
+		gchar *json;
+
+		json = json_keys(params,
+			kind == GCTL_RESOURCE_KIND_PR ? pr_edit : issue_text);
+		json = gctl_api_json_add_list(json, "assignees",
+			gctl_api_param(params, "assignee"), FALSE);
+		/* the edit of an issue takes no labels, see the command */
+		if (kind == GCTL_RESOURCE_KIND_PR || verb == GCTL_VERB_CREATE)
+			json = gctl_api_json_add_list(json, "labels",
+				gctl_api_param(params, "label_ids"), TRUE);
+		return json;
+	}
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE)
 		return json_keys(params, repo_create);
 	if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
@@ -247,6 +254,10 @@ gitea_forge_build_request(
 	GHashTable         *params,
 	GError            **error
 ){
+	static const gchar * const merge_methods[] = {
+		"merge", "rebase", "rebase-merge", "squash",
+		"fast-forward-only", NULL
+	};
 	g_autofree gchar *body = NULL;
 	const gchar *path;
 
@@ -266,7 +277,11 @@ gitea_forge_build_request(
 		case GCTL_VERB_REOPEN:
 			return req(context, "PATCH", "/repos/{owner}/{repo}/pulls/{number}", params, body);
 		case GCTL_VERB_MERGE:
-			return req(context, "PUT", "/repos/{owner}/{repo}/pulls/{number}/merge", params, body);
+			if (!gctl_api_check_merge_method("Gitea",
+			        gctl_api_param(params, "strategy"),
+			        merge_methods, error))
+				return NULL;
+			return req(context, "POST", "/repos/{owner}/{repo}/pulls/{number}/merge", params, body);
 		case GCTL_VERB_COMMENT:
 			return req(context, "POST", "/repos/{owner}/{repo}/issues/{number}/comments", params, body);
 		case GCTL_VERB_REVIEW:
@@ -376,7 +391,7 @@ gitea_forge_build_request(
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/repos/{owner}/{repo}/releases", params, body);
 		case GCTL_VERB_DELETE:
-			return req(context, "DELETE", "/repos/{owner}/{repo}/releases/{number}", params, NULL);
+			return req(context, "DELETE", "/repos/{owner}/{repo}/releases/tags/{tag}", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
 			return NULL;
@@ -430,6 +445,8 @@ gitea_forge_build_request(
 		case GCTL_VERB_LIST:
 			return req(context, "GET", "/notifications", params, NULL);
 		case GCTL_VERB_READ:
+			if (gctl_api_param(params, "number") != NULL)
+				return req(context, "PATCH", "/notifications/threads/{number}", params, NULL);
 			return req(context, "PUT", "/notifications", params, "{}");
 		default:
 			set_unsupported(error, resource, verb);

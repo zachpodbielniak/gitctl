@@ -672,6 +672,76 @@ gctl_api_rename_params(
 }
 
 /**
+ * gctl_api_json_add_list:
+ * @object: (transfer full) (nullable): a JSON object, or %NULL for none
+ * @key: the member to add
+ * @csv: (nullable): the elements, separated by commas; "" is an empty
+ *     list, %NULL adds nothing
+ * @as_numbers: write an element as a number if it is one
+ *
+ * Adds an array to an object that was built as text.
+ *
+ * Returns: (transfer full) (nullable): the object with the member
+ */
+gchar *
+gctl_api_json_add_list(
+	gchar        *object,
+	const gchar  *key,
+	const gchar  *csv,
+	gboolean      as_numbers
+){
+	g_autofree gchar *old = object;
+	g_autofree gchar *list = NULL;
+	gsize len;
+
+	if (csv == NULL)
+		return (gchar *)g_steal_pointer(&old);
+
+	if (as_numbers && strspn(csv, G_CSET_DIGITS ",") == strlen(csv))
+		list = g_strdup_printf("[%s]", csv);
+	else
+		list = gctl_api_json_csv_array(csv);
+
+	len = old != NULL ? strlen(old) : 0;
+	if (len < 3)
+		return g_strdup_printf("{\"%s\":%s}", key, list);
+	return g_strdup_printf("%.*s,\"%s\":%s}", (gint)(len - 1), old, key,
+	                       list);
+}
+
+/**
+ * gctl_api_check_merge_method:
+ * @forge_name: the forge's display name
+ * @method: (nullable): what the user asked for
+ * @methods: (array zero-terminated=1): what the forge has
+ * @error: (nullable): return location for a #GError
+ *
+ * A method the forge does not have must not become its default: a merge
+ * cannot be taken back (VENTURE #1006).
+ *
+ * Returns: %FALSE with @error set if the forge does not have @method
+ */
+gboolean
+gctl_api_check_merge_method(
+	const gchar         *forge_name,
+	const gchar         *method,
+	const gchar * const *methods,
+	GError             **error
+){
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *known = NULL;
+
+	if (method == NULL || g_strv_contains(methods, method))
+		return TRUE;
+	shown = gctl_arg_for_message(method);
+	known = g_strjoinv(", ", (gchar **)methods);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		"unknown merge method '%s' (valid on %s: %s); nothing was "
+		"merged", shown, forge_name, known);
+	return FALSE;
+}
+
+/**
  * gctl_api_gitea_repo_edit_json:
  * @params: (nullable): the repo edit params: `description`,
  *     `default_branch`, `visibility` ("public" or "private"),

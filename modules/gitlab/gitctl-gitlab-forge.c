@@ -251,6 +251,7 @@ gitlab_build_body(
 		{ "enable_wiki",   "wiki_access_level" }
 	};
 	const gchar *val;
+	gchar *json;
 	GString *out;
 	gboolean first;
 	guint i;
@@ -269,8 +270,14 @@ gitlab_build_body(
 		return g_strdup("{\"state_event\":\"close\"}");
 	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_REOPEN)
 		return g_strdup("{\"state_event\":\"reopen\"}");
-	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_MERGE)
-		return g_strdup("{}");
+	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_MERGE) {
+		/* without "squash" the merge request's own setting holds */
+		val = gctl_api_param(params, "strategy");
+		if (val == NULL)
+			return g_strdup("{}");
+		return g_strdup_printf("{\"squash\":%s}",
+			strcmp(val, "squash") == 0 ? "true" : "false");
+	}
 	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
 	    verb == GCTL_VERB_COMMENT)
 	{
@@ -302,12 +309,15 @@ gitlab_build_body(
 	} else if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT) {
 		ADD_STR("title", "title");
 		ADD_STR("description", "body");
+		ADD_STR("labels", "label");
 	} else if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_CREATE) {
 		ADD_STR("title", "title");
 		ADD_STR("description", "body");
+		ADD_STR("labels", "label");
 	} else if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_EDIT) {
 		ADD_STR("title", "title");
 		ADD_STR("description", "body");
+		ADD_STR("labels", "label");
 	} else if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE) {
 		ADD_STR("name", "name");
 		/*
@@ -408,13 +418,18 @@ gitlab_build_body(
 
 #undef ADD_STR
 
-	if (first) {
-		g_string_free(out, TRUE);
-		return NULL;
-	}
-
-	g_string_append_c(out, '}');
-	return g_string_free(out, FALSE);
+	if (first)
+		g_string_truncate(out, 0);
+	else
+		g_string_append_c(out, '}');
+	json = g_string_free(out, FALSE);
+	if (first)
+		g_clear_pointer(&json, g_free);
+	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
+	    (verb == GCTL_VERB_CREATE || verb == GCTL_VERB_EDIT))
+		json = gctl_api_json_add_list(json, "assignee_ids",
+			gctl_api_param(params, "assignee_ids"), TRUE);
+	return json;
 }
 
 /*
@@ -508,6 +523,9 @@ gitlab_forge_build_request(
 	GHashTable         *params,
 	GError            **error
 ){
+	static const gchar * const merge_methods[] = {
+		"merge", "squash", NULL
+	};
 	g_autofree gchar *body = NULL;
 
 	/* refuse an event GitLab cannot subscribe to */
@@ -531,11 +549,16 @@ gitlab_forge_build_request(
 		case GCTL_VERB_REOPEN:
 			return req(context, "PUT", "/projects/{project}/merge_requests/{number}", params, body);
 		case GCTL_VERB_MERGE:
+			/* a rebase is another request there, and no merge */
+			if (!gctl_api_check_merge_method("GitLab",
+			        gctl_api_param(params, "strategy"),
+			        merge_methods, error))
+				return NULL;
 			return req(context, "PUT", "/projects/{project}/merge_requests/{number}/merge", params, body);
 		case GCTL_VERB_COMMENT:
 			return req(context, "POST", "/projects/{project}/merge_requests/{number}/notes", params, body);
 		case GCTL_VERB_DIFF:
-			return req(context, "GET", "/projects/{project}/merge_requests/{number}/diffs", params, NULL);
+			return req(context, "GET", "/projects/{project}/merge_requests/{number}/raw_diffs", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
 			return NULL;
@@ -671,6 +694,8 @@ gitlab_forge_build_request(
 		case GCTL_VERB_LIST:
 			return req(context, "GET", "/todos", params, NULL);
 		case GCTL_VERB_READ:
+			if (gctl_api_param(params, "number") != NULL)
+				return req(context, "POST", "/todos/{number}/mark_as_done", params, NULL);
 			return req(context, "POST", "/todos/mark_as_done", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);

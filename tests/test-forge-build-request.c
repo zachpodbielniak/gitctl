@@ -494,9 +494,9 @@ test_gitea_webhook_create(void)
 	check_webhook_create(GCTL_FORGE_TYPE_GITEA, "type", "gitea");
 }
 
-/* pr merge --strategy is escaped */
+/* Forgejo's merge is a POST with "Do" (VENTURE #1006) */
 static void
-test_forgejo_merge_strategy_escaped(void)
+test_forgejo_merge_method(void)
 {
 	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GctlHttpRequest) req = NULL;
@@ -506,17 +506,18 @@ test_forgejo_merge_strategy_escaped(void)
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("number"), g_strdup("7"));
 	g_hash_table_insert(params, g_strdup("strategy"),
-		g_strdup("squash\"x"));
+		g_strdup("squash"));
 
 	req = build_kind(GCTL_FORGE_TYPE_FORGEJO, GCTL_RESOURCE_KIND_PR,
 		GCTL_VERB_MERGE, params);
 	if (req == NULL)
 		return;
+	g_assert_cmpstr(gctl_http_request_get_method(req), ==, "POST");
 
 	parser = body_object(req);
 	obj = json_node_get_object(json_parser_get_root(parser));
-	g_assert_cmpstr(json_object_get_string_member(obj, "merge_method"),
-		==, "squash\"x");
+	g_assert_cmpstr(json_object_get_string_member(obj, "Do"),
+		==, "squash");
 }
 
 /* the exported escaper keeps UTF-8 and escapes the rest */
@@ -1256,7 +1257,9 @@ test_boolean_keys_stay_boolean(gconstpointer data)
 	guint i;
 	guint j;
 
-	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	/* the first case: only GitHub has a draft that is not in the title */
+	for (i = type == GCTL_FORGE_TYPE_GITHUB ? 0 : 1;
+	     i < G_N_ELEMENTS(cases); i++)
 		for (j = 0; j < G_N_ELEMENTS(literal_texts); j++)
 			check_typed_member(type, &cases[i], literal_texts[j],
 				G_TYPE_BOOLEAN);
@@ -1339,8 +1342,8 @@ main(
 	g_test_add_func("/api-util/json-redact-names",
 		test_api_json_redact_names);
 	g_test_add_func("/api-util/clean-token", test_api_clean_token);
-	g_test_add_func("/forge-request/forgejo/merge-strategy-escaped",
-		test_forgejo_merge_strategy_escaped);
+	g_test_add_func("/forge-request/forgejo/merge-method",
+		test_forgejo_merge_method);
 	g_test_add_func("/api-util/json-escape", test_api_json_escape);
 	g_test_add_func("/forge-request/github/release-create",
 		test_github_release_create);
