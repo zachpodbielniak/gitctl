@@ -4651,7 +4651,9 @@ test_proxy(Fixture *fx, gconstpointer data)
 	/* a desktop session has its own proxy settings, not the variables */
 	const gchar *env[] = { "GITLAB_TOKEN=" SHARED,
 		"XDG_CURRENT_DESKTOP=", "no_proxy=", NULL, NULL,
-		NULL };
+		NULL, NULL };
+	g_autofree gchar *known_leaks = NULL;
+	g_autofree gchar *lsan = NULL;
 	g_autoptr(GSocketService) service = NULL;
 	g_autoptr(GInetAddress) loopback = NULL;
 	g_autoptr(GSocketAddress) any_port = NULL;
@@ -4692,6 +4694,14 @@ test_proxy(Fixture *fx, gconstpointer data)
 	https_proxy = g_strconcat("https_proxy", strchr(http_proxy, '='), NULL);
 	env[3] = http_proxy;
 	env[4] = https_proxy;
+
+	/* libproxy 0.5.12 leaks a URL for each lookup; this is for ASAN=1 */
+	known_leaks = g_build_filename(fx->tmpdir, "lsan.supp", NULL);
+	g_assert_true(g_file_set_contents(known_leaks,
+		"leak:px_manager_get_proxies_sync\n", -1, NULL));
+	lsan = g_strdup_printf(
+		"LSAN_OPTIONS=print_suppressions=0:suppressions=%s", known_leaks);
+	env[5] = lsan;
 	fx->env = env;
 	run_gitctl_without_token(fx, args);
 	fx->env = NULL;
