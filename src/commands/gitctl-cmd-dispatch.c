@@ -1357,6 +1357,177 @@ gctl_cmd_choose_mirror_password(
 	return TRUE;
 }
 
+/*
+ * add_url_login:
+ * @url: the URL of a mirror
+ * @username: (nullable): the user name
+ * @token: (nullable): the password
+ *
+ * Writes the credentials into an http or https URL, in place of any that
+ * are there.  Without a password @url is returned as it is, and so is an
+ * SSH address, where git uses no password.
+ *
+ * Returns: (transfer full): the URL, which is a secret with @token
+ */
+static gchar *
+add_url_login(
+	const gchar *url,
+	const gchar *username,
+	const gchar *token
+){
+	g_autofree gchar *user = NULL;
+	g_autofree gchar *password = NULL;
+	const gchar *start;
+	const gchar *host;
+	const gchar *at;
+
+	start = strstr(url, "://");
+	if (token == NULL || start == NULL ||
+	    g_ascii_strncasecmp(url, "http", 4) != 0)
+		return g_strdup(url);
+	start += strlen("://");
+	host = start;
+	at = g_strrstr_len(start, (gssize)strcspn(start, "/?#"), "@");
+	if (at != NULL)
+		host = at + 1;
+
+	/* a forge that has tokens takes any user name, but not none */
+	user = g_uri_escape_string(username != NULL && username[0] != '\0'
+		? username : "oauth2", NULL, FALSE);
+	password = g_uri_escape_string(token, NULL, FALSE);
+	return g_strdup_printf("%.*s%s:%s@%s", (gint)(start - url), url,
+		user, password, host);
+}
+
+gchar *
+gctl_cmd_build_push_mirror_body(
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *username,
+	const gchar   *token,
+	const gchar   *interval,
+	gboolean       sync_on_commit,
+	const gchar   *branch_filter,
+	gboolean       mask_token
+){
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autofree gchar *full_url = NULL;
+	gchar *json_str;
+
+	builder = json_builder_new();
+
+	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
+	    forge_type == GCTL_FORGE_TYPE_GITEA)
+	{
+		json_builder_begin_object(builder);
+
+		json_builder_set_member_name(builder, "remote_address");
+		json_builder_add_string_value(builder, url);
+
+		if (username != NULL)
+		{
+			json_builder_set_member_name(builder, "remote_username");
+			json_builder_add_string_value(builder, username);
+		}
+
+		if (token != NULL)
+		{
+			json_builder_set_member_name(builder, "remote_password");
+			json_builder_add_string_value(builder,
+			                              mask_token ? "***" : token);
+		}
+
+		json_builder_set_member_name(builder, "interval");
+		json_builder_add_string_value(builder, interval);
+
+		json_builder_set_member_name(builder, "sync_on_commit");
+		json_builder_add_boolean_value(builder, sync_on_commit);
+
+		/*
+		 * Forgejo stores the branch filter verbatim; omitting it
+		 * leaves the mirror pushing every branch.
+		 */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			json_builder_set_member_name(builder, "branch_filter");
+			json_builder_add_string_value(builder, branch_filter);
+		}
+
+		json_builder_end_object(builder);
+	}
+	else if (forge_type == GCTL_FORGE_TYPE_GITLAB)
+	{
+		json_builder_begin_object(builder);
+
+		/* GitLab takes the credentials in the URL only */
+		full_url = add_url_login(url, username,
+		                         mask_token && token != NULL
+		                             ? "***" : token);
+		json_builder_set_member_name(builder, "url");
+		json_builder_add_string_value(builder, full_url);
+
+		json_builder_set_member_name(builder, "enabled");
+		json_builder_add_boolean_value(builder, TRUE);
+
+		/* GitLab filters branches by regex rather than by glob */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			g_autofree gchar *regex = NULL;
+
+			regex = gctl_cmd_branch_filter_to_regex(branch_filter);
+			if (regex != NULL)
+			{
+				json_builder_set_member_name(
+					builder, "mirror_branch_regex");
+				json_builder_add_string_value(builder, regex);
+			}
+		}
+
+		json_builder_end_object(builder);
+	}
+	else
+	{
+		/* GitHub does not support push mirrors via API */
+		return NULL;
+	}
+
+	root = json_builder_get_root(builder);
+	gen = json_generator_new();
+	json_generator_set_root(gen, root);
+
+	json_str = json_generator_to_data(gen, NULL);
+	return json_str;
+}
+
+gboolean
+gctl_cmd_check_push_mirrors(
+	GctlForgeType  forge_type,
+	gchar        **branches,
+	const gchar   *option
+){
+	g_autofree gchar *filter = NULL;
+
+	if (forge_type == GCTL_FORGE_TYPE_GITHUB) {
+		g_printerr("error: push mirrors not supported on github: its "
+		           "API has none, so no request was sent\n");
+		return FALSE;
+	}
+
+	filter = gctl_cmd_normalize_branch_filter(branches);
+	if (branches != NULL && branches[0] != NULL && filter == NULL) {
+		g_printerr("error: %s names no branch; leave it out to mirror "
+		           "all of them\n", option);
+		return FALSE;
+	}
+	/* Gitea's push mirror API has no branch_filter field */
+	if (filter != NULL && forge_type == GCTL_FORGE_TYPE_GITEA)
+		g_printerr("warning: Gitea's push mirror API has no branch "
+		           "filter; %s will be ignored\n", option);
+	return TRUE;
+}
+
 gboolean
 gctl_cmd_choose_host_token(
 	GctlApp        *app,

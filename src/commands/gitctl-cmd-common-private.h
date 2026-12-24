@@ -1029,6 +1029,60 @@ gctl_cmd_prepare_mirror_destination(
 );
 
 /**
+ * gctl_cmd_build_push_mirror_body:
+ * @forge_type: the forge that does the pushing
+ * @url: the remote mirror URL
+ * @username: (nullable): authentication username
+ * @token: (nullable): authentication token / password
+ * @interval: the sync interval string (e.g. "8h0m0s")
+ * @sync_on_commit: whether to sync on every push
+ * @branch_filter: (nullable): comma-separated branch filter, e.g.
+ *     "master,hotfix*"; %NULL mirrors every branch
+ * @mask_token: if %TRUE, replaces the token with "***" (for dry-run)
+ *
+ * Builds the JSON request body that creates a push mirror:
+ *
+ * - Forgejo/Gitea: remote_address, remote_username, remote_password,
+ *   interval, sync_on_commit and branch_filter
+ * - GitLab: url with the credentials in it, enabled, and
+ *   mirror_branch_regex for a branch filter, since GitLab matches by
+ *   regex and not by glob.  It has no interval and mirrors after a push.
+ *
+ * Returns: (transfer full) (nullable): a JSON string, or %NULL if the
+ *     forge type does not support push mirrors
+ */
+gchar *
+gctl_cmd_build_push_mirror_body(
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *username,
+	const gchar   *token,
+	const gchar   *interval,
+	gboolean       sync_on_commit,
+	const gchar   *branch_filter,
+	gboolean       mask_token
+);
+
+/**
+ * gctl_cmd_check_push_mirrors:
+ * @forge_type: the forge that is to do the pushing
+ * @branches: (nullable) (array zero-terminated=1): the branch filter
+ * @option: the name of the option @branches came from
+ *
+ * To be asked before the first request of a command that adds push
+ * mirrors: nothing may be created or changed for a mirror that cannot
+ * be (VENTURE #1005).  Warns of a filter that the forge has no field for.
+ *
+ * Returns: %FALSE after printing the error if there can be no mirror
+ */
+gboolean
+gctl_cmd_check_push_mirrors(
+	GctlForgeType  forge_type,
+	gchar        **branches,
+	const gchar   *option
+);
+
+/**
  * gctl_cmd_check_host_token:
  * @app: the #GctlApp instance
  * @forge_type: forge of @host

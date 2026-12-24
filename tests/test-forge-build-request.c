@@ -642,7 +642,7 @@ test_gitlab_create_with_owner(void)
 	g_assert_cmpstr(gctl_http_request_get_url(req), ==,
 		"https://gitlab.com/api/v4/projects");
 	g_assert_cmpstr(gctl_http_request_get_body(req), ==,
-		"{\"name\":\"myrepo\",\"namespace_id\":42}");
+		"{\"name\":\"myrepo\",\"namespace_id\":42,\"path\":\"myrepo\"}");
 }
 
 /* without the id the project would land in the user's own namespace */
@@ -689,7 +689,7 @@ test_gitlab_create_without_owner(void)
 	g_assert_cmpstr(gctl_http_request_get_url(req), ==,
 		"https://gitlab.com/api/v4/projects");
 	g_assert_cmpstr(gctl_http_request_get_body(req), ==,
-		"{\"name\":\"myrepo\"}");
+		"{\"name\":\"myrepo\",\"path\":\"myrepo\"}");
 }
 
 static void

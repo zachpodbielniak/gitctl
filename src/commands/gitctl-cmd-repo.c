@@ -660,119 +660,6 @@ static gchar *opt_token_gitlab = NULL;
 static gchar *opt_token_forgejo = NULL;
 static gchar *opt_token_gitea = NULL;
 
-/* ── Push mirror body builder ────────────────────────────────────────── */
-
-/**
- * repo_build_push_mirror_body:
- * @forge_type: the source forge type
- * @url: the remote mirror URL
- * @token: (nullable): authentication token
- * @interval: the sync interval string (e.g. "8h0m0s")
- * @branch_filter: (nullable): comma-separated branch filter, e.g.
- *     "master,hotfix*"; %NULL mirrors every branch
- * @mask_token: if %TRUE, replaces the token with "***" (for dry-run)
- *
- * Builds a JSON request body for creating a push mirror on the source
- * forge, targeting the given URL.  GitLab matches branches by regex,
- * so the glob filter is translated before it is sent there.
- *
- * Returns: (transfer full) (nullable): a JSON string, or %NULL if the
- *     forge type does not support push mirrors
- */
-static gchar *
-repo_build_push_mirror_body(
-	GctlForgeType  forge_type,
-	const gchar   *url,
-	const gchar   *username,
-	const gchar   *token,
-	const gchar   *interval,
-	gboolean       sync_on_commit,
-	const gchar   *branch_filter,
-	gboolean       mask_token
-){
-	g_autoptr(JsonBuilder) builder = NULL;
-	g_autoptr(JsonGenerator) gen = NULL;
-	g_autoptr(JsonNode) root = NULL;
-	gchar *json_str;
-
-	builder = json_builder_new();
-
-	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
-	    forge_type == GCTL_FORGE_TYPE_GITEA)
-	{
-		json_builder_begin_object(builder);
-
-		json_builder_set_member_name(builder, "remote_address");
-		json_builder_add_string_value(builder, url);
-
-		if (username != NULL)
-		{
-			json_builder_set_member_name(builder, "remote_username");
-			json_builder_add_string_value(builder, username);
-		}
-
-		if (token != NULL)
-		{
-			json_builder_set_member_name(builder, "remote_password");
-			json_builder_add_string_value(builder,
-			                              mask_token ? "***" : token);
-		}
-
-		json_builder_set_member_name(builder, "interval");
-		json_builder_add_string_value(builder, interval);
-
-		json_builder_set_member_name(builder, "sync_on_commit");
-		json_builder_add_boolean_value(builder, sync_on_commit);
-
-		/* Omitted entirely means "mirror every branch" */
-		if (branch_filter != NULL && *branch_filter != '\0')
-		{
-			json_builder_set_member_name(builder, "branch_filter");
-			json_builder_add_string_value(builder, branch_filter);
-		}
-
-		json_builder_end_object(builder);
-	}
-	else if (forge_type == GCTL_FORGE_TYPE_GITLAB)
-	{
-		json_builder_begin_object(builder);
-
-		json_builder_set_member_name(builder, "url");
-		json_builder_add_string_value(builder, url);
-
-		json_builder_set_member_name(builder, "enabled");
-		json_builder_add_boolean_value(builder, TRUE);
-
-		/* GitLab filters branches by regex rather than by glob */
-		if (branch_filter != NULL && *branch_filter != '\0')
-		{
-			g_autofree gchar *regex = NULL;
-
-			regex = gctl_cmd_branch_filter_to_regex(branch_filter);
-			if (regex != NULL)
-			{
-				json_builder_set_member_name(
-					builder, "mirror_branch_regex");
-				json_builder_add_string_value(builder, regex);
-			}
-		}
-
-		json_builder_end_object(builder);
-	}
-	else
-	{
-		/* GitHub does not support push mirrors via API */
-		return NULL;
-	}
-
-	root = json_builder_get_root(builder);
-	gen = json_generator_new();
-	json_generator_set_root(gen, root);
-
-	json_str = json_generator_to_data(gen, NULL);
-	return json_str;
-}
-
 /* ── Mirror setup helper ─────────────────────────────────────────────── */
 
 /**
@@ -884,7 +771,7 @@ repo_add_push_mirror(
 		return;
 	}
 
-	body = repo_build_push_mirror_body(
+	body = gctl_cmd_build_push_mirror_body(
 		forge_type, url, username, token, "8h0m0s",
 		sync_on_commit, branch_filter, gctl_app_get_dry_run(app));
 	if (body == NULL)
@@ -1477,8 +1364,10 @@ repo_created_context(
  * Clones the new repository into the current directory.  An empty
  * repository gets git's own init.defaultBranch, so HEAD is pointed at
  * @branch for the first commit to land there.
+ *
+ * Returns: %FALSE after printing why there is no clone
  */
-static void
+static gboolean
 repo_clone_created(
 	GctlApp          *app,
 	GctlForgeContext *created,
@@ -1498,7 +1387,7 @@ repo_clone_created(
 	{
 		g_printerr("warning: could not determine clone URL: the forge "
 		           "has no default_host\n");
-		return;
+		return FALSE;
 	}
 	url = gctl_cmd_build_clone_url(
 		gctl_app_get_config(app),
@@ -1511,7 +1400,7 @@ repo_clone_created(
 	if (gctl_app_get_dry_run(app))
 	{
 		g_print("[dry-run] 'git' 'clone' '%s'\n", shown_url);
-		return;
+		return TRUE;
 	}
 
 	g_printerr("Cloning %s...\n", shown_url);
@@ -1519,9 +1408,9 @@ repo_clone_created(
 		G_SUBPROCESS_FLAGS_NONE, &error, "git", "clone", url, NULL);
 	if (clone_proc == NULL)
 	{
-		g_printerr("warning: could not spawn git clone: %s\n",
-		           error->message);
-		return;
+		g_printerr("error: the repository WAS created, but git clone "
+		           "could not be started: %s\n", error->message);
+		return FALSE;
 	}
 
 	/*
@@ -1531,12 +1420,12 @@ repo_clone_created(
 	 */
 	if (!g_subprocess_wait_check(clone_proc, NULL, NULL))
 	{
-		g_printerr("warning: clone failed\n");
-		return;
+		g_printerr("error: clone failed; the repository WAS created\n");
+		return FALSE;
 	}
 
 	if (branch == NULL)
-		return;
+		return TRUE;
 	ref = g_strdup_printf("refs/heads/%s", branch);
 	head_proc = g_subprocess_new(
 		G_SUBPROCESS_FLAGS_STDERR_SILENCE |
@@ -1544,6 +1433,7 @@ repo_clone_created(
 		NULL, "git", "-C", repo, "symbolic-ref", "HEAD", ref, NULL);
 	if (head_proc != NULL)
 		g_subprocess_wait(head_proc, NULL, NULL);
+	return TRUE;
 }
 
 /**
@@ -1699,6 +1589,11 @@ cmd_repo_create(
 	                               gctl_forge_context_get_forge_type(context),
 	                               gctl_forge_context_get_host(context)))
 		goto out;
+	if (opt_mirror_to != NULL &&
+	    !gctl_cmd_check_push_mirrors(
+	        gctl_forge_context_get_forge_type(context),
+	        opt_mirror_branches, "--mirror-branches"))
+		goto out;
 
 	result = gctl_cmd_send_verb(app, forge, context,
 		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_CREATE, params);
@@ -1738,8 +1633,9 @@ cmd_repo_create(
 	ret = 0;
 
 	/*
-	 * No forge takes the default branch in the create request, so it
-	 * is a separate, best-effort edit once the repository exists.
+	 * The default branch is a separate edit once the repository exists.
+	 * GitHub refuses it while there is no such branch, so only one that
+	 * was asked for on the command line makes the command fail.
 	 */
 	if (branch != NULL)
 	{
@@ -1754,6 +1650,24 @@ cmd_repo_create(
 		edit_result = gctl_cmd_forge_call(app, forge, created,
 			GCTL_RESOURCE_KIND_REPO, GCTL_VERB_EDIT,
 			edit_params, &edit_error);
+		if (edit_result == NULL ||
+		    gctl_command_result_get_exit_code(edit_result) != 0)
+		{
+			g_autofree gchar *shown = NULL;
+			const gchar *reason;
+
+			reason = edit_result != NULL
+				? gctl_command_result_get_stderr(edit_result)
+				: edit_error != NULL ? edit_error->message : NULL;
+			shown = gctl_arg_for_message(branch);
+			g_printerr("%s: the repository WAS created, but its "
+			           "default branch was not set to '%s': %s\n",
+			           default_branch != NULL ? "error" : "warning",
+			           shown, reason != NULL && reason[0] != '\0'
+			               ? reason : "the forge refused it");
+			if (default_branch != NULL)
+				ret = 1;
+		}
 	}
 
 	/*
@@ -1774,8 +1688,9 @@ cmd_repo_create(
 	                        is_private, is_public, mirror_branch_filter))
 		ret = 1;
 
-	if (clone_after || clone_ssh)
-		repo_clone_created(app, created, clone_ssh, branch);
+	if ((clone_after || clone_ssh) &&
+	    !repo_clone_created(app, created, clone_ssh, branch))
+		ret = 1;
 
 out:
 	g_free(description);
@@ -3574,7 +3489,10 @@ cmd_repo_migrate(
 		           "none without --mirror-back or --mirror-to\n",
 		           opt_migrate_sync_on_commit ? "--sync-on-commit"
 		                                      : "--mirror-branches");
-	if (!migrate_check_options(dest_forge_type))
+	if (!migrate_check_options(dest_forge_type) ||
+	    ((opt_migrate_mirror_back || opt_migrate_mirror_to != NULL) &&
+	     !gctl_cmd_check_push_mirrors(dest_forge_type,
+	         opt_mirror_branches, "--mirror-branches")))
 	{
 		ret = 1;
 		goto cleanup;

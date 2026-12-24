@@ -1354,7 +1354,7 @@ static const RepoCreateCase repo_create_cases[] = {
 	  "{\"full_name\":\"me/tools\",\"owner\":{\"login\":\"me\"}}",
 	  { "repo", "create", "tools", "--clone", NULL },
 	  "POST /api/v1/user/repos\n",
-	  "Cloning https://git.fake.test/me/tools.git...", 0 },
+	  "Cloning https://git.fake.test/me/tools.git...", 1 },
 	/* the response beats GITCTL_USER */
 	{ "visibility-and-branch", NULL, "someone",
 	  "{\"full_name\":\"me/tools\"}",
@@ -1392,7 +1392,7 @@ static const RepoCreateCase repo_create_cases[] = {
 	  "GET /api/v1/namespaces/dst\n"
 	  "PUT /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/projects/group/sub/tools/remote_mirrors\n",
-	  "Cloning https://git.fake.test/group/sub/tools.git...", 0 },
+	  "Cloning https://git.fake.test/group/sub/tools.git...", 1 },
 	{ "gitlab-namespace-only", "gitlab", NULL,
 	  "{\"namespace\":{\"full_path\":\"group/sub\"}}",
 	  { "repo", "create", "tools", "--private", NULL },
@@ -1466,7 +1466,7 @@ test_repo_create_steps(Fixture *fx, gconstpointer data)
 	g_assert_nonnull(strstr(fx->err, c->err_part));
 	g_assert_cmpint(fx->status, ==, c->status);
 	g_assert_null(strstr(fx->err, "lightsite"));
-	if (c->status != 0)
+	if (c->status != 0 && !g_str_has_prefix(c->err_part, "Cloning"))
 		g_assert_null(strstr(fx->err, "Cloning"));
 }
 
@@ -1519,7 +1519,7 @@ test_repo_create_failed_clone_keeps_head(Fixture *fx, gconstpointer data)
 
 	run_gitctl_without_token(fx, args);
 
-	g_assert_nonnull(strstr(fx->err, "warning: clone failed"));
+	g_assert_nonnull(strstr(fx->err, "error: clone failed"));
 	g_assert_true(g_file_get_contents(head, &after, NULL, NULL));
 	g_assert_cmpstr(after, ==, before);
 }
@@ -1602,7 +1602,7 @@ static const NamespaceCase gitlab_create_cases[] = {
 	  "POST /api/v1/projects\n"
 	  "PUT /api/v1/projects/group/sub/tools\n",
 	  { "POST /api/v1/projects {\"name\":\"tools\",\"namespace_id\":42,"
-	    "\"visibility\":\"private\"}\n", NULL },
+	    "\"path\":\"tools\",\"visibility\":\"private\"}\n", NULL },
 	  { "/api/v1/namespaces/group%2Fsub\n", NULL }, 0 },
 	{ "unknown-group", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"nogroup/tools\"}", NULL, NULL,
@@ -1638,13 +1638,13 @@ static const NamespaceCase gitlab_create_cases[] = {
 	  "{\"path_with_namespace\":\"me/tools\"}", NULL, NULL,
 	  { "repo", "create", "tools", NULL },
 	  "POST /api/v1/projects\n",
-	  { "POST /api/v1/projects {\"name\":\"tools\"}\n", NULL },
+	  { "POST /api/v1/projects {\"name\":\"tools\",\"path\":\"tools\"}\n", NULL },
 	  { NULL }, 0 },
 	{ "owner-is-user", "gitlab", "me",
 	  "{\"path_with_namespace\":\"me/tools\"}", NULL, NULL,
 	  { "repo", "create", "me/tools", NULL },
 	  "POST /api/v1/projects\n",
-	  { "POST /api/v1/projects {\"name\":\"tools\"}\n", NULL },
+	  { "POST /api/v1/projects {\"name\":\"tools\",\"path\":\"tools\"}\n", NULL },
 	  { NULL }, 0 },
 	{ "mirror-to", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"me/tools\"}", GROUP_SUB, NULL,
@@ -1654,7 +1654,7 @@ static const NamespaceCase gitlab_create_cases[] = {
 	  "POST /api/v1/projects\n"
 	  "POST /api/v1/projects/me/tools/remote_mirrors\n",
 	  { "POST /api/v1/projects {\"name\":\"copy\","
-	    "\"namespace_id\":42}\n", NULL },
+	    "\"namespace_id\":42,\"path\":\"copy\"}\n", NULL },
 	  { NULL }, 0 },
 	/* only a warning: the repository may exist already */
 	{ "mirror-to-unknown-group", "gitlab", NULL,
@@ -8882,6 +8882,7 @@ test_hunt(Fixture *fx, gconstpointer data)
 #define GL_ "gitlab"
 #define GT_ "gitea"
 #define NO_REPLY { NULL }
+#define MURL "https://other.test/a/b.git"
 /* "origin" is gone and the checkout has another remote */
 #define OTHER_REMOTE "git remote rename origin fork"
 
@@ -8937,6 +8938,65 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "target/api-no-repo", FJ_, { "-f", "forgejo", "api", "PUT",
 	  "/repos/{owner}/{repo}/x", NULL }, NO_REPLY, NULL, 1, NULL,
 	  "asks for a repository", "git remote remove origin" },
+	/* #1005: nothing is changed for a mirror that cannot be */
+	{ .name = "mirror/pull", FJ_, { "mirror", "add", "--url", MURL,
+	  "--direction", "pull", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "--direction 'pull' is not possible" },
+	{ .name = "mirror/github", GH_, { "mirror", "add", "--url", MURL,
+	  "--private", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "push mirrors not supported on github" },
+	{ .name = "mirror/no-source", FJ_, { "-f", "forgejo", "mirror", "add",
+	  "--url", MURL, NULL }, NO_REPLY, NULL, 1, NULL,
+	  "no repository given to mirror from",
+	  "git remote remove origin" },
+	{ .name = "mirror/branches-empty", FJ_, { "mirror", "add", "--url", MURL,
+	  "--branches", " , ", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "--branches names no branch" },
+	{ .name = "mirror/gitlab-login", GL_, { "mirror", "add", "--url",
+	  "https://old:pw@other.test/a/b.git", "--no-create-repo",
+	  "--token", "t/k@1", "--username", "me", NULL }, NO_REPLY,
+	  "POST /projects/o%2Fr/remote_mirrors {\"url\":"
+	  "\"https://me:t%2Fk%401@other.test/a/b.git\",\"enabled\":true}\n",
+	  0 },
+	{ .name = "mirror/gitlab-owner", GL_, { "mirror", "add", "--url", MURL,
+	  "--no-create-repo", "--token", "tk", "--interval", "1h", NULL },
+	  NO_REPLY, "POST /projects/o%2Fr/remote_mirrors {\"url\":"
+	  "\"https://a:tk@other.test/a/b.git\",\"enabled\":true}\n", 0,
+	  NULL, "--interval will be ignored" },
+	{ .name = "mirror/gitlab-ssh", GL_, { "mirror", "add", "--url",
+	  "ssh://git@other.test/a/b.git", "--no-create-repo", "--token", "tk",
+	  NULL }, NO_REPLY, "POST /projects/o%2Fr/remote_mirrors {\"url\":"
+	  "\"ssh://git@other.test/a/b.git\",\"enabled\":true}\n", 0 },
+	{ .name = "mirror/sync-one", FJ_, { "mirror", "sync", "7", NULL },
+	  NO_REPLY, NULL, 1, NULL, "leave the id out" },
+	{ .name = "mirror/sync-all", GT_, { "mirror", "sync", NULL }, NO_REPLY,
+	  "POST /repos/o/r/push_mirrors-sync\n", 0 },
+	{ .name = "mirror/sync-gitlab", GL_, { "mirror", "sync", NULL }, NO_REPLY,
+	  NULL, 1, NULL, "GitLab syncs one mirror at a time" },
+	{ .name = "mirror/sync-gitlab-one", GL_, { "mirror", "sync", "7", NULL },
+	  NO_REPLY, "POST /projects/o%2Fr/remote_mirrors/7/sync\n", 0 },
+	{ .name = "create/github-mirror", GH_, { "repo", "create", "r",
+	  "--mirror-to", MURL, NULL }, NO_REPLY, NULL, 1, NULL,
+	  "push mirrors not supported on github" },
+	{ .name = "create/migrate-github-mirror", GH_, { "repo", "migrate", MURL,
+	  "--to", "github", "--mirror-back", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "push mirrors not supported on github" },
+	{ .name = "create/gitea-branches", GT_, { "-n", "repo", "create", "r",
+	  "--mirror-to", MURL, "--mirror-branches", "main", NULL }, NO_REPLY,
+	  NULL, 0, NULL, "--mirror-branches will be ignored" },
+	{ .name = "create/branch-refused", FJ_, { "repo", "create", "r",
+	  "--default-branch", "trunk", NULL },
+	  { "POST *", "201 {\"full_name\":\"o/r\"}", "PATCH *",
+	    "422 {\"message\":\"no such branch\"}" },
+	  "POST /user/repos {\"name\":\"r\"}\n"
+	  "PATCH /repos/o/r {\"default_branch\":\"trunk\"}\n", 1, NULL,
+	  "default branch was not set to 'trunk'" },
+	{ .name = "create/gitlab-path", GL_, { "repo", "create", "my.site", NULL },
+	  { "POST *", "201 {\"path_with_namespace\":\"o/my.site\"}" },
+	  "POST /projects {\"name\":\"my.site\",\"path\":\"my.site\"}\n", 0 },
+	{ .name = "create/gitlab-name", GL_, { "repo", "create", "My Site", NULL },
+	  { "POST *", "201 {\"path_with_namespace\":\"o/my-site\"}" },
+	  "POST /projects {\"name\":\"My Site\"}\n", 0 },
 };
 
 static void

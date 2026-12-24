@@ -329,6 +329,15 @@ gitlab_build_body(
 				ADD_STR("namespace_id", "namespace_id");
 			}
 		}
+		/*
+		 * Without a path GitLab makes one from the name, and a dot
+		 * in it becomes a dash.  A name that is no path is left to
+		 * GitLab.
+		 */
+		val = gctl_api_param(params, "name");
+		if (val != NULL && val[strspn(val, G_CSET_a_2_z G_CSET_A_2_Z
+		        G_CSET_DIGITS "_.-")] == '\0')
+			ADD_STR("path", "name");
 		ADD_STR("description", "description");
 		val = gctl_api_param(params, "private");
 		if (val != NULL && g_strcmp0(val, "true") == 0) {
