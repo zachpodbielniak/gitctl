@@ -1976,7 +1976,7 @@ typedef struct {
 	const gchar *env[4];
 	const gchar *remote;		/* origin's URL */
 	const gchar *args[14];
-	const gchar *requests;		/* exactly what the server must see */
+	const gchar *requests;		/* exactly what the server must see, or NULL */
 	const gchar *raw[3];		/* parts of the requests' text */
 	gboolean shared;		/* a request carries SHARED */
 	const gchar *err[4];
@@ -2003,6 +2003,27 @@ typedef struct {
 	{ "[dry-run] GET https://", "auth: none (forge token withheld", \
 	  NULL }, 0
 
+#define DEFAULT_ENTRY(entry) \
+	"forges:\n  forgejo:\n    hosts:\n" \
+	"      - { host: git.fake.test, " entry " }\n" \
+	"    api_url: \"@API@\"\n"
+/* git.fake.test with an api_url, and more keys of the forge */
+#define WITH_URL(keys) TWO_HOSTS "    api_url: \"@API@\"\n" keys
+#define MOVED_ENV \
+	{ "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=second.fake.test", NULL }
+#define MOVED_LIST \
+	{ "-n", "repo", "list", "https://second.fake.test/acme", NULL }
+#define LIST_NEW { "-n", "repo", "list", "https://new.fake.test/acme", NULL }
+#define DRY_FORGEJO \
+	{ "-n", "--forge", "forgejo", "api", "GET", "/version", NULL }
+#define MOVED_TO(remote, args, url, source) \
+	remote, args, "", { NULL }, FALSE, \
+	{ "[dry-run] GET " url "\n", "auth: " source, NULL }, 0
+/* the request goes out as it is, without a token */
+#define DOTS_SENT \
+	NULL, { NULL }, FALSE, { "note: sending no token to ", "'..' in it", \
+	  NULL }, 1
+
 static const CredentialCase shared_token_cases[] = {
 	/* the default host is the first one, or the one named */
 	{ "first-host", TWO_HOSTS, FORGEJO_ENV,
@@ -2021,6 +2042,94 @@ static const CredentialCase shared_token_cases[] = {
 	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=second.fake.test",
 	    NULL },
 	  DRY_WITHHELD(GIT_REMOTE) },
+
+	/*
+	 * With an api_url, which is of the config's default_host: the host
+	 * in the variable has its own address and the variables' token
+	 * (VENTURE #956).
+	 */
+	{ "moved/checkout", WITH_URL(""), MOVED_ENV,
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "FORGEJO_TOKEN") },
+	{ "moved/url", WITH_URL(""), MOVED_ENV,
+	  MOVED_TO(GIT_REMOTE, MOVED_LIST,
+	           "https://second.fake.test/api/v1/users/acme/repos?per_page=30",
+	           "FORGEJO_TOKEN") },
+	{ "moved/url-no-api-url", TWO_HOSTS, MOVED_ENV,
+	  MOVED_TO(GIT_REMOTE, MOVED_LIST,
+	           "https://second.fake.test/api/v1/users/acme/repos?per_page=30",
+	           "FORGEJO_TOKEN") },
+	{ "moved/own-api-url",
+	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
+	  "      - { host: second.fake.test, api_url: \"https://api.fake.test/x"
+	  "\" }\n    api_url: \"@API@\"\n", MOVED_ENV,
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://api.fake.test/x/version",
+	           "FORGEJO_TOKEN") },
+	{ "moved/not-in-config", WITH_URL(""),
+	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=new.fake.test",
+	    NULL },
+	  MOVED_TO(GIT_REMOTE, LIST_NEW,
+	           "https://new.fake.test/api/v1/users/acme/repos?per_page=30",
+	           "FORGEJO_TOKEN") },
+	/* the config's own token does not follow */
+	{ "moved/config-token", WITH_URL("    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "none (forge token withheld") },
+	{ "moved/config-token-and-variable",
+	  WITH_URL("    token: " OWN "\n"), MOVED_ENV,
+	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "FORGEJO_TOKEN") },
+	{ "moved/config-token-stays", WITH_URL("    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	{ "moved/variable-does-not-stay", WITH_URL(""), MOVED_ENV,
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { NULL }, FALSE,
+	  { "note: sending no token to git.fake.test: ", "GITCTL_HOST_*",
+	    NULL }, 0 },
+	/* the ssh_host is the config's server */
+	{ "moved/alias", WITH_URL("    ssh_host: git-ssh\n    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  "git@git-ssh:acme/tools.git", { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	/* the variable names the config's server: nothing moves */
+	{ "moved/same-host", WITH_URL("    token: " SHARED "\n"),
+	  { "GITCTL_HOST_FORGEJO=Git.fake.test", NULL },
+	  GIT_REMOTE, { "api", "GET", "/version", NULL },
+	  "GET /api/v1/version\n", { "Authorization: token " SHARED "\n", NULL },
+	  TRUE, { NULL }, 0 },
+	{ "moved/host-of-api-url",
+	  "forges:\n  forgejo:\n    api_url: \"https://git.fake.test/x/api/v1\"\n"
+	  "    token: " SHARED "\n",
+	  { "GITCTL_HOST_FORGEJO=git.fake.test", NULL },
+	  MOVED_TO(GIT_REMOTE, DRY_FORGEJO, "https://git.fake.test/x/api/v1/version",
+	           "forge config token") },
+
+	/* a path that a gateway could read as another (VENTURE #955) */
+	{ "dots/api-encoded", WITH_URL(""), FORGEJO_ENV, GIT_REMOTE,
+	  { "api", "GET", "/..%2f..%2F..%2fb/x", NULL }, DOTS_SENT },
+	{ "dots/api-encoded-dots", WITH_URL(""), FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "api", "GET", "/%2e%2E/b/x", NULL }, "", { NULL }, FALSE,
+	  { "auth: none (forge token withheld", NULL }, 0 },
+	{ "dots/api-own-token", DEFAULT_ENTRY("token: " OWN), { NULL },
+	  GIT_REMOTE, { "api", "GET", "/..%2f..%2fb/x", NULL }, NULL, { NULL },
+	  FALSE, { NULL }, 1 },
+	{ "dots/not-a-component", WITH_URL(""), FORGEJO_ENV, GIT_REMOTE,
+	  { "-n", "api", "GET", "/repos/o/r/compare/a...b%2F..c", NULL },
+	  "", { NULL }, FALSE, { "auth: FORGEJO_TOKEN\n", NULL }, 0 },
+	{ "dots/remote-scp", WITH_URL("    ssh_host: git-ssh\n"), FORGEJO_ENV,
+	  "git@git-ssh:../../../../b/x/r.git", { "repo", "get", NULL },
+	  "", { NULL }, FALSE, { "'.' and '..' cannot name an owner", NULL }, 1 },
+	{ "dots/remote-name", WITH_URL("    ssh_host: git-ssh\n"), FORGEJO_ENV,
+	  "git@git-ssh:acme/...git", { "repo", "get", NULL },
+	  "", { NULL }, FALSE, { "'.' and '..' cannot name an owner", NULL }, 1 },
+	{ "dots/remote-https", WITH_URL(""), FORGEJO_ENV,
+	  "https://git.fake.test/a%2F..%2F..%2Fb/r.git", { "repo", "get", NULL },
+	  "", { NULL }, FALSE, { "'.' and '..' cannot name an owner", NULL }, 1 },
 
 	/* the token may also come from the config */
 	{ "config-token",
@@ -2099,10 +2208,6 @@ static const CredentialCase shared_token_cases[] = {
 #define SECOND_NO_URL(entry) \
 	"forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n" \
 	"      - { host: second.fake.test, " entry " }\n" \
-	"    api_url: \"@API@\"\n"
-#define DEFAULT_ENTRY(entry) \
-	"forges:\n  forgejo:\n    hosts:\n" \
-	"      - { host: git.fake.test, " entry " }\n" \
 	"    api_url: \"@API@\"\n"
 #define SENDS_OWN(remote) \
 	remote, { "api", "GET", "/version", NULL }, \
@@ -2193,6 +2298,15 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "add-ssh-alias", PLAIN_TWO, GITLAB_ENV,
 	  MIRROR_ADD("git@one-ssh:dst/copy.git"),
 	  MIRROR_POST, { PASSWORD(SHARED), NULL }, TRUE, { NULL }, 0 },
+	/* the config names its server only by api_url (VENTURE #990) */
+	{ "add-builtin-host",
+	  "forges:\n  gitea:\n    hosts: [git.fake.test]\n"
+	  "    api_url: \"@API@\"\n  forgejo:\n"
+	  "    api_url: \"https://private.fake.test/api/v1\"\n",
+	  FORGEJO_ENV, MIRROR_ADD("https://codeberg.org/o/r.git"),
+	  MIRROR_POST, { NULL }, FALSE,
+	  { "note: using no token for codeberg.org: FORGEJO_TOKEN belongs to ",
+	    "the server of its api_url", NULL }, 0 },
 	{ "add-second-host", PLAIN_TWO, GITLAB_ENV, MIRROR_ADD(TWO_URL),
 	  MIRROR_POST, { "\"remote_address\":\"" TWO_URL "\"", NULL }, FALSE,
 	  NO_TOKEN_NOTE, 0 },
@@ -2362,8 +2476,7 @@ static const CredentialCase host_record_cases[] = {
 	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
 	{ "own-token-no-api-url-override", SECOND_NO_URL("token: " OWN),
 	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
-	  SECOND_REMOTE, GET_VERSION,
-	  NOTHING_SENT("Set api_url on the entry of 'second.fake.test'") },
+	  DRY_SENT(SECOND_REMOTE, "host entry token") },
 	/* found before the source's repository is created */
 	{ "own-token-no-api-url-mirror-to",
 	  SECOND_NO_URL("token: " OWN), FORGEJO_ENV, GIT_REMOTE,
@@ -2629,7 +2742,11 @@ test_credential_case(Fixture *fx, gconstpointer data)
 		if (strstr(fx->err, part) == NULL)
 			g_error("not in stderr: %s\n%s", part, fx->err);
 	}
-	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	/* NULL: only that there was one */
+	if (c->requests != NULL)
+		g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	else
+		g_assert_cmpuint(fx->requests->len, >, 0);
 	g_assert_cmpint(fx->status, ==, c->status);
 
 	g_assert_null(strstr(fx->err, SHARED));
@@ -5472,6 +5589,11 @@ test_two_servers(TwoFixture *two, gconstpointer data)
 	  "api_url", "No mirror to it was added. Set api_url on the entry of " \
 	  "'dest.fake.test' under forges.forgejo.hosts", \
 	  "--no-create-repo", NULL }
+#define NOT_PRIVATE \
+	{ "error: me/x on dest.fake.test is not confirmed private", \
+	  "dest.fake.test", NULL }
+#define NOT_MADE \
+	{ "warning: repo creation on forgejo failed: ", "dest.fake.test", NULL }
 #define OTHER_PORT(port) \
 	{ "error: cannot ask for me/x on 127.0.0.1: the URL has port " port, \
 	  "No mirror to it was added", NULL }
@@ -5524,26 +5646,34 @@ static const TwoCase two_cases[] = {
 	  "git@fake-ssh-alias:me/copy.git"), FALSE,
 	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
 
-	/* GITCTL_HOST_FORGEJO=dest.fake.test does not move the api_url */
+	/*
+	 * GITCTL_HOST_FORGEJO=dest.fake.test: that host is asked at its own
+	 * address, which is not there, and never the config's server.
+	 */
 	{ "override/private", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
-	  X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	  X_URL), FALSE, "", "", NOT_PRIVATE, 1 },
 	{ "override/public", PLAIN_HOST, OVERRIDE_ADD("--public", "--url", X_URL),
-	  FALSE, "", "", NO_ADDRESS, 1 },
+	  FALSE, X_MIRROR, "", NOT_MADE, 0 },
 	{ "override/match", PLAIN_HOST, OVERRIDE_ADD("--url", X_URL), FALSE,
-	  X_GET, "", NO_ADDRESS, 1 },
+	  X_GET, "", NOT_PRIVATE, 1 },
 	{ "override/not-in-hosts", "", OVERRIDE_ADD("--public", "--url", X_URL),
 	  TRUE, X_MIRROR, "", { NULL }, 0 },
 	{ "override/create-private", PLAIN_HOST, { OVERRIDE, "repo",
 	  "create", "me/y",
 	  "--private", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
-	  NO_ADDRESS, 1 },
+	  NOT_PRIVATE, 1 },
 	{ "override/create-public", PLAIN_HOST, { OVERRIDE, "repo",
 	  "create", "me/y",
-	  "--public", "--mirror-to", X_URL, NULL }, FALSE, ALL_OF("y"), "",
-	  NO_ADDRESS, 1 },
+	  "--public", "--mirror-to", X_URL, NULL }, FALSE,
+	  ALL_OF("y") "POST /api/repos/me/y/push_mirrors\n", "", NOT_MADE, 0 },
 	/* without an ssh_host in the config, its getter has the override */
 	{ "override/no-ssh-host", PLAIN_HOST "      - fake-ssh-alias\n",
-	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, "", "", NO_ADDRESS, 1 },
+	  OVERRIDE_ADD("--public", "--url", X_URL), FALSE, X_MIRROR, "", NOT_MADE,
+	  0 },
+	/* its own api_url counts */
+	{ "override/own-api-url", HOST_ON("dest.fake.test",
+	  "http://127.0.0.1:@B@/api"), OVERRIDE_ADD("--private", "--url",
+	  X_URL), FALSE, X_MIRROR, ALL_OF("x"), { NULL }, 0 },
 	{ "override/default-host", PLAIN_HOST, OVERRIDE_ADD("--private", "--url",
 	  "https://git.fake.test/me/copy.git"), FALSE,
 	  ALL_OF("copy") X_MIRROR, "", { NULL }, 0 },
@@ -5553,9 +5683,7 @@ static const TwoCase two_cases[] = {
 	{ "override/list", PLAIN_HOST, { OVERRIDE, "repo",
 	  "list",
 	  "https://dest.fake.test/acme", NULL }, FALSE, "", "",
-	  { "error: host 'dest.fake.test' has no api_url, and forges.forgejo."
-	    "api_url is the address of the configured default_host", NULL },
-	  1 },
+	  { "error: HTTP request failed: ", "dest.fake.test", NULL }, 1 },
 	{ "override/list-default-host", PLAIN_HOST, { OVERRIDE, "repo",
 	  "list",
 	  "https://git.fake.test/acme", NULL }, FALSE,
@@ -7386,7 +7514,8 @@ test_server(OverlayFixture *ov, gconstpointer data)
 	if (c->url == NULL) {
 		server_run(ov, run, FALSE, NULL);
 		if (c->second != NULL)
-			g_assert_true(g_str_has_prefix(ov->fx.err,
+			/* the first file may have a warning */
+			g_assert_nonnull(strstr(ov->fx.err,
 				overlay_errors[run->way]));
 		g_assert_cmpint(ov->fx.status, ==, 1);
 		for (i = 0; c->err[i] != NULL; i++)
@@ -7419,6 +7548,9 @@ test_server(OverlayFixture *ov, gconstpointer data)
 #define NO_REQUEST NULL, NULL, NULL, NULL, 0
 #define FROM_CONFIG "forge config token"
 #define WITHHELD "none (forge token withheld: not for this address)"
+#define SSH_ONLY \
+	"warning: 'forges.forgejo' has an 'ssh_host' that is not of " \
+	"codeberg.org, and names no other server"
 #define NO_SERVER(keys) \
 	{ "'forges.forgejo' has " keys ", which replaces the server of an " \
 	  "earlier configuration file, but it names no server; add 'hosts: [NAME]', 'default_host' or " \
@@ -7516,10 +7648,52 @@ static const ServerCase server_cases[] = {
 	  FORGEJO("ssh_host: ssh.b.example, api_url: @B@"),
 	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 0, { NULL } },
 	{ "first/ssh-host", FJ, FORGEJO("ssh_host: ssh.x.example"), NULL,
-	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 1, { SSH_ONLY, NULL } },
+	{ "first/ssh-host-token", FJ,
+	  FORGEJO("ssh_host: ssh.x.example, token: tok-first"), NULL,
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 1, { SSH_ONLY, NULL } },
 	{ "first/ssh-host-second-file", FJ, "remote: origin\n",
 	  FORGEJO("ssh_host: ssh.x.example"),
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 1, { SSH_ONLY, NULL } },
+	/* a name of the built-in host itself, or one from ~/.ssh/config */
+	{ "first/ssh-host-of-builtin", "github", "GITHUB_TOKEN",
+	  "forges: { github: { ssh_host: SSH.github.com, token: tok-first } }\n",
+	  NULL, "https://api.github.com/user/repos", FROM_CONFIG, NULL, NULL, 0,
+	  { NULL } },
+	{ "first/ssh-host-alias", FJ,
+	  FORGEJO("ssh_host: berg, token: tok-first"), NULL,
+	  AT_CODEBERG, FROM_CONFIG, NULL, NULL, 0, { NULL } },
+
+	/* a server that gitctl cannot read (VENTURE #988) */
+	{ "unread/default-host", FJ,
+	  FORGEJO("default_host: [b.example], token: tok-first"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.default_host' is not a string", NULL } },
+	{ "unread/api-url", FJ,
+	  FORGEJO("api_url: { a: b }, token: tok-first"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.api_url' is not a string", NULL } },
+	{ "unread/ssh-host", FJ, FORGEJO("ssh_host: [b.example]"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.ssh_host' is not a string", NULL } },
+	{ "unread/entry-api-url", FJ,
+	  FORGEJO("hosts: [a.example, { host: b.example, api_url: [x] }]"), NULL,
+	  NO_REQUEST, { "'forges.forgejo.hosts[1].api_url' is not a string",
+	  NULL } },
+	{ "unread/merge", FJ, FORGEJO("hosts: [private.example]"),
+	  "base: &b { hosts: [b.example] }\n"
+	  "forges: { forgejo: { <<: *b, token: tok-second } }\n",
+	  NO_REQUEST, { "'forges.forgejo' has the merge key '<<'", NULL } },
+	{ "unread/section", FJ, "forges: { forgejo: b.example }\n", NULL,
+	  NO_REQUEST, { "'forges.forgejo' is not a mapping", NULL } },
+	{ "unread/forges", FJ, "forges: [forgejo]\n", NULL,
+	  NO_REQUEST, { "'forges' is not a mapping", NULL } },
+	{ "unread/document", FJ, "{}\n---\n" FORGEJO("hosts: [b.example]"),
+	  NULL, NO_REQUEST, { "more than one YAML document", NULL } },
+	{ "unread/null", FJ, "forges: { forgejo: }\n", NULL,
 	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "unread/unknown-keys", FJ, "forge: tok-x\n"
+	  FORGEJO("hosts: [{ host: b.example, apiurl: tok-y }], hots: tok-z"),
+	  NULL, AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1,
+	  { "warning: not known, so not used: 'forge', 'forges.forgejo.hots', "
+	    "'forges.forgejo.hosts[0].apiurl': ", NULL } },
 	{ "first/hosts", FJ, FORGEJO("hosts: "), NULL,
 	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
 	{ "first/empty-list", FJ, FORGEJO("hosts: [], token: tok-first"),
@@ -8038,12 +8212,12 @@ add_file_tests(void)
 {
 	static const ServerCase again = {
 		"again", FJ,
-		"remote: first\n" FORGEJO("ssh_host: ssh.x.example"), NULL,
+		"remote: first\n" FORGEJO("ssh_host: berg"), NULL,
 		AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL }
 	};
 	static const ServerCase later = {
 		"later", FJ,
-		"remote: first\n" FORGEJO("ssh_host: ssh.x.example"),
+		"remote: first\n" FORGEJO("ssh_host: berg"),
 		"remote: second\n",
 		NULL, NULL, NULL, NULL, 0, { NULL }
 	};

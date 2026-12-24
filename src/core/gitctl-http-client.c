@@ -90,6 +90,8 @@ forge_token_env_vars(GctlForgeType forge_type)
  * lookup_forge_token:
  * @self: a #GctlHttpClient
  * @forge_type: forge whose token to resolve
+ * @from_config: whether the config's token may be used
+ * @from_env: whether the variables' token may be used
  * @out_source: (out): where the token came from, for messages
  * @error: (nullable): return location for a #GError
  *
@@ -104,6 +106,8 @@ static gchar *
 lookup_forge_token(
 	GctlHttpClient  *self,
 	GctlForgeType    forge_type,
+	gboolean         from_config,
+	gboolean         from_env,
 	const gchar    **out_source,
 	GError         **error
 ){
@@ -111,7 +115,7 @@ lookup_forge_token(
 
 	*out_source = "none";
 
-	if (self->config != NULL) {
+	if (from_config && self->config != NULL) {
 		g_autoptr(GError) config_error = NULL;
 		const gchar *token;
 
@@ -127,6 +131,9 @@ lookup_forge_token(
 			return g_strdup(token);
 		}
 	}
+
+	if (!from_env)
+		return NULL;
 
 	for (env = forge_token_env_vars(forge_type); *env != NULL; env++) {
 		g_autoptr(GError) env_error = NULL;
@@ -206,6 +213,8 @@ lookup_token(
 	g_autofree gchar *unsent = NULL;
 	GctlConfig *config;
 	const gchar *forge_source;
+	gboolean takes_config;
+	gboolean takes_env;
 
 	choice->source = "none";
 
@@ -228,11 +237,16 @@ lookup_token(
 		return TRUE;
 	}
 
-	choice->takes_forge_token = gctl_config_url_takes_forge_token(
+	/* GITCTL_HOST_* can make them two servers */
+	takes_config = gctl_config_url_takes_forge_token(
 		config, forge_type, host, url);
+	takes_env = gctl_config_url_takes_env_token(
+		config, forge_type, host, url);
+	choice->takes_forge_token = takes_config || takes_env;
 	if (choice->takes_forge_token) {
 		choice->token = lookup_forge_token(
-			self, forge_type, &choice->source, &token_error);
+			self, forge_type, takes_config, takes_env,
+			&choice->source, &token_error);
 		if (token_error != NULL) {
 			g_autofree gchar *shown = NULL;
 
@@ -244,12 +258,13 @@ lookup_token(
 				"no request sent to %s: ", shown);
 			return FALSE;
 		}
-		return TRUE;
+		if (choice->token != NULL || (takes_config && takes_env))
+			return TRUE;
 	}
 
 	/* one that is not usable is not sent either: no error here */
 	unsent = lookup_forge_token(
-		self, forge_type, &forge_source, &token_error);
+		self, forge_type, TRUE, TRUE, &forge_source, &token_error);
 	choice->withheld = unsent != NULL || token_error != NULL;
 	return TRUE;
 }
@@ -313,8 +328,36 @@ request_host(const GctlHttpRequest *request)
 		: gctl_request_url_for_message(url);
 }
 
+/*
+ * has_dot_segment:
+ * @path: an encoded path
+ *
+ * Returns: %TRUE if @path has a "." or ".." component, encoded or not,
+ *     so that a server may read it as another path than it looks like
+ */
+static gboolean
+has_dot_segment(const gchar *path)
+{
+	g_autofree gchar *decoded = NULL;
+	g_auto(GStrv) parts = NULL;
+	guint i;
+
+	decoded = g_uri_unescape_string(path, NULL);
+	if (decoded == NULL)
+		return TRUE;
+
+	parts = g_strsplit(decoded, "/", -1);
+	for (i = 0; parts[i] != NULL; i++) {
+		if (g_strcmp0(parts[i], ".") == 0 ||
+		    g_strcmp0(parts[i], "..") == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /**
  * note_withheld:
+ * @self: a #GctlHttpClient
  * @forge_type: forge that owns the request
  * @request: the request
  *
@@ -323,27 +366,43 @@ request_host(const GctlHttpRequest *request)
  */
 static void
 note_withheld(
+	GctlHttpClient         *self,
 	GctlForgeType           forge_type,
 	const GctlHttpRequest  *request
 ){
 	static gboolean noted = FALSE;
+	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *host = NULL;
+	const gchar *forge_name;
 
 	if (noted)
 		return;
 	noted = TRUE;
 
 	host = request_host(request);
+	forge_name = gctl_forge_type_to_string(forge_type);
+	uri = g_uri_parse(gctl_http_request_get_url(request),
+		G_URI_FLAGS_ENCODED_PATH, NULL);
+	if (uri != NULL && has_dot_segment(g_uri_get_path(uri))) {
+		g_printerr("note: sending no token to %s: the path of the "
+			"request has '..' in it, so a server could take it "
+			"for an address outside of the API.\n", host);
+		return;
+	}
+
 	g_printerr(
 		"note: sending no token to %s: the forges.%s token (config "
 		"or environment) is only for the address of its "
 		"default_host and for its api_url. To authenticate, set "
 		"token or token_file on the forges.%s.hosts entry of this "
 		"host ({ host: %s, token_file: PATH }).\n",
-		host,
-		gctl_forge_type_to_string(forge_type),
-		gctl_forge_type_to_string(forge_type),
-		host);
+		host, forge_name, forge_name, host);
+	if (self->config != NULL &&
+	    gctl_config_get_moved_host(self->config, forge_type) != NULL)
+		g_printerr("note: the environment has GITCTL_HOST_* for %s, so "
+			"a token variable is for that host only, and the "
+			"config's token for the default_host in the config.\n",
+			forge_name);
 }
 
 /**
@@ -659,33 +718,6 @@ gctl_http_redirect_next(
 	hop->needs_api = !as_get && (has_body || !is_safe);
 	hop->uri = (GUri *)g_steal_pointer(&target);
 	return TRUE;
-}
-
-/*
- * has_dot_segment:
- * @path: an encoded path
- *
- * Returns: %TRUE if @path has a "." or ".." component, encoded or not,
- *     so that a server may read it as another path than it looks like
- */
-static gboolean
-has_dot_segment(const gchar *path)
-{
-	g_autofree gchar *decoded = NULL;
-	g_auto(GStrv) parts = NULL;
-	guint i;
-
-	decoded = g_uri_unescape_string(path, NULL);
-	if (decoded == NULL)
-		return TRUE;
-
-	parts = g_strsplit(decoded, "/", -1);
-	for (i = 0; parts[i] != NULL; i++) {
-		if (g_strcmp0(parts[i], ".") == 0 ||
-		    g_strcmp0(parts[i], "..") == 0)
-			return TRUE;
-	}
-	return FALSE;
 }
 
 /*
@@ -1385,7 +1417,7 @@ gctl_http_client_send_for_answer(
 	}
 
 	if (choice.withheld)
-		note_withheld(forge_type, request);
+		note_withheld(self, forge_type, request);
 
 	/* a failure before the first answer leaves it at 0 */
 	status = SOUP_STATUS_NONE;

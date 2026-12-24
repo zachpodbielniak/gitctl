@@ -1033,18 +1033,31 @@ test_config_host_credentials(void)
 	 * the alias of the configured one.
 	 */
 	g_setenv("GITCTL_HOST_FORGEJO", "second.example", TRUE);
-	g_assert_true(gctl_config_host_takes_forge_token(config, fj,
+	g_assert_true(gctl_config_host_takes_env_token(config, fj,
 		"second.example"));
-	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_host_takes_env_token(config, fj,
 		"git.ours.example"));
-	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_host_takes_env_token(config, fj,
 		"ours-ssh"));
+	/* the token in the config stays where it is */
+	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+		"second.example"));
+	g_assert_true(gctl_config_host_takes_forge_token(config, fj,
+		"git.ours.example"));
+	g_assert_true(gctl_config_host_takes_forge_token(config, fj,
+		"ours-ssh"));
+	g_assert_cmpstr(gctl_config_get_server_name(config, fj, "ours-ssh"),
+		==, "git.ours.example");
+	g_assert_cmpstr(gctl_config_get_ssh_name(config, fj,
+		"git.ours.example"), ==, "ours-ssh");
+	g_assert_cmpstr(gctl_config_get_ssh_name(config, fj,
+		"second.example"), ==, "second.example");
 
 	/* a default host with a token of its own takes no other */
 	g_setenv("GITCTL_HOST_FORGEJO", "own.example", TRUE);
-	g_assert_false(gctl_config_host_takes_forge_token(config, fj,
+	g_assert_false(gctl_config_host_takes_env_token(config, fj,
 		"own.example"));
-	g_assert_false(gctl_config_url_takes_forge_token(config, fj, NULL,
+	g_assert_false(gctl_config_url_takes_env_token(config, fj, NULL,
 		"https://own.example/api/v1/version"));
 	g_unsetenv("GITCTL_HOST_FORGEJO");
 }

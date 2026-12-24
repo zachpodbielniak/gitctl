@@ -77,7 +77,20 @@ forges:
 - with a =default_host= in the same section, =hosts= is not used, and a warning on stderr says so;
 - without one the file is refused, also if there is an =api_url=: the built-in server would be the default host, and the token of the forge belongs to the default host.
 
-This is about tokens in the files. The token variables (=GITCTL_FORGEJO_TOKEN= and the like) and =GITCTL_HOST_<FORGE>= apply to whatever the files add up to.
+A file is also refused if gitctl cannot read which server it names, because the token would go to a built-in one:
+
+- =forges= or the section of a forge is not a mapping, such as =gitlab: git.example.com=;
+- =default_host=, =api_url=, =ssh_host=, or the =host= or =api_url= of an entry under =hosts= is not a string;
+- a forge's section or an entry has the merge key =<<=, which gitctl does not support;
+- there is a second YAML document after a =---=.
+
+A key that gitctl does not know, such as =host= for =hosts=, is not used. A warning names it, but never its value.
+
+A section that names its server only by =api_url= or =ssh_host= leaves the built-in host (=codeberg.org=, =gitlab.com=, =github.com=) as the =default_host=. That host gets no token then, because the user named another server: not as a mirror's password beside an =api_url= on another host, and not at all beside an =ssh_host= outside of its domain, which also gives a warning. =ssh.github.com= is inside, and an =ssh_host= without a dot counts as an alias from =~/.ssh/config=. Add =hosts= or =default_host= to say what the server is called.
+
+This is about tokens in the files. The token variables (=GITCTL_FORGEJO_TOKEN= and the like) apply to whatever the files add up to.
+
+=GITCTL_HOST_<FORGE>= names another =default_host= for one run. If that is not the server of the config, it is asked at its own address: the =api_url= of its entry under =hosts=, or else its =https= address, and not the forge-level =api_url=. The token variables go to it. The forge-level =token= or =token_file= in the config, the =api_url= and the =ssh_host= stay with the server that the config names, or with the built-in one if it names none.
 
 Forge names are read in any letter case. A file with two sections for one forge, such as =forgejo:= and =Forgejo:=, is refused, and the error names both keys. The same key written twice is not noticed: the YAML reader keeps only the last one, and nothing of the first.
 
@@ -325,7 +338,7 @@ The request goes to that host only, never to another server of the forge:
 
 - the =api_url= of the host's own =hosts= entry, if it has one;
 - for the =default_host= and the =ssh_host= that the config sets, the forge-level =forges.<forge>.api_url=;
-- otherwise the host's own =https= address, but only if the forge has no forge-level =api_url=. If it has one, that is the server of the configured =default_host=, and gitctl stops: set =api_url= on the host's entry. This also goes for a host that =GITCTL_HOST_<FORGE>= names. (A checkout whose remote is on such a host does use the forge-level =api_url=.)
+- otherwise the host's own =https= address, but only if the forge has no forge-level =api_url=. If it has one, that is the server of the configured =default_host=, and gitctl stops: set =api_url= on the host's entry. A host that =GITCTL_HOST_<FORGE>= names is asked at its own address. (A checkout whose remote is on another host of the forge does use the forge-level =api_url=.)
 
 The host may have letters, digits, =.=, =_= and =-=. An IPv6 address is not supported in the URL.
 
@@ -454,7 +467,7 @@ The =ID= differs by forge, because the APIs do:
 =mirror add= creates the destination repository if it does not exist. A create that fails is a warning with the reason, since the repository may be there already.
 The requests go to the API of the destination's host: the =api_url= of its own =hosts= entry, for the configured =default_host= and =ssh_host= the forge-level =api_url=, or without any =api_url= the host's own =https= address. In two cases gitctl does not know that address. It then sends no request about the destination and adds no mirror to it, whatever its visibility has to be and also with =--dry-run=, and the exit status is 1:
 
-- The host has no =api_url= of its own, is not the =default_host= or =ssh_host= that the config sets, and the forge has a forge-level =api_url=. That address is the server of the configured =default_host=, where =OWNER/REPO= is another repository. =GITCTL_HOST_<FORGE>= does not change that: the host it names needs an =api_url= of its own.
+- The host has no =api_url= of its own, is not the =default_host= or =ssh_host= that the config sets, and the forge has a forge-level =api_url=. That address is the server of the configured =default_host=, where =OWNER/REPO= is another repository. A host that =GITCTL_HOST_<FORGE>= names is asked at its own =https= address.
 - An =http= or =https= URL has a port that is not the default of its scheme, and the API address of the host is not on the same host and port. Another port can be another server.
 
 Set =api_url= on the host's entry, or use =--no-create-repo=. A URL without a port is accepted wherever the API is, because the config says so for that host. So is the port of an =ssh://= URL, which says nothing about the API.

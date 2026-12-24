@@ -1010,7 +1010,7 @@ choose_host_token(
 		return TRUE;
 
 	*out_env_name = env_name;
-	if (!gctl_config_host_takes_forge_token(config, forge_type, host))
+	if (!gctl_config_host_takes_env_token(config, forge_type, host))
 		return TRUE;
 	if (token_error != NULL) {
 		g_propagate_prefixed_error(error,
@@ -1112,7 +1112,8 @@ gctl_cmd_choose_mirror_password(
 	} else {
 		forge_name = gctl_forge_type_to_string(forge_type);
 		g_printerr("note: using no token for %s: %s belongs to the "
-		           "default_host of forges.%s. To authenticate, set "
+		           "default_host of forges.%s, or to the server of its "
+		           "api_url if the config sets no default_host. To authenticate, set "
 		           "token or token_file on the forges.%s.hosts entry "
 		           "of this host ({ host: %s, token_file: PATH }).\n",
 		           host, env_name, forge_name, forge_name, host);
@@ -1169,17 +1170,8 @@ gctl_cmd_build_clone_url(
 	 * same forge type, such as codeberg.org beside a self-hosted
 	 * Forgejo, is a different server and keeps its own name.
 	 */
-	if (g_strcmp0(host, gctl_config_get_default_host(
-		config, forge_type)) == 0)
-	{
-		const gchar *ssh_host;
-
-		ssh_host = gctl_config_get_ssh_host(config, forge_type);
-		if (ssh_host != NULL)
-			host = ssh_host;
-	}
-
-	return g_strdup_printf("git@%s:%s", host, path);
+	return g_strdup_printf("git@%s:%s",
+		gctl_config_get_ssh_name(config, forge_type, host), path);
 }
 
 /*
@@ -1232,9 +1224,8 @@ remote_is_context_repo(
 		return FALSE;
 
 	if (g_ascii_strcasecmp(remote_host, host) != 0 &&
-	    (!gctl_same_host(remote_host,
-	                     gctl_config_get_ssh_host(config, ft)) ||
-	     g_strcmp0(host, gctl_config_get_default_host(config, ft)) != 0))
+	    !gctl_same_host(host, gctl_config_get_server_name(
+	        config, ft, remote_host)))
 		return FALSE;
 
 	return g_ascii_strcasecmp(remote_owner,

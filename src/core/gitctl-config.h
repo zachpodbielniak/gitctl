@@ -305,8 +305,8 @@ gctl_config_get_host_token_for_url(
  * @forge_type: the #GctlForgeType of @host
  * @host: (nullable): a hostname, possibly the forge's `ssh_host`
  *
- * Says whether the forge-level credential (config `token` /
- * `token_file` or the forge's token environment variables) may be used
+ * Says whether the forge-level credential of the config (`token`
+ * or `token_file`) may be used
  * for @host: only the default host and its `ssh_host` alias, and only
  * without a `token` or `token_file` of its own.
  *
@@ -326,8 +326,8 @@ gctl_config_host_takes_forge_token(
  * @host: (nullable): the forge host the request is for, if known
  * @url: the request URL
  *
- * Says whether the forge-level credential (config `token` /
- * `token_file` or the forge's token environment variables) may be
+ * Says whether the forge-level credential of the config (`token`
+ * or `token_file`) may be
  * sent to @url: only to the forge-level `api_url` and the origins of
  * the default host and its `ssh_host` alias, and not for a @host with a
  * token of its own.
@@ -336,6 +336,98 @@ gctl_config_host_takes_forge_token(
  */
 gboolean
 gctl_config_url_takes_forge_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host,
+	const gchar   *url
+);
+
+/**
+ * gctl_config_get_moved_host:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType to look up
+ *
+ * Says whether GITCTL_HOST_* names another server than the config does.
+ * The forge-level `api_url` and `token` stay with the config's server,
+ * and the token variables go to the named one.
+ *
+ * Returns: (transfer none) (nullable): the host in the variable, or
+ *     %NULL if it is not set or names the config's own server
+ */
+const gchar *
+gctl_config_get_moved_host(
+	GctlConfig    *self,
+	GctlForgeType  forge_type
+);
+
+/**
+ * gctl_config_get_server_name:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType of @host
+ * @host: (nullable): a hostname, possibly the forge's `ssh_host`
+ *
+ * An `ssh_host` is not an HTTPS endpoint: it is the SSH name of the
+ * `default_host` that the config sets.
+ *
+ * Returns: (transfer none) (nullable): that `default_host` if @host is
+ *     either of the two, else @host
+ */
+const gchar *
+gctl_config_get_server_name(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
+ * gctl_config_get_ssh_name:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType of @host
+ * @host: (nullable): a hostname
+ *
+ * Returns: (transfer none) (nullable): the `ssh_host` if there is one
+ *     and @host is the `default_host` that the config sets, else @host
+ */
+const gchar *
+gctl_config_get_ssh_name(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
+ * gctl_config_host_takes_env_token:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType of @host
+ * @host: (nullable): a hostname, possibly the forge's `ssh_host`
+ *
+ * Like gctl_config_host_takes_forge_token(), for the forge's token
+ * environment variables.  Their token goes to the host that
+ * GITCTL_HOST_* names, if it is set.
+ *
+ * Returns: %TRUE if it may
+ */
+gboolean
+gctl_config_host_takes_env_token(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/**
+ * gctl_config_url_takes_env_token:
+ * @self: a #GctlConfig
+ * @forge_type: the #GctlForgeType that owns the request
+ * @host: (nullable): the forge host the request is for, if known
+ * @url: the request URL
+ *
+ * Like gctl_config_url_takes_forge_token(), for the forge's token
+ * environment variables.
+ *
+ * Returns: %TRUE if it may
+ */
+gboolean
+gctl_config_url_takes_env_token(
 	GctlConfig    *self,
 	GctlForgeType  forge_type,
 	const gchar   *host,

@@ -322,15 +322,27 @@ The token of a request is chosen in this order:
    =GITCTL_GITEA_TOKEN=, =GITEA_TOKEN= for Gitea; likewise for the
    others).  It is only sent to these addresses
    (scheme, host, port and path, and what is below that path):
-   - the address of the =default_host=: =GITCTL_HOST_<FORGE>= if set,
-     else the explicit =default_host=, else the first =hosts= entry,
-     else the built-in host
+   - the address of the =default_host=: the explicit =default_host=, else
+     the first =hosts= entry, else the built-in host.  A built-in host
+     does not count if the config names another server only by its
+     =api_url=, or by an =ssh_host= outside of the host's domain
    - the address of an explicit =ssh_host=, the alias of the configured
      =default_host=
    - the forge-level =api_url=.  Requests for every host of the forge
      without an =api_url= of its own go to that address, so they carry
      the token too: it is the same server.
+
+   If =GITCTL_HOST_<FORGE>= names another server than the config, the
+   two forge-level credentials part: the environment variables' token
+   goes to the named host only (its own =api_url=, or the address of its
+   name), and the config's stays with the addresses above.  See
+   =moved_host()= in =gitctl-config.c=.
 3. Otherwise no token.
+
+No token at all goes to a path with a =..= component, encoded or not: a
+gateway that decodes the path first could route the request to another
+server.  =gctl_parse_remote_url()= refuses a remote with =.= or =..= in its
+path for the same reason.
 
 A built-in host (=github.com=, =gitlab.com=, =codeberg.org=) follows the
 same rule: it gets the forge-level credential only while it is the
