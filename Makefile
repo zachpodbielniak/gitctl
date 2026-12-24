@@ -37,6 +37,7 @@ LIB_SRCS := \
 	src/core/gitctl-redact.c \
 	src/core/gitctl-context-resolver.c \
 	src/core/gitctl-config.c \
+	src/core/gitctl-output.c \
 	src/core/gitctl-output-formatter.c \
 	src/boxed/gitctl-command-result.c \
 	src/boxed/gitctl-forge-context.c \

@@ -1746,7 +1746,7 @@ gctl_cmd_execute_verb(
 	gint local_ret;
 
 	if (params != NULL && g_hash_table_lookup(params, "pager") != NULL)
-		gctl_cmd_setup_pager();
+		gctl_output_use_pager();
 
 	context = gctl_cmd_resolve_context(app, &forge);
 	if (context == NULL)
@@ -1795,7 +1795,8 @@ gctl_cmd_execute_verb(
 				error ? error->message : "unknown error");
 			return 1;
 		}
-		gctl_output_formatter_print_resources(formatter, resources);
+		gctl_output_formatter_print_list(
+			formatter, kind, resources);
 	} else if (verb == GCTL_VERB_GET) {
 		g_autoptr(GctlResource) resource = NULL;
 

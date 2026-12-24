@@ -7,8 +7,11 @@
 
 #define GCTL_COMPILATION
 #include <gitctl.h>
+#include "core/gitctl-output-private.h"
 
+#include <json-glib/json-glib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ── Original tests ───────────────────────────────────────────────── */
 
@@ -845,6 +848,312 @@ test_formatter_null_fields_all_formats(void)
 	}
 }
 
+/* ── Any text in any format (VENTURE #1010) ───────────────────────── */
+
+/*
+ * format_title:
+ * @format: the output format
+ * @title: a title
+ *
+ * Returns: (transfer full): the output for one release with @title, whose
+ *     columns are TAG, TITLE and DATE
+ */
+static gchar *
+format_title(
+	GctlOutputFormat  format,
+	const gchar      *title
+){
+	g_autoptr(GctlOutputFormatter) fmt = NULL;
+	g_autoptr(GctlResource) res = NULL;
+
+	fmt = gctl_output_formatter_new(format);
+	res = gctl_resource_new(GCTL_RESOURCE_KIND_RELEASE);
+	gctl_resource_set_title(res, title);
+	gctl_resource_set_created_at(res, "today");
+	gctl_resource_set_extra(res, "tag", "v1");
+	return gctl_output_formatter_format_resource(fmt, res);
+}
+
+static void
+test_yaml_scalar(void)
+{
+	static const struct {
+		const gchar *value;
+		const gchar *yaml;
+	} rows[] = {
+		/* plain */
+		{ "Fix the bug", "Fix the bug" },
+		{ "8h0m0s", "8h0m0s" },
+		{ "v1.0", "v1.0" },
+		{ "nothing", "nothing" },
+		/* another type in YAML 1.1 or 1.2 */
+		{ "null", "'null'" },
+		{ "~", "'~'" },
+		{ "True", "'True'" },
+		{ "no", "'no'" },
+		{ "1.0", "'1.0'" },
+		{ "42", "'42'" },
+		{ "0x10", "'0x10'" },
+		{ "1e5", "'1e5'" },
+		{ "1:30", "'1:30'" },
+		{ ".inf", "'.inf'" },
+		{ "2026-12-23", "'2026-12-23'" },
+		{ "2026-12-23T10:00:00Z", "'2026-12-23T10:00:00Z'" },
+		{ "---", "'---'" },
+		{ "it's: 1", "'it''s: 1'" },
+		/* only an escape can name these */
+		{ "a\tb", "\"a\\tb\"" },
+		{ "a\r\n\"\\", "\"a\\r\\n\\\"\\\\\"" },
+		{ "\033[31m", "\"\\u001B[31m\"" },
+		{ "\177", "\"\\u007F\"" },
+		{ "\xc2\x85", "\"\\u0085\"" },
+		{ "\xc2\x9b" "2J", "\"\\u009B2J\"" },
+		{ "\xe2\x80\xa8", "\"\\u2028\"" },
+		{ "\xef\xbb\xbf", "\"\\uFEFF\"" },
+		{ "", "''" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autofree gchar *yaml = NULL;
+
+		yaml = gctl_yaml_scalar(rows[i].value);
+		g_assert_cmpstr(yaml, ==, rows[i].yaml);
+	}
+}
+
+/* yq (YAML 1.2 with parts of 1.1) and PyYAML (1.1) read back the same */
+static void
+test_yaml_readers(void)
+{
+	static const gchar *readers[][4] = {
+		{ "yq", "-o=json", ".", NULL },
+		{ "python3", "-c",
+		  "import json, sys, yaml\n"
+		  "print(json.dumps(yaml.safe_load(sys.stdin.buffer)))", NULL }
+	};
+	static const gchar *values[] = {
+		"null", "~", "yes", "off", "1.0", "0x10", "0o17", "1_000",
+		"1:30", ".nan", "2026-12-23", "<<", "=", "...", "- a", "a: b",
+		"a #b", " a ", "a\tb", "a\r\nb\n", "\033]0;x\a", "\177",
+		"\xc2\x85", "\xc2\x9b", "\xe2\x80\xa8", "\xe2\x80\xa9",
+		"\xef\xbb\xbf" "a", "\xef\xbf\xbe", "\xf0\x9f\x98\x80",
+		"'", "\"\\", "8h0m0s"
+	};
+	guint r;
+	guint n_run;
+
+	n_run = 0;
+	for (r = 0; r < G_N_ELEMENTS(readers); r++) {
+		g_autoptr(GString) yaml = NULL;
+		g_autoptr(GSubprocess) proc = NULL;
+		g_autoptr(JsonParser) parser = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *json = NULL;
+		JsonArray *array;
+		guint i;
+
+		yaml = g_string_new(NULL);
+		for (i = 0; i < G_N_ELEMENTS(values); i++) {
+			g_autofree gchar *scalar = NULL;
+
+			scalar = gctl_yaml_scalar(values[i]);
+			g_string_append_printf(yaml, "- %s\n", scalar);
+		}
+
+		proc = g_subprocess_newv(readers[r],
+			G_SUBPROCESS_FLAGS_STDIN_PIPE |
+			G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+			G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+		if (proc == NULL ||
+		    !g_subprocess_communicate_utf8(proc, yaml->str, NULL,
+		        &json, NULL, NULL) || *json == '\0')
+		{
+			g_test_message("%s cannot be used here", readers[r][0]);
+			continue;
+		}
+
+		parser = json_parser_new();
+		json_parser_load_from_data(parser, json, -1, &error);
+		g_assert_no_error(error);
+		array = json_node_get_array(json_parser_get_root(parser));
+		g_assert_cmpuint(json_array_get_length(array), ==,
+		                 G_N_ELEMENTS(values));
+		for (i = 0; i < G_N_ELEMENTS(values); i++) {
+			JsonNode *node;
+
+			node = json_array_get_element(array, i);
+			g_assert_true(json_node_get_value_type(node) ==
+			              G_TYPE_STRING);
+			g_assert_cmpstr(json_node_get_string(node), ==,
+			                values[i]);
+		}
+		n_run++;
+	}
+
+	if (n_run == 0)
+		g_test_skip("neither yq nor PyYAML is here");
+}
+
+static void
+test_yaml_description(void)
+{
+	g_autoptr(GctlOutputFormatter) fmt = NULL;
+	g_autoptr(GctlResource) res = NULL;
+	g_autofree gchar *output = NULL;
+
+	fmt = gctl_output_formatter_new(GCTL_OUTPUT_FORMAT_YAML);
+	res = gctl_resource_new(GCTL_RESOURCE_KIND_ISSUE);
+	gctl_resource_set_title(res, "t");
+	gctl_resource_set_description(res, "one\ntwo");
+	output = gctl_output_formatter_format_resource(fmt, res);
+	g_assert_nonnull(strstr(output, "\ndescription: \"one\\ntwo\"\n"));
+}
+
+static void
+test_table_control_characters(void)
+{
+	static const struct {
+		const gchar *title;
+		const gchar *shown;
+	} rows[] = {
+		{ "a\033[31mb", "a\\x1b[31mb" },
+		{ "a\177b", "a\\x7fb" },
+		{ "a\xc2\x9b" "2Jb", "a\\x9b2Jb" },
+		{ "a\xe2\x80\xae" "b", "a\\u202eb" },
+		{ "a\xe2\x81\xa6" "b", "a\\u2066b" },
+		{ "a\xff" "b", "a\\xffb" },
+		{ "a\nb", "a b" },
+		{ "a\r\nb", "a b" },
+		{ "a\rb", "a b" },
+		{ "a\tb", "a b" },
+		{ "a\xe2\x80\xa8" "b", "a b" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autofree gchar *output = NULL;
+		g_autofree gchar *line = NULL;
+
+		output = format_title(GCTL_OUTPUT_FORMAT_TABLE, rows[i].title);
+		line = g_strdup_printf("\nv1   %-5s  today\n", rows[i].shown);
+		g_assert_nonnull(strstr(output, line));
+	}
+}
+
+/* A text of several lines keeps them */
+static void
+test_text_multiline(void)
+{
+	g_autofree gchar *shown = NULL;
+
+	shown = gctl_text_for_terminal("a\tb\r\nc\033\rd\n", TRUE);
+	g_assert_cmpstr(shown, ==, "a\tb\nc\\x1b\\x0dd\n");
+}
+
+/* The columns after wide characters and accents stay in line */
+static void
+test_table_display_width(void)
+{
+	g_autofree gchar *wide = NULL;
+	g_autofree gchar *accent = NULL;
+
+	/* three characters in nine bytes that take six columns */
+	wide = format_title(GCTL_OUTPUT_FORMAT_TABLE,
+		"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e");
+	g_assert_nonnull(strstr(wide, "TAG  TITLE   DATE\n"));
+
+	/* e and a combining acute take one */
+	accent = format_title(GCTL_OUTPUT_FORMAT_TABLE, "e\xcc\x81");
+	g_assert_nonnull(strstr(accent, "\nv1   e\xcc\x81      today\n"));
+}
+
+/* A long title is cut between characters, and the row fits 80 columns */
+static void
+test_table_truncate(void)
+{
+	static const gchar *pieces[] = {
+		"a", "\xc3\xa9", "\xe6\x97\xa5", "\xf0\x9f\x98\x80",
+		"e\xcc\x81", "x\xe6\x97\xa5"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(pieces); i++) {
+		g_autoptr(GString) title = NULL;
+		g_autofree gchar *output = NULL;
+		g_auto(GStrv) lines = NULL;
+		const gchar *p;
+		const gchar *end;
+		guint width;
+
+		title = g_string_new(NULL);
+		while (title->len < 1500)
+			g_string_append(title, pieces[i]);
+		output = format_title(GCTL_OUTPUT_FORMAT_TABLE, title->str);
+		g_assert_true(g_utf8_validate(output, -1, NULL));
+
+		lines = g_strsplit(output, "\n", -1);
+		g_assert_true(g_str_has_suffix(lines[1], "  today"));
+		end = strstr(lines[1], "\xe2\x80\xa6");
+		g_assert_nonnull(end);
+		/* nothing of a character that has its accent cut off */
+		g_assert_false(g_str_has_suffix(pieces[i], "\x81") &&
+		               end[-1] == 'e');
+
+		width = 0;
+		for (p = lines[1]; *p != '\0'; p = g_utf8_next_char(p)) {
+			gunichar c;
+
+			c = g_utf8_get_char(p);
+			if (!g_unichar_iszerowidth(c))
+				width += g_unichar_iswide(c) ? 2 : 1;
+		}
+		/* a real terminal can have another width */
+		if (!isatty(STDOUT_FILENO))
+			g_assert_cmpuint(width, ==, 80);
+	}
+}
+
+static void
+test_csv_lone_cr(void)
+{
+	g_autofree gchar *output = NULL;
+
+	output = format_title(GCTL_OUTPUT_FORMAT_CSV, "a\rb");
+	g_assert_cmpstr(output, ==, "TAG,TITLE,DATE\nv1,\"a\rb\",today\n");
+}
+
+/* Data formats keep the characters that a table does not */
+static void
+test_data_unchanged(void)
+{
+	const gchar *title = "a\xe2\x80\xae" "b";
+	g_autofree gchar *csv = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *yaml = NULL;
+
+	csv = format_title(GCTL_OUTPUT_FORMAT_CSV, title);
+	json = format_title(GCTL_OUTPUT_FORMAT_JSON, title);
+	yaml = format_title(GCTL_OUTPUT_FORMAT_YAML, title);
+	g_assert_nonnull(strstr(csv, title));
+	g_assert_nonnull(strstr(json, title));
+	g_assert_nonnull(strstr(yaml, title));
+}
+
+static void
+test_csv_empty_list(void)
+{
+	g_autoptr(GctlOutputFormatter) fmt = NULL;
+	g_autoptr(GPtrArray) resources = NULL;
+	g_autofree gchar *output = NULL;
+
+	fmt = gctl_output_formatter_new(GCTL_OUTPUT_FORMAT_CSV);
+	resources = g_ptr_array_new();
+	output = gctl_output_formatter_format_list(
+		fmt, GCTL_RESOURCE_KIND_LABEL, resources);
+	g_assert_cmpstr(output, ==, "NAME,COLOR,DESCRIPTION\n");
+}
+
 int
 main(
 	int     argc,
@@ -890,6 +1199,25 @@ main(
 	g_test_add_func("/output-formatter/empty-json", test_formatter_empty_json);
 	g_test_add_func("/output-formatter/empty-yaml", test_formatter_empty_yaml);
 	g_test_add_func("/output-formatter/null-fields-all-formats", test_formatter_null_fields_all_formats);
+
+	/* Any text in any format */
+	g_test_add_func("/output-formatter/yaml-scalar", test_yaml_scalar);
+	g_test_add_func("/output-formatter/yaml-readers", test_yaml_readers);
+	g_test_add_func("/output-formatter/yaml-description",
+		test_yaml_description);
+	g_test_add_func("/output-formatter/table-control-characters",
+		test_table_control_characters);
+	g_test_add_func("/output-formatter/text-multiline",
+		test_text_multiline);
+	g_test_add_func("/output-formatter/table-display-width",
+		test_table_display_width);
+	g_test_add_func("/output-formatter/table-truncate",
+		test_table_truncate);
+	g_test_add_func("/output-formatter/csv-lone-cr", test_csv_lone_cr);
+	g_test_add_func("/output-formatter/data-unchanged",
+		test_data_unchanged);
+	g_test_add_func("/output-formatter/csv-empty-list",
+		test_csv_empty_list);
 
 	return g_test_run();
 }

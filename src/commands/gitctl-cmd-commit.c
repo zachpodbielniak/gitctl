@@ -11,7 +11,7 @@
  * This handler bypasses the forge entirely and uses local git directly,
  * since commits are always available locally.
  *
- * - list: runs "git log --oneline --format=..." via executor
+ * - list: runs "git log --format=..." via executor
  * - get:  runs "git show --stat <sha>" via executor
  */
 
@@ -45,6 +45,105 @@ print_usage(void)
 	gctl_cmd_print_verb_table("commit", commit_verbs, N_COMMIT_VERBS);
 }
 
+/* ── Reading commits ─────────────────────────────────────────────────── */
+
+/* The lines that git prints for one commit */
+#define LINES_PER_COMMIT (4)
+
+GPtrArray *
+gctl_cmd_load_commits(
+	GctlApp      *app,
+	gint          limit,
+	const gchar  *branch,
+	GError      **error
+){
+	GctlExecutor *executor;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GPtrArray) commits = NULL;
+	g_autoptr(GPtrArray) git_argv = NULL;
+	g_autofree gchar *limit_arg = NULL;
+	g_auto(GStrv) lines = NULL;
+	const gchar *stdout_text;
+	guint i;
+
+	executor = gctl_app_get_executor(app);
+	if (executor == NULL) {
+		g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_GENERAL,
+			"application not properly initialized");
+		return NULL;
+	}
+
+	/*
+	 * One line for each field.  A subject can have any other separator
+	 * in it, but no field can have a newline: git folds those of a
+	 * subject, and an author ends at one.
+	 */
+	limit_arg = g_strdup_printf("-n%d", limit);
+	git_argv = g_ptr_array_new();
+	g_ptr_array_add(git_argv, (gpointer)"git");
+	g_ptr_array_add(git_argv, (gpointer)"log");
+	g_ptr_array_add(git_argv, (gpointer)"--no-show-signature");
+	g_ptr_array_add(git_argv, (gpointer)"--encoding=UTF-8");
+	if (gctl_app_get_output_format(app) == GCTL_OUTPUT_FORMAT_TABLE)
+		g_ptr_array_add(git_argv,
+			(gpointer)"--format=%h%n%ar%n%an%n%s");
+	else
+		g_ptr_array_add(git_argv,
+			(gpointer)"--format=%H%n%aI%n%an%n%s");
+	g_ptr_array_add(git_argv, limit_arg);
+	if (branch != NULL) {
+		/* a revision, also if a file or an option has its name */
+		g_ptr_array_add(git_argv, (gpointer)"--end-of-options");
+		g_ptr_array_add(git_argv, (gpointer)branch);
+		g_ptr_array_add(git_argv, (gpointer)"--");
+	}
+	g_ptr_array_add(git_argv, NULL);
+
+	result = gctl_executor_run(executor,
+		(const gchar * const *)git_argv->pdata, error);
+	if (result == NULL) {
+		g_prefix_error(error, "failed to run git log: ");
+		return NULL;
+	}
+
+	if (gctl_command_result_get_exit_code(result) != 0) {
+		g_autofree gchar *stderr_text = NULL;
+
+		stderr_text = g_strdup(gctl_command_result_get_stderr(result));
+		if (stderr_text != NULL && *g_strchomp(stderr_text) != '\0')
+			g_set_error_literal(error, GCTL_ERROR,
+				GCTL_ERROR_GENERAL, stderr_text);
+		else
+			g_set_error(error, GCTL_ERROR, GCTL_ERROR_GENERAL,
+				"git log failed with status %d",
+				gctl_command_result_get_exit_code(result));
+		return NULL;
+	}
+
+	commits = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)gctl_resource_free);
+	stdout_text = gctl_command_result_get_stdout(result);
+	lines = g_strsplit(stdout_text != NULL ? stdout_text : "", "\n", -1);
+
+	/* The last line ends with a newline too, so one empty line is left */
+	for (i = 0; i + LINES_PER_COMMIT < g_strv_length(lines);
+	     i += LINES_PER_COMMIT)
+	{
+		GctlResource *commit;
+
+		commit = gctl_resource_new(GCTL_RESOURCE_KIND_COMMIT);
+		/* a commit has no number */
+		gctl_resource_set_number(commit, -1);
+		gctl_resource_set_extra(commit, "sha", lines[i]);
+		gctl_resource_set_created_at(commit, lines[i + 1]);
+		gctl_resource_set_author(commit, lines[i + 2]);
+		gctl_resource_set_title(commit, lines[i + 3]);
+		g_ptr_array_add(commits, commit);
+	}
+
+	return (GPtrArray *)g_steal_pointer(&commits);
+}
+
 /* ── commit list ─────────────────────────────────────────────────────── */
 
 /**
@@ -53,8 +152,8 @@ print_usage(void)
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl commit list".  Parses --limit and --branch options.
- * Runs "git log --oneline --format=..." and prints the output directly.
+ * Handles "gitctl commit list".  Parses --limit, --branch and --pager,
+ * and prints the commits in the output format that was asked for.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -64,15 +163,11 @@ cmd_commit_list(
 	gint      argc,
 	gchar   **argv
 ){
-	GctlExecutor *executor;
-	g_autoptr(GHashTable) params = NULL;
 	g_autoptr(GError) error = NULL;
-	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GPtrArray) commits = NULL;
+	g_autofree gchar *branch = NULL;
 	gint limit = 20;
-	gchar *branch = NULL;
 	gboolean use_pager = FALSE;
-	g_autofree gchar *limit_str = NULL;
-	const gchar *stdout_text;
 
 	GOptionEntry entries[] = {
 		{ "limit", 'l', 0, G_OPTION_ARG_INT, &limit,
@@ -90,108 +185,21 @@ cmd_commit_list(
 		return 1;
 	}
 
-	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-
 	if (use_pager)
-		g_hash_table_insert(params, g_strdup("pager"), g_strdup("true"));
+		gctl_output_use_pager();
 
-	executor = gctl_app_get_executor(app);
-	if (executor == NULL)
-	{
-		g_printerr("error: application not properly initialized\n");
+	commits = gctl_cmd_load_commits(app, limit, branch, &error);
+	if (commits == NULL) {
+		g_printerr("error: %s\n", error->message);
 		return 1;
 	}
 
-	limit_str = g_strdup_printf("-n%d", limit);
+	/* nothing was read, so an empty list would be made up */
+	if (gctl_app_get_dry_run(app))
+		return 0;
 
-	/*
-	 * Build the git log command.  We use a pipe-delimited format
-	 * for structured output: hash|subject|author|relative-date
-	 */
-	if (branch != NULL)
-	{
-		const gchar *git_argv[] = {
-			"git", "log", "--oneline",
-			"--format=%h|%s|%an|%ar",
-			limit_str, branch, NULL
-		};
-
-		result = gctl_executor_run(executor, git_argv, &error);
-	}
-	else
-	{
-		const gchar *git_argv[] = {
-			"git", "log", "--oneline",
-			"--format=%h|%s|%an|%ar",
-			limit_str, NULL
-		};
-
-		result = gctl_executor_run(executor, git_argv, &error);
-	}
-
-	g_free(branch);
-
-	if (result == NULL)
-	{
-		g_printerr("error: failed to run git log: %s\n",
-		           error ? error->message : "unknown error");
-		return 1;
-	}
-
-	if (gctl_command_result_get_exit_code(result) != 0)
-	{
-		const gchar *stderr_text;
-
-		stderr_text = gctl_command_result_get_stderr(result);
-		if (stderr_text != NULL && stderr_text[0] != '\0')
-			g_printerr("error: %s\n", stderr_text);
-		else
-			g_printerr("error: git log failed with status %d\n",
-			           gctl_command_result_get_exit_code(result));
-		return 1;
-	}
-
-	/* Print the formatted output */
-	stdout_text = gctl_command_result_get_stdout(result);
-	if (stdout_text != NULL && stdout_text[0] != '\0')
-	{
-		gchar **lines;
-		gint i;
-
-		lines = g_strsplit(stdout_text, "\n", -1);
-
-		/* Print header */
-		g_print("%-10s %-50s %-20s %s\n",
-		        "HASH", "SUBJECT", "AUTHOR", "DATE");
-
-		for (i = 0; lines[i] != NULL; i++)
-		{
-			gchar **fields;
-
-			if (lines[i][0] == '\0')
-				continue;
-
-			fields = g_strsplit(lines[i], "|", 4);
-			if (g_strv_length(fields) >= 4)
-			{
-				g_print("%-10s %-50.50s %-20.20s %s\n",
-				        fields[0], fields[1],
-				        fields[2], fields[3]);
-			}
-			else
-			{
-				/* Fallback: print raw line */
-				g_print("%s\n", lines[i]);
-			}
-			g_strfreev(fields);
-		}
-		g_strfreev(lines);
-	}
-	else
-	{
-		g_print("No commits found.\n");
-	}
-
+	gctl_output_formatter_print_list(gctl_app_get_formatter(app),
+		GCTL_RESOURCE_KIND_COMMIT, commits);
 	return 0;
 }
 
@@ -204,7 +212,8 @@ cmd_commit_list(
  * @argv: remaining argument vector after verb
  *
  * Handles "gitctl commit get <sha>".  Runs "git show --stat <sha>"
- * and prints the raw output.
+ * and prints the output, with the control characters of the message
+ * written out.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -271,8 +280,12 @@ cmd_commit_get(
 	}
 
 	stdout_text = gctl_command_result_get_stdout(result);
-	if (stdout_text != NULL && stdout_text[0] != '\0')
-		g_print("%s", stdout_text);
+	if (stdout_text != NULL && stdout_text[0] != '\0') {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_text_for_terminal(stdout_text, TRUE);
+		g_print("%s", shown);
+	}
 
 	return 0;
 }

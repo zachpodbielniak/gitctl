@@ -69,13 +69,33 @@ gctl_output_formatter_get_format(GctlOutputFormatter *self);
  * @resources: (element-type GctlResource): array of #GctlResource pointers
  *
  * Formats an array of resources into a single output string according
- * to the configured format (table, JSON, YAML, or CSV).
+ * to the configured format (table, JSON, YAML, or CSV).  An empty array
+ * gives an empty string for CSV; see gctl_output_formatter_format_list().
  *
  * Returns: (transfer full): the formatted output string
  */
 gchar *
 gctl_output_formatter_format_resources(
 	GctlOutputFormatter  *self,
+	GPtrArray            *resources
+);
+
+/**
+ * gctl_output_formatter_format_list:
+ * @self: a #GctlOutputFormatter
+ * @kind: the #GctlResourceKind of the list
+ * @resources: (element-type GctlResource): array of #GctlResource pointers
+ *
+ * As gctl_output_formatter_format_resources(), for a caller that knows
+ * the kind of the list also when it is empty: CSV then has its header
+ * row.
+ *
+ * Returns: (transfer full): the formatted output string
+ */
+gchar *
+gctl_output_formatter_format_list(
+	GctlOutputFormatter  *self,
+	GctlResourceKind      kind,
 	GPtrArray            *resources
 );
 
@@ -106,6 +126,22 @@ gctl_output_formatter_format_resource(
 void
 gctl_output_formatter_print_resources(
 	GctlOutputFormatter  *self,
+	GPtrArray            *resources
+);
+
+/**
+ * gctl_output_formatter_print_list:
+ * @self: a #GctlOutputFormatter
+ * @kind: the #GctlResourceKind of the list
+ * @resources: (element-type GctlResource): array of #GctlResource pointers
+ *
+ * Convenience method that formats @resources with
+ * gctl_output_formatter_format_list() and writes the result to stdout.
+ */
+void
+gctl_output_formatter_print_list(
+	GctlOutputFormatter  *self,
+	GctlResourceKind      kind,
 	GPtrArray            *resources
 );
 

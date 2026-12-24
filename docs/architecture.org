@@ -108,7 +108,14 @@ Parsed output is normalized into =GctlResource=, which carries a small set of co
 - =table= and =csv= render a fixed column list per resource kind, pulling each cell from either a common field or a named extra
 - =json= and =yaml= emit the common fields at the top level and nest the extras under =extra=, sorted by key so output is stable
 
+=gctl_output_formatter_format_list()= is told the kind, so that =csv= has a header for an empty list too.  Cells of a table go through =gctl_text_for_terminal()=; a command that prints a text of a forge or of git by itself has to call it as well.  =gctl_yaml_scalar()= and =gctl_csv_quote()= are there for output that is not a list of resources, such as =status=.  All of them are in =core/gitctl-output-private.h=.
+
 A forge backend that adds a new field should therefore put it in the extras table; it shows up in =json=/=yaml= immediately, and in =table= once a column is added for it.
+
+* Output and Pager
+=main()= installs a handler for =g_print()= that writes through =gctl_output_write()=, because =g_print()= itself does not report an error.  The first error is remembered, and =gctl_output_finish()=, the last call of =main()=, turns it into a message and exit status 1.  It is also registered with =atexit()=, since GOption calls =exit()= after the help of a verb.  =EPIPE= is not an error.  =SIGPIPE= is ignored, so a reader that goes away does not end a command between two requests.
+
+With =--pager= the output is kept in memory, and =gctl_output_finish()= starts =$PAGER= through =/bin/sh=, writes the output to it and waits for its end.  Exit status 126 or 127 means that the shell could not run it; the output then goes to stdout.  Code that writes to stdout without =g_print()= is not seen by the pager, but its errors are found through =ferror()=.
 
 * Module System
 Modules are loaded in three phases:

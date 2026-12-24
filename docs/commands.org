@@ -110,7 +110,7 @@ The name after =--config= is taken byte for byte, whatever the character set of 
 | Format            | Shape                                                                                               |
 |-------------------+-----------------------------------------------------------------------------------------------------|
 | =table= (default) | Per-resource-kind columns, e.g. =ID URL DIRECTION INTERVAL BRANCHES= for mirrors                    |
-| =csv=             | The same columns as =table=, with a header row                                                      |
+| =csv=             | The same columns as =table=, with a header row, also for an empty list                              |
 | =json=            | Common fields (=kind=, =number=, =title=, =state=, =url=, =created_at=, ...) plus an =extra= object |
 | =yaml=            | The same fields as =json=, with the forge-specific ones nested under =extra:=                       |
 
@@ -130,13 +130,34 @@ extra:
   direction: push
   interval: 8h0m0s
   mirror_id: remote_mirror_ab12
-  sync_on_commit: true
+  sync_on_commit: 'true'
 #+end_src
 
-YAML values are quoted only when a plain scalar would not survive a round trip (a value containing =: =, for instance), so =yq= reads the output back unchanged.
+YAML values have the types of =json=: only =number= and the counts of =status= are numbers, everything else is a string. A string is quoted when a plain one would not be read back as the same string: when it has =: = in it, for instance, or when it looks like a null, a boolean, a number or a date (='true'=, ='42'=, ='2026-12-23'=). Control characters are written as escapes in double quotes. Readers of YAML 1.1 (PyYAML) and 1.2 (=yq=) both get the same text back.
+
+A table is made for a terminal. Control characters in a text of the forge or of git are written out, =\x1b= for an escape, and so are the characters that turn the direction of the text, =\u202e=. A line break or a tab in a cell becomes a space. =commit get= does the same but keeps line breaks and tabs. A column that does not fit is cut between two characters and ends with =…=. =json=, =yaml= and =csv= keep every character.
+
+If the output cannot be written, for example because the disk is full, gitctl says so on stderr and exits with status 1. The command itself may have been done by then. A reader that stops early, as in =gitctl pr list | head -1=, is no error.
+
+* Pager
+The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (default =less -FRSX=), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal.
 
 * status -- Repository Overview
 =gitctl status= shows the repository, its forge and host, the number of open pull requests and issues, and the last commits. It takes the global options after the word =status= too, such as =--config=, =--forge=, =--repo= and =--dry-run=. Any other option or argument is an error. A dry run sends no request, so it shows no counts.
+
+With =-o json= or =-o yaml= it prints one object, always with the same keys: =forge=, =host=, =repository=, =open_prs=, =open_issues= and =recent_commits=, a list of objects with =sha=, =title=, =author= and =created_at=. A count or a list that could not be read is =null=. =-o csv= prints a header (=FORGE,HOST,REPOSITORY,OPEN_PRS,OPEN_ISSUES=) and one row without the commits; a count that could not be read is empty. A count is of the first 100 at most.
+
+* commit -- Local History
+=commit list= and =commit get= ask the local git, not the forge.
+
+#+begin_src bash
+gitctl commit list                               # the last 20 commits of HEAD
+gitctl commit list --limit 5 --branch topic      # of another branch or revision
+gitctl commit list -o json                       # as data
+gitctl commit get HEAD                           # message and changed files
+#+end_src
+
+=commit list= takes =--output= and =--pager= as every other list. The table and the data have the columns =SHA=, =MESSAGE=, =AUTHOR= and =DATE=. In the table the hash is short and the date relative (=2 days ago=); in =json=, =yaml= and =csv= the hash is complete and the date is ISO 8601. =commit get= always prints text.
 
 * pr -- Pull Requests
 ** Verbs
