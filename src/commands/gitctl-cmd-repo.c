@@ -252,12 +252,15 @@ repo_list_host_is_plain(const gchar *host)
 }
 
 /*
- * repo_list_select_url:
+ * repo_parse_owner_url:
  * @app: the #GctlApp instance
- * @url: the URL argument of "repo list"
+ * @url: the URL of an owner
+ * @forced: the forge of --forge, or unknown
+ * @out_forge_type: (out): the forge of the URL's host
+ * @out_host: (out) (transfer full): that host
  * @out_owner: (out) (transfer full): the owner or group it names
  *
- * Points the resolver at the host and forge of @url.  A URL that does
+ * A URL that does
  * not say whom to ask, or for whose repositories, is refused: any
  * fallback would list another forge or the user's own account
  * (VENTURE #947).  No message prints a part of @url that was not
@@ -272,16 +275,17 @@ repo_list_host_is_plain(const gchar *host)
  * Returns: %TRUE on success, %FALSE after printing the error
  */
 static gboolean
-repo_list_select_url(
-	GctlApp      *app,
-	const gchar  *url,
-	gchar       **out_owner
+repo_parse_owner_url(
+	GctlApp        *app,
+	const gchar    *url,
+	GctlForgeType   forced,
+	GctlForgeType  *out_forge_type,
+	gchar         **out_host,
+	gchar         **out_owner
 ){
 	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *owner = NULL;
-	GctlContextResolver *resolver;
 	GctlConfig *config;
-	GctlForgeType forced;
 	GctlForgeType forge_type;
 	const gchar *host;
 
@@ -309,8 +313,6 @@ repo_list_select_url(
 	}
 
 	config = gctl_app_get_config(app);
-	resolver = gctl_app_get_resolver(app);
-	forced = gctl_context_resolver_get_forced_forge(resolver);
 	forge_type = repo_list_forge_for_host(config, host, forced);
 	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 		forge_type = forced;
@@ -353,9 +355,39 @@ repo_list_select_url(
 		return FALSE;
 	}
 
+	*out_forge_type = forge_type;
+	*out_host = g_strdup(host);
+	*out_owner = (gchar *)g_steal_pointer(&owner);
+	return TRUE;
+}
+
+/*
+ * repo_list_select_url:
+ * @app: the #GctlApp instance
+ * @url: the URL argument of "repo list"
+ * @out_owner: (out) (transfer full): the owner or group it names
+ *
+ * Points the resolver at the host and forge of @url.
+ *
+ * Returns: %TRUE on success, %FALSE after printing the error
+ */
+static gboolean
+repo_list_select_url(
+	GctlApp      *app,
+	const gchar  *url,
+	gchar       **out_owner
+){
+	g_autofree gchar *host = NULL;
+	GctlContextResolver *resolver;
+	GctlForgeType forge_type;
+
+	resolver = gctl_app_get_resolver(app);
+	if (!repo_parse_owner_url(app, url,
+	        gctl_context_resolver_get_forced_forge(resolver),
+	        &forge_type, &host, out_owner))
+		return FALSE;
 	gctl_context_resolver_set_forced_forge(resolver, forge_type);
 	gctl_context_resolver_set_forced_host(resolver, host);
-	*out_owner = g_steal_pointer(&owner);
 	return TRUE;
 }
 
@@ -1256,24 +1288,8 @@ repo_parse_created(
 }
 
 /*
- * repo_owner_is_org:
- * @owner: (nullable): the owner a repository is to be created under
- *
- * An owner sends the create to that organization or group.  The user's
- * own account (GITCTL_USER) is not one: it is where a request without
- * an owner creates.
- *
- * Returns: whether the create request must name @owner
- */
-static gboolean
-repo_owner_is_org(const gchar *owner)
-{
-	return owner != NULL && g_strcmp0(owner, g_getenv("GITCTL_USER")) != 0;
-}
-
-/*
  * repo_note_owner_is_org:
- * @owner: an owner repo_owner_is_org() accepted
+ * @owner: an owner gctl_cmd_owner_is_org() accepted
  * @advice: what to do when it is the user's own account
  *
  * Explains a failed create: the owner may be a user after all.
@@ -1394,11 +1410,12 @@ repo_created_context(
 	{
 		const gchar *user;
 
-		user = g_getenv("GITCTL_USER");
+		/* the first name, of several */
+		user = gctl_cmd_own_accounts();
 		if (asked_owner != NULL)
 			owner = g_strdup(asked_owner);
-		else if (user != NULL && *user != '\0')
-			owner = g_strdup(user);
+		else if (*user != '\0' && *user != ',')
+			owner = g_strndup(user, strcspn(user, ", "));
 		else
 		{
 			owner = g_strdup(REPO_OWNER_PLACEHOLDER);
@@ -1666,7 +1683,7 @@ cmd_repo_create(
 	 * The request path takes the owner from the context, so it goes
 	 * on the resolver; left alone, that would be the checkout's.
 	 */
-	sent_owner = repo_owner_is_org(owner);
+	sent_owner = gctl_cmd_owner_is_org(owner);
 	if (sent_owner)
 	{
 		g_hash_table_insert(params, g_strdup("owner"),
@@ -2211,385 +2228,1025 @@ infer_service_from_forge(GctlForgeType forge_type)
 	}
 }
 
-/* ── Mass-migrate helper ─────────────────────────────────────────────── */
+/* ── repo migrate: natively, on Forgejo and Gitea ────────────────────── */
 
-/**
- * cmd_repo_mass_migrate:
- * @app: the #GctlApp instance
- * @source_host: the hostname of the source forge
- * @source_owner: the org or user name on the source forge
- * @executor: the #GctlExecutor instance
- * @config: the #GctlConfig instance
- * @mm: the #GctlModuleManager instance
- * @verbose: whether to print verbose messages
+/* a forge answers when the copy is done, which can take long */
+#define MIGRATE_TIMEOUT_SECONDS (3600)
+
+/* repositories asked for at once; no forge has a lower limit than this */
+#define MIGRATE_PAGE_SIZE "50"
+
+/* far more pages than an owner has: the forge ignores the page then */
+#define MIGRATE_MAX_PAGES (1000)
+
+/*
+ * MigrateSource:
+ * @forge_type: the forge of @host, or unknown
+ * @host: the source's host
+ * @owner: the owner or nested namespace there
+ * @base: scheme, host and port of its clone URLs
+ * @user: (nullable): the user name in the source URL
+ * @password: (nullable): the password in the source URL
+ * @token: (nullable): --token, or the token the config has for @base
+ * @service: what the destination takes the source for
+ * @user_url: whether @base is the user's URL, and not made of an ssh one
  *
- * Handles mass migration of all repositories from a source org/user
- * to the destination forge.  Lists repos via the source forge API,
- * then migrates each one using the destination forge's native migrate
- * command.  Optionally sets up --mirror-back and --mirror-to for each
- * migrated repo.
- *
- * Returns: 0 on success, 1 if any repo failed
+ * What one or all migrations of a run have in common.
  */
-static gint
-cmd_repo_mass_migrate(
-	GctlApp           *app,
-	const gchar       *source_host,
-	const gchar       *source_owner,
-	GctlExecutor      *executor,
-	GctlConfig        *config,
-	GctlModuleManager *mm,
-	gboolean           verbose
-){
-	GctlForgeType source_forge_type;
-	GctlForgeType dest_forge_type;
-	GctlForge *source_forge;
-	GctlForge *dest_forge;
-	const gchar *dest_host;
-	g_autofree gchar *host_token = NULL;
-	g_autoptr(GPtrArray) repos = NULL;
-	g_autoptr(GError) error = NULL;
-	gboolean is_dry_run;
-	guint total, succeeded, failed;
-	gboolean mirrors_refused;
+typedef struct {
+	GctlForgeType  forge_type;
+	gchar         *host;
+	gchar         *owner;
+	gchar         *base;
+	gchar         *user;
+	gchar         *password;
+	gchar         *token;
+	const gchar   *service;
+	gboolean       user_url;
+} MigrateSource;
+
+static void
+migrate_source_clear(MigrateSource *source)
+{
+	g_free(source->host);
+	g_free(source->owner);
+	g_free(source->base);
+	g_free(source->user);
+	g_free(source->password);
+	g_free(source->token);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(MigrateSource, migrate_source_clear)
+
+/* a repository that --mass-migrate found */
+typedef struct {
+	gchar    *name;
+	gboolean  is_public;
+} MassRepo;
+
+static void
+mass_repo_free(gpointer data)
+{
+	MassRepo *repo = (MassRepo *)data;
+
+	g_free(repo->name);
+	g_free(repo);
+}
+
+/*
+ * migrate_is_native:
+ * @forge_type: the destination
+ *
+ * Returns: whether that forge copies a repository itself
+ */
+static gboolean
+migrate_is_native(GctlForgeType forge_type)
+{
+	return forge_type == GCTL_FORGE_TYPE_FORGEJO ||
+		forge_type == GCTL_FORGE_TYPE_GITEA;
+}
+
+/*
+ * migrate_check_options:
+ * @dest: the destination forge
+ *
+ * Refuses what would be left out without a word.  A forge takes a
+ * service it does not know for plain git, and GitHub and GitLab have no
+ * request that copies a repository from anywhere.
+ *
+ * Returns: %FALSE after printing the error
+ */
+static gboolean
+migrate_check_options(GctlForgeType dest)
+{
+	static const gchar * const items[] = {
+		"all", "lfs", "wiki", "issues", "prs", "milestones", "labels",
+		"releases", NULL
+	};
+	static const gchar * const forgejo_services[] = {
+		"git", "github", "gitlab", "forgejo", "gitea", "gogs", "onedev",
+		"gitbucket", "codebase", "pagure", "bitbucketdc", NULL
+	};
+	static const gchar * const gitea_services[] = {
+		"git", "github", "gitlab", "forgejo", "gitea", "gogs", "onedev",
+		"gitbucket", "codebase", "codecommit", "bitbucketserver",
+		"bitbucket", NULL
+	};
+	const gchar * const *services;
+	g_auto(GStrv) wanted = NULL;
 	guint i;
 
-	is_dry_run = gctl_executor_get_dry_run(executor);
-
-	/* Determine source and destination forge types */
-	source_forge_type = gctl_config_get_forge_for_host(config, source_host);
-	dest_forge_type = gctl_forge_type_from_string(opt_migrate_to_forge);
-
-	if (source_forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+	if (!migrate_is_native(dest))
 	{
-		g_printerr("error: unknown forge for host '%s'\n", source_host);
-		return 1;
+		const gchar *option;
+
+		option = opt_migrate_mass ? "--mass-migrate"
+			: opt_migrate_include != NULL ? "--include"
+			: opt_migrate_service != NULL ? "--service"
+			: opt_migrate_token_src != NULL ? "--token"
+			: opt_migrate_mirror ? "--mirror" : NULL;
+		if (option == NULL)
+			return TRUE;
+		g_printerr("error: %s needs a destination that copies the "
+		           "repository itself: --to forgejo or --to gitea. On "
+		           "%s gitctl can only create an empty one\n", option,
+		           gctl_forge_type_to_string(dest));
+		return FALSE;
 	}
-	if (dest_forge_type == GCTL_FORGE_TYPE_UNKNOWN)
+
+	services = dest == GCTL_FORGE_TYPE_GITEA
+		? gitea_services : forgejo_services;
+	if (opt_migrate_service != NULL &&
+	    !g_strv_contains(services, opt_migrate_service))
+	{
+		g_autofree gchar *shown = NULL;
+		g_autofree gchar *known = NULL;
+
+		shown = gctl_arg_for_message(opt_migrate_service);
+		known = g_strjoinv(", ", (gchar **)services);
+		g_printerr("error: unknown --service '%s'; %s knows %s\n",
+		           shown, gctl_forge_type_to_string(dest), known);
+		return FALSE;
+	}
+
+	wanted = g_strsplit(opt_migrate_include != NULL
+		? opt_migrate_include : "", ",", -1);
+	for (i = 0; wanted[i] != NULL; i++)
+	{
+		g_strstrip(wanted[i]);
+		if (!g_strv_contains(items, wanted[i]))
+		{
+			g_autofree gchar *shown = NULL;
+
+			shown = gctl_arg_for_message(wanted[i]);
+			g_printerr("error: unknown --include item '%s'; give "
+			           "all, or some of lfs, wiki, issues, prs, "
+			           "milestones, labels, releases\n", shown);
+			return FALSE;
+		}
+	}
+
+	if (opt_migrate_mirror && opt_migrate_mirror_back)
+	{
+		g_printerr("error: --mirror and --mirror-back together would "
+		           "copy in both directions; give one of them\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * migrate_check_service:
+ * @service: the service of the source
+ *
+ * Plain git has no issues and the like, and the forge would not say
+ * that it copied none.
+ *
+ * Returns: %FALSE after printing the error
+ */
+static gboolean
+migrate_check_service(const gchar *service)
+{
+	g_auto(GStrv) wanted = NULL;
+	guint i;
+
+	if (opt_migrate_include == NULL || g_strcmp0(service, "git") != 0)
+		return TRUE;
+	wanted = g_strsplit(opt_migrate_include, ",", -1);
+	for (i = 0; wanted[i] != NULL; i++)
+	{
+		g_strstrip(wanted[i]);
+		if (g_strcmp0(wanted[i], "lfs") == 0 ||
+		    g_strcmp0(wanted[i], "wiki") == 0)
+			continue;
+		g_printerr("error: --include %s needs to know what software the "
+		           "source runs, and its host is not in the config; "
+		           "give --service\n", wanted[i]);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * migrate_source_init:
+ * @source: (out caller-allocates): what to fill in
+ * @app: the #GctlApp instance
+ * @url: the source URL
+ * @forge_type: the forge of @host
+ * @host: the source's host
+ * @owner: the owner there
+ * @repo: (nullable): the repository, or %NULL for all of them
+ *
+ * Reads how the destination gets at the source.  The token goes to the
+ * destination, which sends it to the source, so the rule is that of a
+ * mirror's password (VENTURE #953).  An ssh URL becomes the https one:
+ * the destination has no key.
+ *
+ * Returns: %FALSE after printing the error
+ */
+static gboolean
+migrate_source_init(
+	MigrateSource *source,
+	GctlApp       *app,
+	const gchar   *url,
+	GctlForgeType  forge_type,
+	const gchar   *host,
+	const gchar   *owner,
+	const gchar   *repo
+){
+	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *problem = NULL;
+	g_autofree gchar *shown_host = NULL;
+	const gchar *scheme;
+
+	source->forge_type = forge_type;
+	source->host = g_strdup(host);
+	source->owner = g_strdup(owner);
+	source->service = opt_migrate_service != NULL ? opt_migrate_service
+		: infer_service_from_forge(forge_type);
+	if (!migrate_check_service(source->service))
+		return FALSE;
+
+	/* the scp form is no URI */
+	uri = g_uri_parse(url, G_URI_FLAGS_HAS_PASSWORD, NULL);
+	scheme = uri != NULL && strstr(url, "://") != NULL
+		? g_uri_get_scheme(uri) : "ssh";
+	shown_host = gctl_arg_for_message(host);
+	if (g_ascii_strcasecmp(scheme, "http") != 0 &&
+	    g_ascii_strcasecmp(scheme, "https") != 0)
+	{
+		g_autofree gchar *web = NULL;
+		gchar *end;
+
+		if (forge_type == GCTL_FORGE_TYPE_UNKNOWN || repo == NULL)
+		{
+			g_printerr("error: the destination cannot use ssh; give "
+			           "the https URL of the source on %s\n",
+			           shown_host);
+			return FALSE;
+		}
+		/* ssh_host is only the ssh name of the server */
+		g_free(source->host);
+		source->host = g_strdup(gctl_config_get_server_name(
+			gctl_app_get_config(app), forge_type, host));
+		web = gctl_cmd_build_clone_url(gctl_app_get_config(app),
+			forge_type, source->host, owner, repo, FALSE);
+		end = strstr(web, "://");
+		end = end != NULL ? strchr(end + 3, '/') : NULL;
+		if (end != NULL)
+			*end = '\0';
+		source->base = (gchar *)g_steal_pointer(&web);
+	}
+	else
+	{
+		g_autofree gchar *lower = NULL;
+
+		lower = g_ascii_strdown(scheme, -1);
+		source->base = g_uri_get_port(uri) >= 0
+			? g_strdup_printf("%s://%s:%d", lower, host,
+			                  g_uri_get_port(uri))
+			: g_strdup_printf("%s://%s", lower, host);
+		source->user_url = TRUE;
+		source->user = g_strdup(g_uri_get_user(uri));
+		source->password = g_strdup(g_uri_get_password(uri));
+	}
+
+	if (opt_migrate_token_src != NULL)
+	{
+		source->token = g_strdup(opt_migrate_token_src);
+		return TRUE;
+	}
+	/* a token that cannot be read stops here, needed or not */
+	if (!gctl_cmd_choose_host_token(app, forge_type, source->host,
+	                                &source->token))
+		return FALSE;
+	if (source->token == NULL)
+		return TRUE;
+	/* as the user wrote it; for ssh, the https address made of it */
+	problem = source->password != NULL
+		? g_strdup("the URL has a password of its own")
+		: gctl_cmd_check_password_url(app, forge_type,
+			source->user_url ? url : source->base, source->host);
+	if (problem != NULL)
+	{
+		g_printerr("note: the destination gets no token for the source: "
+		           "%s. To send one all the same, give it with "
+		           "--token.\n", problem);
+		g_clear_pointer(&source->token, g_free);
+	}
+	return TRUE;
+}
+
+/*
+ * migrate_source_visibility:
+ * @app: the #GctlApp instance
+ * @source: the source
+ * @repo: the repository there
+ * @out_reason: (out) (transfer full) (nullable): why it is not known
+ *
+ * Returns: the visibility of the source, unknown if its forge cannot be
+ *     asked
+ */
+static GctlRepoVisibility
+migrate_source_visibility(
+	GctlApp              *app,
+	const MigrateSource  *source,
+	const gchar          *repo,
+	gchar               **out_reason
+){
+	g_autoptr(GctlForgeContext) context = NULL;
+	g_autofree gchar *problem = NULL;
+	GctlForge *forge;
+
+	*out_reason = NULL;
+	forge = source->forge_type != GCTL_FORGE_TYPE_UNKNOWN
+		? gctl_module_manager_find_forge(
+			gctl_app_get_module_manager(app), source->forge_type)
+		: NULL;
+	if (forge == NULL ||
+	    !gctl_cmd_host_has_address(gctl_app_get_config(app),
+	                               source->forge_type, source->host))
+	{
+		*out_reason = g_strdup("the config does not say where the API "
+			"of its host is");
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	}
+	problem = gctl_cmd_check_url_port(app, source->forge_type,
+	                                  source->base, source->host);
+	if (problem != NULL)
+	{
+		*out_reason = (gchar *)g_steal_pointer(&problem);
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	}
+
+	context = gctl_cmd_repo_context_new(app, source->forge_type, NULL,
+		source->owner, repo, source->host);
+	return gctl_cmd_get_repo_visibility(app, forge, context, out_reason);
+}
+
+/*
+ * migrate_response_visibility:
+ * @result: the forge's answer to the migration
+ * @forge_type: the forge
+ *
+ * Returns: the visibility of the new repository in it
+ */
+static GctlRepoVisibility
+migrate_response_visibility(
+	const GctlCommandResult *result,
+	GctlForgeType            forge_type
+){
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	const gchar *text;
+
+	parser = json_parser_new();
+	text = gctl_command_result_get_stdout(result);
+	if (text == NULL ||
+	    !json_parser_load_from_data(parser, text, -1, NULL))
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	root = json_parser_get_root(parser);
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+		return GCTL_REPO_VISIBILITY_UNKNOWN;
+	return gctl_cmd_visibility_of_repo(json_node_get_object(root),
+	                                   forge_type);
+}
+
+/*
+ * migrate_one:
+ * @app: the #GctlApp instance
+ * @forge: the destination's module
+ * @source: the source
+ * @source_repo: the repository there
+ * @source_public: whether everybody can read it
+ * @dest_owner: the owner on the destination
+ * @dest_repo: the name on the destination
+ * @make_private: whether the copy has to be private
+ *
+ * Has the destination copy one repository.  Its answer comes after the
+ * copy, so a private one is created private; the answer is checked all
+ * the same, and a forge that did otherwise is asked to change it.
+ *
+ * A source that everybody can read needs no token, unless the items of
+ * --include are to be read too.
+ *
+ * Returns: (transfer full) (nullable): the new repository, or %NULL after
+ *     printing the error
+ */
+static GctlForgeContext *
+migrate_one(
+	GctlApp             *app,
+	GctlForge           *forge,
+	const MigrateSource *source,
+	const gchar         *source_repo,
+	gboolean             source_public,
+	const gchar         *dest_owner,
+	const gchar         *dest_repo,
+	gboolean             make_private
+){
+	g_autoptr(GctlForgeContext) context = NULL;
+	g_autoptr(GctlForgeContext) created = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GString) pending = NULL;
+	GctlHttpClient *client;
+	GctlForgeType forge_type;
+	GctlRepoVisibility visibility;
+	const gchar *host;
+	const gchar *token;
+	gint timeout;
+
+	forge_type = gctl_forge_get_forge_type(forge);
+	host = gctl_config_get_default_host(gctl_app_get_config(app),
+	                                    forge_type);
+	context = gctl_cmd_repo_context_new(app, forge_type, NULL, dest_owner,
+	                                    dest_repo, host);
+
+	params = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("clone_addr"),
+		g_strdup_printf("%s/%s/%s.git", source->base, source->owner,
+		                source_repo));
+	g_hash_table_insert(params, g_strdup("name"), g_strdup(dest_repo));
+	g_hash_table_insert(params, g_strdup("owner"), g_strdup(dest_owner));
+	g_hash_table_insert(params, g_strdup("service"),
+	                    g_strdup(source->service));
+	if (make_private)
+		g_hash_table_insert(params, g_strdup("private"),
+		                    g_strdup("true"));
+	if (opt_migrate_mirror)
+		g_hash_table_insert(params, g_strdup("mirror"),
+		                    g_strdup("true"));
+	if (opt_migrate_include != NULL)
+		g_hash_table_insert(params, g_strdup("include"),
+		                    g_strdup(opt_migrate_include));
+	token = opt_migrate_token_src != NULL || !source_public ||
+		opt_migrate_include != NULL ? source->token : NULL;
+	if (token != NULL)
+	{
+		g_printerr("note: %s gets the token for %s, to read the "
+		           "source\n", host, source->host);
+		g_hash_table_insert(params, g_strdup("source_token"),
+		                    g_strdup(token));
+	}
+	if (source->user != NULL)
+		g_hash_table_insert(params, g_strdup("source_user"),
+		                    g_strdup(source->user));
+	if (source->password != NULL)
+		g_hash_table_insert(params, g_strdup("source_password"),
+		                    g_strdup(source->password));
+
+	client = gctl_app_get_http_client(app);
+	timeout = gctl_http_client_get_timeout(client);
+	gctl_http_client_set_timeout(client, MIGRATE_TIMEOUT_SECONDS);
+	result = gctl_cmd_send_verb(app, forge, context,
+		GCTL_RESOURCE_KIND_REPO, GCTL_VERB_MIGRATE, params);
+	gctl_http_client_set_timeout(client, timeout);
+	if (result == NULL)
 	{
 		g_autofree gchar *shown = NULL;
 
-		shown = gctl_arg_for_message(opt_migrate_to_forge);
-		g_printerr("error: unknown destination forge '%s'\n", shown);
-		return 1;
+		shown = gctl_repo_for_message(dest_owner, dest_repo);
+		g_printerr("note: '%s' was not migrated. The owner must exist "
+		           "on %s (--owner names another), and %s must be able "
+		           "to reach the source.\n", shown, host, host);
+		return NULL;
 	}
 
-	source_forge = gctl_module_manager_find_forge(mm, source_forge_type);
-	dest_forge = gctl_module_manager_find_forge(mm, dest_forge_type);
-	dest_host = gctl_config_get_default_host(config, dest_forge_type);
+	pending = g_string_new("visibility");
+	if (opt_migrate_mirror_back)
+		g_string_append(pending, ", mirror back");
+	if (opt_migrate_mirror_to != NULL)
+		g_string_append(pending, ", push mirrors");
+	created = repo_created_context(app, context, result, dest_owner, TRUE,
+	                               dest_repo, pending->str);
+	if (created == NULL)
+		return NULL;
+	if (gctl_app_get_dry_run(app))
+		return (GctlForgeContext *)g_steal_pointer(&created);
 
-	if (source_forge == NULL || dest_forge == NULL)
+	visibility = migrate_response_visibility(result, forge_type);
+	if ((make_private && visibility != GCTL_REPO_VISIBILITY_PRIVATE) ||
+	    (!make_private && opt_migrate_public &&
+	     visibility != GCTL_REPO_VISIBILITY_PUBLIC))
 	{
-		g_printerr("error: forge module not available for %s or %s\n",
-		           gctl_forge_type_to_string(source_forge_type),
-		           gctl_forge_type_to_string(dest_forge_type));
+		if (!repo_ensure_created_visibility(app, forge, created,
+		        make_private, pending->len > strlen("visibility")
+		            ? pending->str + strlen("visibility, ") : NULL))
+		{
+			g_printerr("error: the code is there already: make the "
+			           "repository private or delete it\n");
+			return NULL;
+		}
+	}
+	return (GctlForgeContext *)g_steal_pointer(&created);
+}
+
+/*
+ * migrate_check_dest_owner:
+ * @owner: the owner on Forgejo or Gitea
+ *
+ * Returns: %FALSE, after printing the error, if it is a nested group
+ */
+static gboolean
+migrate_check_dest_owner(const gchar *owner)
+{
+	g_autofree gchar *shown = NULL;
+
+	if (strchr(owner, '/') == NULL)
+		return TRUE;
+	shown = gctl_arg_for_message(owner);
+	g_printerr("error: the destination has no nested groups like '%s'; "
+	           "give --owner\n", shown);
+	return FALSE;
+}
+
+/*
+ * mass_name_is_plain:
+ * @name: (nullable): a repository name from the source forge
+ *
+ * It becomes a part of URLs, so it may not change where they lead.
+ *
+ * Returns: whether @name can be used
+ */
+static gboolean
+mass_name_is_plain(const gchar *name)
+{
+	const gchar *p;
+
+	if (name == NULL || *name == '\0' || g_strcmp0(name, ".") == 0 ||
+	    g_strcmp0(name, "..") == 0)
+		return FALSE;
+	for (p = name; *p != '\0'; p++)
+	{
+		if (!g_ascii_isalnum(*p) && *p != '.' && *p != '_' && *p != '-')
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * mass_add_page:
+ * @text: a page of the source forge's list
+ * @source: the source
+ * @seen: every owner and name of the pages before
+ * @repos: (element-type MassRepo): where to add those of the owner
+ * @out_new: (out): how many entries were not in @seen
+ *
+ * A list can have the repositories of others: those shared with a
+ * group, or the user is a collaborator of.
+ *
+ * Returns: %FALSE after printing the error if @text is no such list
+ */
+static gboolean
+mass_add_page(
+	const gchar         *text,
+	const MigrateSource *source,
+	GHashTable          *seen,
+	GPtrArray           *repos,
+	guint               *out_new
+){
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	JsonArray *list;
+	gboolean gitlab;
+	guint i;
+
+	*out_new = 0;
+	gitlab = source->forge_type == GCTL_FORGE_TYPE_GITLAB;
+	parser = json_parser_new();
+	root = text != NULL &&
+		json_parser_load_from_data(parser, text, -1, NULL)
+		? json_parser_get_root(parser) : NULL;
+	if (root == NULL || !JSON_NODE_HOLDS_ARRAY(root))
+	{
+		g_printerr("error: the answer of %s is not a list of "
+		           "repositories\n", source->host);
+		return FALSE;
+	}
+
+	list = json_node_get_array(root);
+	for (i = 0; i < json_array_get_length(list); i++)
+	{
+		JsonNode *node;
+		JsonObject *obj;
+		JsonObject *owner_obj;
+		MassRepo *repo;
+		const gchar *owner;
+		const gchar *name;
+
+		node = json_array_get_element(list, i);
+		obj = JSON_NODE_HOLDS_OBJECT(node)
+			? json_node_get_object(node) : NULL;
+		owner_obj = obj != NULL
+			? json_object_member(obj, gitlab ? "namespace" : "owner")
+			: NULL;
+		owner = json_string_member(owner_obj,
+		                           gitlab ? "full_path" : "login");
+		name = json_string_member(obj, gitlab ? "path" : "name");
+		if (owner == NULL || !mass_name_is_plain(name))
+		{
+			g_printerr("error: the list of %s has a repository "
+			           "without a usable owner and name\n",
+			           source->host);
+			return FALSE;
+		}
+		if (!g_hash_table_add(seen,
+		                      g_strdup_printf("%s/%s", owner, name)))
+			continue;
+		(*out_new)++;
+		if (g_ascii_strcasecmp(owner, source->owner) != 0)
+			continue;
+		repo = g_new0(MassRepo, 1);
+		repo->name = g_strdup(name);
+		repo->is_public = gctl_cmd_visibility_of_repo(
+			obj, source->forge_type) == GCTL_REPO_VISIBILITY_PUBLIC;
+		g_ptr_array_add(repos, repo);
+	}
+	return TRUE;
+}
+
+/*
+ * mass_list:
+ * @app: the #GctlApp instance
+ * @source: the source
+ * @own: whether to list what the token's account has, which includes
+ *     its private repositories, instead of what the owner shows
+ *
+ * Every page is read before anything is migrated.  The end is a page
+ * with nothing new on it: forges differ in how long a page may be.
+ *
+ * Returns: (transfer full) (nullable) (element-type MassRepo): the
+ *     owner's repositories, or %NULL after printing the error
+ */
+static GPtrArray *
+mass_list(
+	GctlApp             *app,
+	const MigrateSource *source,
+	gboolean             own
+){
+	g_autoptr(GPtrArray) repos = NULL;
+	g_autoptr(GHashTable) seen = NULL;
+	g_autoptr(GctlForgeContext) context = NULL;
+	GctlForge *forge;
+	guint page;
+
+	forge = gctl_module_manager_find_forge(
+		gctl_app_get_module_manager(app), source->forge_type);
+	if (forge == NULL)
+	{
+		g_printerr("error: no module available for %s\n",
+		           gctl_forge_type_to_string(source->forge_type));
+		return NULL;
+	}
+	context = gctl_cmd_repo_context_new(app, source->forge_type, NULL,
+		source->owner, NULL, source->host);
+	repos = g_ptr_array_new_with_free_func(mass_repo_free);
+	seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+	for (page = 1; page <= MIGRATE_MAX_PAGES; page++)
+	{
+		g_autoptr(GHashTable) params = NULL;
+		g_autoptr(GctlCommandResult) result = NULL;
+		guint n_new;
+
+		params = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, g_free);
+		if (!own)
+			g_hash_table_insert(params, g_strdup("owner"),
+			                    g_strdup(source->owner));
+		g_hash_table_insert(params, g_strdup("limit"),
+		                    g_strdup(MIGRATE_PAGE_SIZE));
+		g_hash_table_insert(params, g_strdup("page"),
+		                    g_strdup_printf("%u", page));
+		result = gctl_cmd_send_verb(app, forge, context,
+			GCTL_RESOURCE_KIND_REPO, GCTL_VERB_LIST, params);
+		if (result == NULL)
+			return NULL;
+		if (gctl_app_get_dry_run(app))
+			return (GPtrArray *)g_steal_pointer(&repos);
+		if (!mass_add_page(gctl_command_result_get_stdout(result),
+		                   source, seen, repos, &n_new))
+			return NULL;
+		if (n_new == 0)
+			return (GPtrArray *)g_steal_pointer(&repos);
+	}
+
+	g_printerr("error: the list of %s does not end\n", source->host);
+	return NULL;
+}
+
+/*
+ * mass_mirror_urls:
+ * @repo: a repository name
+ *
+ * For --mass-migrate, --mirror-to names an owner: each repository is
+ * mirrored to the one of its name there.
+ *
+ * Returns: (transfer full) (nullable): the --mirror-to URLs for @repo
+ */
+static gchar **
+mass_mirror_urls(const gchar *repo)
+{
+	g_autoptr(GPtrArray) urls = NULL;
+	guint i;
+
+	if (opt_migrate_mirror_to == NULL)
+		return NULL;
+	urls = g_ptr_array_new_with_free_func(g_free);
+	for (i = 0; opt_migrate_mirror_to[i] != NULL; i++)
+	{
+		const gchar *url = opt_migrate_mirror_to[i];
+
+		g_ptr_array_add(urls, g_strdup_printf("%s%s%s", url,
+			g_str_has_suffix(url, "/") ? "" : "/", repo));
+	}
+	g_ptr_array_add(urls, NULL);
+	return (gchar **)g_ptr_array_free(
+		(GPtrArray *)g_steal_pointer(&urls), FALSE);
+}
+
+/*
+ * cmd_repo_mass_migrate:
+ * @app: the #GctlApp instance
+ * @source_url: the URL of a user, organization or group
+ * @dest_forge: the destination's module, Forgejo or Gitea
+ *
+ * Migrates every repository of an owner.  Without --private or --public
+ * a copy is private unless the source is known to be public.  One that
+ * fails does not stop the others.
+ *
+ * Returns: 0 on success, 1 if anything failed
+ */
+static gint
+cmd_repo_mass_migrate(
+	GctlApp     *app,
+	const gchar *source_url,
+	GctlForge   *dest_forge
+){
+	g_auto(MigrateSource) source = { 0 };
+	g_autoptr(GUri) uri = NULL;
+	g_autoptr(GPtrArray) repos = NULL;
+	g_auto(GStrv) parts = NULL;
+	g_auto(GStrv) sample_urls = NULL;
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *back_token = NULL;
+	GctlForgeType source_type;
+	const gchar *dest_owner;
+	const gchar *dest_name;
+	guint n_parts;
+	guint n_done;
+	guint i;
+	gboolean own;
+	gint ret;
+
+	if (opt_migrate_name != NULL)
+	{
+		g_printerr("error: --name is for one repository; "
+		           "--mass-migrate keeps the names\n");
+		return 1;
+	}
+	if (!repo_parse_owner_url(app, source_url, GCTL_FORGE_TYPE_UNKNOWN,
+	                          &source_type, &host, &owner))
+		return 1;
+
+	uri = g_uri_parse(source_url, G_URI_FLAGS_ENCODED_PATH, NULL);
+	if (g_uri_get_userinfo(uri) != NULL ||
+	    (g_ascii_strcasecmp(g_uri_get_scheme(uri), "https") != 0 &&
+	     g_ascii_strcasecmp(g_uri_get_scheme(uri), "http") != 0))
+	{
+		g_printerr("error: --mass-migrate needs a plain "
+		           "https://HOST/OWNER; give a token with --token\n");
+		return 1;
+	}
+	/* a repository's URL is no order to copy all those next to it */
+	parts = g_strsplit(g_uri_get_path(uri), "/", -1);
+	for (i = 0, n_parts = 0; parts[i] != NULL; i++)
+		n_parts += parts[i][0] != '\0';
+	if (n_parts > 1 && source_type != GCTL_FORGE_TYPE_GITLAB)
+	{
+		g_printerr("error: --mass-migrate expects the URL of a user or "
+		           "organization and not of a repository: "
+		           "https://%s/OWNER\n", host);
 		return 1;
 	}
 
-	/* The source host's token, as in cmd_repo_migrate() */
-	if ((opt_migrate_token_src == NULL || opt_migrate_mirror_back) &&
-	    !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
-	                                &host_token))
+	dest_owner = opt_migrate_owner != NULL ? opt_migrate_owner : owner;
+	if (!migrate_check_dest_owner(dest_owner))
+		return 1;
+
+	/* no request before every token and address is known to be usable */
+	if (!migrate_source_init(&source, app, source_url, source_type, host,
+	                         owner, NULL))
+		return 1;
+	if (opt_migrate_mirror_back &&
+	    !gctl_cmd_choose_mirror_password(app, source_type, host,
+	        source.base, "add the mirror with 'mirror add --token' and not "
+	        "with --mirror-back", &back_token))
+		return 1;
+	sample_urls = mass_mirror_urls("repo");
+	for (i = 0; sample_urls != NULL && sample_urls[i] != NULL; i++)
+	{
+		g_autofree gchar *to_host = NULL;
+		g_autofree gchar *to_owner = NULL;
+		g_autofree gchar *to_repo = NULL;
+		g_autofree gchar *shown = NULL;
+
+		if (gctl_cmd_parse_mirror_url(sample_urls[i], &to_host,
+		                              &to_owner, &to_repo))
+			continue;
+		shown = gctl_url_for_message(opt_migrate_mirror_to[i]);
+		g_printerr("error: --mirror-to '%s' names no owner; with "
+		           "--mass-migrate give https://HOST/OWNER\n", shown);
+		return 1;
+	}
+	if (!gctl_cmd_check_host_token(app,
+	        gctl_forge_get_forge_type(dest_forge),
+	        gctl_config_get_default_host(gctl_app_get_config(app),
+	            gctl_forge_get_forge_type(dest_forge))) ||
+	    !repo_check_mirror_hosts(app, sample_urls))
 		return 1;
 
 	/*
-	 * Step 1: List all repos from the source org/user.
-	 *
-	 * Build the list command using the source forge's build_argv.
-	 * If the forge doesn't support list via CLI, the API fallback
-	 * path in the forge module (e.g. Forgejo curl) handles it.
+	 * Only the list of the token's own account has private ones on
+	 * GitHub.  GITCTL_USER may be another account's name there.
 	 */
+	own = source.token != NULL && !gctl_cmd_owner_is_org(owner) &&
+		source_type != GCTL_FORGE_TYPE_GITLAB;
+	repos = mass_list(app, &source, own);
+	if (repos != NULL && repos->len == 0 && own &&
+	    !gctl_app_get_dry_run(app))
 	{
-		g_autoptr(GctlForgeContext) src_context = NULL;
-		g_autoptr(GHashTable) list_params = NULL;
-		g_autoptr(GctlCommandResult) list_result = NULL;
+		g_clear_pointer(&repos, g_ptr_array_unref);
+		own = FALSE;
+		repos = mass_list(app, &source, FALSE);
+	}
+	if (repos == NULL)
+		return 1;
+	if (!own && source_type == GCTL_FORGE_TYPE_GITHUB)
+		g_printerr("note: GitHub lists only the public repositories of "
+		           "'%s'; migrate a private one by its own URL. If it "
+		           "is your account, set GITCTL_USER to it.\n", owner);
 
-
-		src_context = gctl_cmd_repo_context_new(
-		    app, source_forge_type, NULL, source_owner, NULL,
-		    source_host);
-
-		list_params = g_hash_table_new_full(
-		    g_str_hash, g_str_equal, g_free, g_free);
-		g_hash_table_insert(list_params, g_strdup("owner"),
-		                    g_strdup(source_owner));
-		g_hash_table_insert(list_params, g_strdup("limit"),
-		                    g_strdup("100"));
-
-		list_result = gctl_cmd_forge_call(
-		    app, source_forge, src_context,
-		    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_LIST,
-		    list_params, &error);
-
-		if (list_result == NULL)
-		{
-			g_printerr("error: could not list repos: %s\n",
-			           error ? error->message : "unknown");
-			return 1;
-		}
-
-		if (list_result == NULL ||
-		    gctl_command_result_get_exit_code(list_result) != 0)
-		{
-			g_printerr("error: failed to list repos from %s/%s\n",
-			           source_host, source_owner);
-			if (list_result != NULL)
-			{
-				const gchar *err_text;
-				err_text = gctl_command_result_get_stderr(list_result);
-				if (err_text != NULL && *err_text != '\0')
-					g_printerr("  %s\n", err_text);
-			}
-			return 1;
-		}
-
-		/*
-		 * In dry-run mode the executor returns empty output.
-		 * Print a summary of what would happen and exit.
-		 */
-		if (is_dry_run)
-		{
-			g_printerr("note: [dry-run] would list repos from "
-			           "%s/%s and migrate each to %s\n",
-			           source_host, source_owner,
-			           opt_migrate_to_forge);
-			g_printerr("note: each repo would be migrated with:");
-			if (opt_migrate_include != NULL)
-			{
-				g_autofree gchar *shown = NULL;
-
-				shown = gctl_arg_for_message(
-					opt_migrate_include);
-				g_printerr(" --include %s", shown);
-			}
-			if (opt_migrate_mirror)
-				g_printerr(" --mirror");
-			if (opt_migrate_mirror_back)
-				g_printerr(" --mirror-back");
-			if (opt_migrate_sync_on_commit)
-				g_printerr(" --sync-on-commit");
-			if (opt_migrate_mirror_to != NULL)
-			{
-				gint m;
-				for (m = 0; opt_migrate_mirror_to[m] != NULL; m++)
-				{
-					g_autofree gchar *shown = NULL;
-
-					shown = gctl_url_for_message(
-						opt_migrate_mirror_to[m]);
-					g_printerr(" --mirror-to %s/<reponame>",
-					           shown);
-				}
-			}
-			g_printerr("\n");
-			return 0;
-		}
-
-		/* Parse the repo list output into GctlResource objects */
-		repos = gctl_forge_parse_list_output(
-		    source_forge, GCTL_RESOURCE_KIND_REPO,
-		    gctl_command_result_get_stdout(list_result), &error);
-
-		if (repos == NULL || repos->len == 0)
-		{
-			g_printerr("note: no repos found in %s/%s\n",
-			           source_host, source_owner);
-			return 0;
-		}
+	dest_name = gctl_forge_type_to_string(
+		gctl_forge_get_forge_type(dest_forge));
+	if (gctl_app_get_dry_run(app))
+	{
+		g_printerr("note: [dry-run] would migrate each repository of "
+		           "%s on %s to %s on %s\n", owner, host, dest_owner,
+		           dest_name);
+		return 0;
+	}
+	if (repos->len == 0)
+	{
+		g_printerr("note: no repositories of %s found on %s\n", owner,
+		           host);
+		return 0;
 	}
 
-	/* Step 2: Print summary of repos to be migrated */
-	total = repos->len;
-	g_printerr("Found %u repos in %s/%s to migrate to %s:\n",
-	           total, source_host, source_owner, opt_migrate_to_forge);
-	for (i = 0; i < total; i++)
+	n_done = 0;
+	ret = 0;
+	for (i = 0; i < repos->len; i++)
 	{
-		GctlResource *r;
-		const gchar *vis;
+		g_autoptr(GctlForgeContext) created = NULL;
+		g_auto(GStrv) urls = NULL;
+		MassRepo *repo;
+		gboolean make_private;
 
-		r = (GctlResource *)g_ptr_array_index(repos, i);
-		vis = gctl_resource_get_state(r);
-		g_printerr("  %-30s %s\n",
-		           gctl_resource_get_title(r),
-		           vis ? vis : "");
-	}
-	g_printerr("\n");
-
-	/* Step 3: Migrate each repo */
-	succeeded = 0;
-	failed = 0;
-	mirrors_refused = FALSE;
-
-	for (i = 0; i < total; i++)
-	{
-		GctlResource *r;
-		const gchar *rname;
-		g_autofree gchar *repo_source_url = NULL;
-		g_autofree gchar *inferred_service = NULL;
-		g_autoptr(GHashTable) params = NULL;
-		g_autoptr(GctlForgeContext) dest_ctx = NULL;
-		g_autoptr(GError) mig_err = NULL;
-		g_autoptr(GctlCommandResult) mig_result = NULL;
-
-		const gchar *owner_on_dest;
-
-		r = (GctlResource *)g_ptr_array_index(repos, i);
-		rname = gctl_resource_get_title(r);
-
-		g_printerr("[%u/%u] Migrating %s...\n", i + 1, total, rname);
-
-		/* Build the full source repo URL */
-		repo_source_url = g_strdup_printf("https://%s/%s/%s",
-		                                  source_host, source_owner,
-		                                  rname);
-
-		/* Owner on destination defaults to source owner */
-		owner_on_dest = (opt_migrate_owner != NULL)
-		    ? opt_migrate_owner : source_owner;
-
-		/* Build params for this repo's migration */
-		params = g_hash_table_new_full(
-		    g_str_hash, g_str_equal, g_free, g_free);
-		g_hash_table_insert(params, g_strdup("source_url"),
-		                    g_strdup(repo_source_url));
-		g_hash_table_insert(params, g_strdup("name"),
-		                    g_strdup(rname));
-		g_hash_table_insert(params, g_strdup("repo_owner"),
-		                    g_strdup(owner_on_dest));
-
-		/*
-		 * Preserve source repo visibility by default.
-		 * --private overrides all repos to private.
-		 * Otherwise, check the source resource's state field
-		 * which holds "private" or "public" from the list output.
-		 */
-		if (opt_migrate_private) {
-			g_hash_table_insert(params, g_strdup("private"),
-			                    g_strdup("true"));
-		} else {
-			const gchar *vis;
-
-			vis = gctl_resource_get_state(r);
-			if (vis != NULL &&
-			    (g_ascii_strcasecmp(vis, "private") == 0 ||
-			     g_ascii_strcasecmp(vis, "PRIVATE") == 0))
-			{
-				g_hash_table_insert(params, g_strdup("private"),
-				                    g_strdup("true"));
-			}
-			/* public repos: don't set "private" flag */
-		}
-		if (opt_migrate_mirror)
-			g_hash_table_insert(params, g_strdup("mirror"),
-			                    g_strdup("true"));
-		if (opt_migrate_include != NULL)
-			g_hash_table_insert(params, g_strdup("include"),
-			                    g_strdup(opt_migrate_include));
-
-		/* Infer service type from source forge */
-		inferred_service = g_strdup(
-		    infer_service_from_forge(source_forge_type));
-		if (opt_migrate_service != NULL)
-			g_hash_table_insert(params, g_strdup("service"),
-			                    g_strdup(opt_migrate_service));
-		else
-			g_hash_table_insert(params, g_strdup("service"),
-			                    g_strdup(inferred_service));
-
-		/* Source token: --token, else the source host's */
+		repo = (MassRepo *)g_ptr_array_index(repos, i);
+		make_private = opt_migrate_private ||
+			(!opt_migrate_public && !repo->is_public);
+		g_printerr("[%u/%u] %s (%s)\n", i + 1, repos->len, repo->name,
+		           make_private ? "private" : "public");
+		created = migrate_one(app, dest_forge, &source, repo->name,
+			repo->is_public, dest_owner, repo->name, make_private);
+		if (created == NULL)
 		{
-			const gchar *src_token;
-
-			src_token = (opt_migrate_token_src != NULL)
-				? opt_migrate_token_src : host_token;
-			if (src_token != NULL)
-				g_hash_table_insert(params,
-				    g_strdup("source_token"),
-				    g_strdup(src_token));
-		}
-
-		/* Build destination context for this repo */
-		dest_ctx = gctl_cmd_repo_context_new(
-		    app, dest_forge_type, NULL, owner_on_dest, rname,
-		    dest_host);
-
-		/* Try forge-native migrate */
-		mig_result = gctl_cmd_forge_call(
-		    app, dest_forge, dest_ctx,
-		    GCTL_RESOURCE_KIND_REPO, GCTL_VERB_MIGRATE,
-		    params, &mig_err);
-
-		if (mig_result == NULL)
-		{
-			g_printerr("  error: %s -- skipping\n",
-			           mig_err ? mig_err->message : "unsupported");
-			failed++;
+			ret = 1;
 			continue;
 		}
+		n_done++;
 
-		if (mig_result == NULL ||
-		    gctl_command_result_get_exit_code(mig_result) != 0)
-		{
-			const gchar *err_text = NULL;
-
-			if (mig_result != NULL)
-				err_text = gctl_command_result_get_stderr(
-				    mig_result);
-			g_printerr("  error: migration failed");
-			if (err_text != NULL && *err_text != '\0')
-				g_printerr(": %s", err_text);
-			g_printerr(" -- skipping\n");
-			failed++;
-			continue;
-		}
-
-		g_printerr("  migrated successfully\n");
-		succeeded++;
-
-		/*
-		 * Post-migrate: set up push mirror from destination back
-		 * to the source (--mirror-back).
-		 */
 		if (opt_migrate_mirror_back)
-			repo_add_push_mirror(app, dest_ctx, repo_source_url,
-			                     source_owner, host_token,
+		{
+			g_autofree gchar *back_url = NULL;
+
+			back_url = g_strdup_printf("%s/%s/%s.git", source.base,
+				source.owner, repo->name);
+			repo_add_push_mirror(app, created, back_url,
+			                     source.owner, back_token,
 			                     opt_migrate_sync_on_commit,
 			                     mirror_branch_filter);
-
-		/*
-		 * Post-migrate: set up push mirrors to additional
-		 * destinations (--mirror-to).  Each mirror-to URL is
-		 * treated as an org-level URL; the repo name is appended.
-		 */
-		if (opt_migrate_mirror_to != NULL)
-		{
-			gint m;
-
-			for (m = 0; opt_migrate_mirror_to[m] != NULL; m++)
-			{
-				g_autofree gchar *per_repo_url = NULL;
-
-				per_repo_url = g_strdup_printf("%s/%s",
-				    opt_migrate_mirror_to[m], rname);
-
-				if (!setup_mirror_to(app, per_repo_url, dest_ctx,
-				                     opt_migrate_sync_on_commit,
-				                     opt_migrate_private,
-				                     opt_migrate_public,
-				                     mirror_branch_filter))
-					mirrors_refused = TRUE;
-			}
 		}
+		/* a private repository's mirror has to be private too */
+		urls = mass_mirror_urls(repo->name);
+		if (!repo_setup_mirrors(app, urls, created,
+		                        opt_migrate_sync_on_commit,
+		                        make_private, opt_migrate_public,
+		                        mirror_branch_filter))
+			ret = 1;
 	}
 
-	/* Step 4: Summary */
-	g_printerr("\nMass migration complete: %u/%u succeeded",
-	           succeeded, total);
-	if (failed > 0)
-		g_printerr(", %u failed", failed);
-	g_printerr("\n");
+	g_printerr("note: migrated %u of %u repositories\n", n_done,
+	           repos->len);
+	return ret;
+}
 
-	return (failed > 0 || mirrors_refused) ? 1 : 0;
+/*
+ * cmd_repo_migrate_native:
+ * @app: the #GctlApp instance
+ * @source_url: the source URL
+ * @source_type: the forge of @source_host
+ * @source_host: its host
+ * @source_owner: its owner
+ * @source_repo: its name
+ * @dest_forge: the destination's module, Forgejo or Gitea
+ * @dest_owner: the owner on the destination
+ * @dest_repo: the name on the destination
+ *
+ * Has the destination copy the source, and adds the push mirrors.
+ *
+ * Returns: 0 on success, 1 on error
+ */
+static gint
+cmd_repo_migrate_native(
+	GctlApp       *app,
+	const gchar   *source_url,
+	GctlForgeType  source_type,
+	const gchar   *source_host,
+	const gchar   *source_owner,
+	const gchar   *source_repo,
+	GctlForge     *dest_forge,
+	const gchar   *dest_owner,
+	const gchar   *dest_repo
+){
+	g_auto(MigrateSource) source = { 0 };
+	g_autoptr(GctlForgeContext) created = NULL;
+	g_autofree gchar *back_token = NULL;
+	g_autofree gchar *shown_repo = NULL;
+	GctlForgeType dest_type;
+	const gchar *dest_host;
+	gboolean source_public;
+	gboolean make_private;
+
+	dest_type = gctl_forge_get_forge_type(dest_forge);
+	dest_host = gctl_config_get_default_host(gctl_app_get_config(app),
+	                                         dest_type);
+	if (!migrate_check_dest_owner(dest_owner) ||
+	    !migrate_source_init(&source, app, source_url, source_type,
+	                         source_host, source_owner, source_repo))
+		return 1;
+	if (opt_migrate_mirror_back &&
+	    !gctl_cmd_choose_mirror_password(app, source_type, source_host,
+	        source_url, "add the mirror with 'mirror add --token' and not "
+	        "with --mirror-back", &back_token))
+		return 1;
+	if (!gctl_cmd_check_host_token(app, dest_type, dest_host) ||
+	    !repo_check_mirror_hosts(app, opt_migrate_mirror_to))
+		return 1;
+
+	/* a copy must not show what the source hides */
+	source_public = FALSE;
+	make_private = opt_migrate_private;
+	if (!opt_migrate_private && !opt_migrate_public)
+	{
+		g_autofree gchar *reason = NULL;
+
+		source_public = migrate_source_visibility(app, &source,
+			source_repo, &reason) == GCTL_REPO_VISIBILITY_PUBLIC;
+		make_private = !source_public;
+		if (make_private && gctl_app_get_dry_run(app))
+			g_printerr("note: the copy is private, as shown here, "
+			           "unless the source is public\n");
+		else if (make_private)
+			g_printerr("note: the copy will be private: the source "
+			           "is not known to be public%s%s. --public "
+			           "makes it public.\n",
+			           reason != NULL ? ": " : "",
+			           reason != NULL ? reason : "");
+	}
+
+	created = migrate_one(app, dest_forge, &source, source_repo,
+		source_public, dest_owner, dest_repo, make_private);
+	if (created == NULL)
+		return 1;
+	shown_repo = gctl_repo_for_message(
+		gctl_forge_context_get_owner(created),
+		gctl_forge_context_get_repo_name(created));
+	if (!gctl_app_get_dry_run(app))
+		g_printerr("note: migrated to %s on %s\n", shown_repo,
+		           dest_host);
+
+	if (opt_migrate_mirror_back)
+		repo_add_push_mirror(app, created, source_url, source_owner,
+		                     back_token, opt_migrate_sync_on_commit,
+		                     mirror_branch_filter);
+	/* a private repository's mirror has to be private too */
+	return repo_setup_mirrors(app, opt_migrate_mirror_to, created,
+	                          opt_migrate_sync_on_commit, make_private,
+	                          opt_migrate_public, mirror_branch_filter)
+		? 0 : 1;
 }
 
 /**
@@ -2600,11 +3257,10 @@ cmd_repo_mass_migrate(
  *
  * Handles "gitctl repo migrate <source-url> --to <forge> [options]".
  *
- * Migrates a repository from one forge to another.  For forges that
- * support native migration (Forgejo, Gitea), the forge CLI's migrate
- * command is invoked directly.  For forges without native migrate
- * support (GitHub, GitLab), a fallback creates a blank repo and
- * prints instructions for manual mirror setup.
+ * Migrates a repository from one forge to another.  Forgejo and Gitea
+ * copy it themselves (POST /repos/migrate).  For GitHub and GitLab a
+ * blank repository is created, and the commands that copy the source
+ * into it are printed.
  *
  * When --mass-migrate is specified and the source URL points to an
  * org/user (not a specific repo), all repos in that org are migrated.
@@ -2620,10 +3276,7 @@ cmd_repo_migrate(
 	gint      argc,
 	gchar   **argv
 ){
-	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
 	GctlConfig *config;
-	GctlExecutor *executor;
 	GctlModuleManager *mm;
 	GctlForgeType dest_forge_type;
 	GctlForgeType source_forge_type;
@@ -2631,7 +3284,6 @@ cmd_repo_migrate(
 	const gchar *source_url;
 	g_autofree gchar *shown_source = NULL;
 	g_autofree gchar *shown_name = NULL;
-	g_autofree gchar *source_token = NULL;
 	g_autofree gchar *back_token = NULL;
 	const gchar *dest_owner;
 	const gchar *dest_host;
@@ -2676,7 +3328,8 @@ cmd_repo_migrate(
 		  "Create as public repository", NULL },
 		{ "include", 'i', 0, G_OPTION_ARG_STRING, &opt_migrate_include,
 		  "Items to include: all, or comma-separated list "
-		  "(lfs,wiki,issues,prs,milestones,labels,releases)", "ITEMS" },
+		  "(lfs,wiki,issues,prs,milestones,labels,releases); "
+		  "default: git data only", "ITEMS" },
 		{ "service", 's', 0, G_OPTION_ARG_STRING, &opt_migrate_service,
 		  "Source service type (git, github, gitlab, forgejo, gitea)",
 		  "TYPE" },
@@ -2755,7 +3408,6 @@ cmd_repo_migrate(
 	source_url = argv[1];
 	shown_source = gctl_url_for_message(source_url);
 	config = gctl_app_get_config(app);
-	executor = gctl_app_get_executor(app);
 	mm = gctl_app_get_module_manager(app);
 	verbose = gctl_app_get_verbose(app);
 
@@ -2782,6 +3434,17 @@ cmd_repo_migrate(
 		goto cleanup;
 	}
 
+	if (!migrate_check_options(dest_forge_type))
+	{
+		ret = 1;
+		goto cleanup;
+	}
+	if (opt_migrate_mass)
+	{
+		ret = cmd_repo_mass_migrate(app, source_url, dest_forge);
+		goto cleanup;
+	}
+
 	/* Parse the source URL to extract host, owner, repo name */
 	if (!gctl_cmd_parse_mirror_url(source_url, &source_host,
 	                               &source_owner, &source_repo))
@@ -2789,30 +3452,6 @@ cmd_repo_migrate(
 		g_printerr("error: could not parse source URL '%s': %s\n",
 		           shown_source, GCTL_CMD_MIRROR_URL_RULE);
 		ret = 1;
-		goto cleanup;
-	}
-
-	/*
-	 * Mass migration: if --mass-migrate is set and the source URL
-	 * points to an org/user (no repo segment), delegate to the
-	 * mass-migrate handler which lists and migrates all repos.
-	 */
-	if (opt_migrate_mass)
-	{
-		if (source_repo != NULL && *source_repo != '\0')
-		{
-			g_printerr("error: --mass-migrate expects an org/user "
-			           "URL, not a repo URL\n");
-			g_printerr("  Use: gitctl repo migrate "
-			           "https://gitlab.com/immutablue "
-			           "--to forgejo --mass-migrate\n");
-			ret = 1;
-			goto cleanup;
-		}
-
-		ret = cmd_repo_mass_migrate(app, source_host,
-		                            source_owner, executor,
-		                            config, mm, verbose);
 		goto cleanup;
 	}
 
@@ -2874,53 +3513,20 @@ cmd_repo_migrate(
 		           shown_service);
 	}
 
-	/* Build params hash for the forge module */
-	params = g_hash_table_new_full(g_str_hash, g_str_equal,
-	                               g_free, g_free);
-	g_hash_table_insert(params, g_strdup("source_url"),
-	                    g_strdup(source_url));
-	g_hash_table_insert(params, g_strdup("name"),
-	                    g_strdup(repo_name));
+	if (migrate_is_native(dest_forge_type))
+	{
+		ret = cmd_repo_migrate_native(app, source_url,
+			source_forge_type, source_host, source_owner,
+			source_repo, dest_forge, dest_owner, repo_name);
+		goto cleanup;
+	}
 
-	g_hash_table_insert(params, g_strdup("repo_owner"),
-	                    g_strdup(dest_owner));
-
-	if (opt_migrate_private)
-		g_hash_table_insert(params, g_strdup("private"),
-		                    g_strdup("true"));
-	if (opt_migrate_public)
-		g_hash_table_insert(params, g_strdup("public"),
-		                    g_strdup("true"));
-
-	if (opt_migrate_mirror)
-		g_hash_table_insert(params, g_strdup("mirror"),
-		                    g_strdup("true"));
-
-	if (opt_migrate_include != NULL)
-		g_hash_table_insert(params, g_strdup("include"),
-		                    g_strdup(opt_migrate_include));
-
-	if (opt_migrate_service != NULL)
-		g_hash_table_insert(params, g_strdup("service"),
-		                    g_strdup(opt_migrate_service));
-	else if (inferred_service != NULL)
-		g_hash_table_insert(params, g_strdup("service"),
-		                    g_strdup(inferred_service));
-
-	/*
-	 * The SOURCE host's token: a forge that migrates natively reads
-	 * issues, PRs, etc. from the source with it, unless --token gives
-	 * another.  --mirror-back signs in to the source with the host's,
-	 * if that is for the URL.
-	 */
-	if ((opt_migrate_token_src == NULL &&
-	     !gctl_cmd_choose_host_token(app, source_forge_type, source_host,
-	                                 &source_token)) ||
-	    (opt_migrate_mirror_back &&
-	     !gctl_cmd_choose_mirror_password(app, source_forge_type,
-	         source_host, source_url,
-	         "add the mirror with 'mirror add --token' and not with "
-	         "--mirror-back", &back_token)))
+	/* --mirror-back signs in to the source with its host's token */
+	if (opt_migrate_mirror_back &&
+	    !gctl_cmd_choose_mirror_password(app, source_forge_type,
+	        source_host, source_url,
+	        "add the mirror with 'mirror add --token' and not with "
+	        "--mirror-back", &back_token))
 	{
 		ret = 1;
 		goto cleanup;
@@ -2931,15 +3537,10 @@ cmd_repo_migrate(
 		ret = 1;
 		goto cleanup;
 	}
-	if (opt_migrate_token_src != NULL || source_token != NULL)
-		g_hash_table_insert(params, g_strdup("source_token"),
-		                    g_strdup(opt_migrate_token_src != NULL
-		                                 ? opt_migrate_token_src
-		                                 : source_token));
 
 	/*
-	 * REST backends do not implement a native migrate verb: create a
-	 * blank repository and let the user push to it.
+	 * GitHub and GitLab have no request for this: create a blank
+	 * repository and let the user push to it.
 	 */
 	{
 		g_autoptr(GctlForgeContext) dest_context = NULL;
@@ -2951,7 +3552,7 @@ cmd_repo_migrate(
 		gsize after_visibility;
 
 		ret = 1;
-		sent_owner = repo_owner_is_org(dest_owner);
+		sent_owner = gctl_cmd_owner_is_org(dest_owner);
 		dest_context = gctl_cmd_repo_context_new(
 		    app, dest_forge_type,
 		    NULL,           /* remote_url: not yet known */

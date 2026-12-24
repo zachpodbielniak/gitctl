@@ -19,6 +19,7 @@
 
 #include <glib.h>
 #include <glib-object.h>
+#include <json-glib/json-glib.h>
 #include <unistd.h>
 
 /* We need GCTL_COMPILATION so we can include internal headers directly */
@@ -862,6 +863,58 @@ typedef enum {
 	GCTL_REPO_VISIBILITY_INTERNAL,
 	GCTL_REPO_VISIBILITY_PRIVATE
 } GctlRepoVisibility;
+
+/*
+ * gctl_cmd_visibility_of_repo:
+ * @obj: (nullable): a repository as the forge's API describes it
+ * @forge_type: the forge
+ *
+ * Returns: its visibility; unknown unless @obj clearly says it
+ */
+GctlRepoVisibility
+gctl_cmd_visibility_of_repo(
+	JsonObject    *obj,
+	GctlForgeType  forge_type
+);
+
+/*
+ * gctl_cmd_owner_is_org:
+ * @owner: (nullable): the owner a repository is to be created under
+ *
+ * An owner sends the create to that organization or group.  The user's
+ * own account is not one: it is where a request without an owner
+ * creates.  GITCTL_USER has its name, or several with commas between
+ * them if they differ from forge to forge.
+ *
+ * Returns: whether the create request must name @owner
+ */
+gboolean
+gctl_cmd_owner_is_org(const gchar *owner);
+
+/*
+ * gctl_cmd_own_accounts:
+ *
+ * Returns: (transfer none): what GITCTL_USER has, or ""
+ */
+const gchar *
+gctl_cmd_own_accounts(void);
+
+/* see gitctl-cmd-dispatch.c; both return what is wrong, or %NULL */
+gchar *
+gctl_cmd_check_url_port(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *host
+);
+
+gchar *
+gctl_cmd_check_password_url(
+	GctlApp       *app,
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *host
+);
 
 /*
  * gctl_cmd_get_repo_visibility:

@@ -1406,7 +1406,7 @@ gctl_http_client_send_for_answer(
 		if (body != NULL && body[0] != '\0' && self->verbose) {
 			g_autofree gchar *shown = NULL;
 
-			shown = gctl_api_json_redact(body);
+			shown = gctl_api_json_redact_for_url(body, url);
 			g_printerr("[http] body: %s\n", shown);
 		}
 	}

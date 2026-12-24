@@ -135,6 +135,7 @@ handle(
 	} else if (g_strcmp0(method, "POST") == 0 &&
 	           fx->create_reply != NULL &&
 	           (g_strcmp0(path, "/api/v1/user/repos") == 0 ||
+	            g_strcmp0(path, "/api/v1/repos/migrate") == 0 ||
 	            g_strcmp0(path, "/api/v1/orgs/acme/repos") == 0 ||
 	            g_strcmp0(path, "/api/v1/orgs/src/repos") == 0 ||
 	            g_strcmp0(path, "/api/v1/projects") == 0)) {
@@ -1672,6 +1673,38 @@ static const NamespaceCase gitlab_create_cases[] = {
 	    "/api/v1/projects\n", NULL }, 0 }
 };
 
+/* the owner of a mirror's destination (VENTURE #969) */
+#define DST_URL "https://127.0.0.1/dst/copy.git"
+#define ADD_MIRROR { "-R", "acme/tools", "mirror", "add", "--private", "--url", DST_URL, NULL }
+#define TO_DST "POST /api/v1/repos/acme/tools/push_mirrors\n"
+
+static const NamespaceCase mirror_owner_cases[] = {
+	{ "user", NULL, "dst", "{\"full_name\":\"dst/copy\"}", NULL, NULL,
+	  ADD_MIRROR, "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL }, { NULL }, 0 },
+	/* another name on each forge */
+	{ "one-of-several", NULL, "me, Dst", "{\"full_name\":\"dst/copy\"}",
+	  NULL, NULL, ADD_MIRROR, "POST /api/v1/user/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL }, { NULL }, 0 },
+	{ "organization", NULL, "me", "{\"full_name\":\"dst/copy\"}", NULL,
+	  NULL, ADD_MIRROR, "POST /api/v1/orgs/dst/repos\n"
+	  "PATCH /api/v1/repos/dst/copy\n" TO_DST, { NULL },
+	  { "note: 'dst' was taken as an organization. If it is your own "
+	    "account, add it to GITCTL_USER.\n", NULL }, 0 },
+	/* the token is another account's */
+	{ "not-that-user", NULL, "dst", "{\"full_name\":\"bot/copy\"}",
+	  NULL, NULL, ADD_MIRROR, "POST /api/v1/user/repos\n", { NULL },
+	  { "error: GITCTL_USER has dst, but the token for 127.0.0.1 is of "
+	    "another account", NULL }, 1 },
+	{ "gitlab-user", "gitlab", "dst",
+	  "{\"path_with_namespace\":\"dst/copy\"}",
+	  "{\"id\":7,\"full_path\":\"dst\"}", NULL,
+	  ADD_MIRROR, "GET /api/v1/namespaces/dst\nPOST /api/v1/projects\n"
+	  "PUT /api/v1/projects/dst/copy\n"
+	  "POST /api/v1/projects/acme/tools/remote_mirrors\n",
+	  { NULL }, { NULL }, 0 }
+};
+
 #define SRC_URL "https://git.fake.test/src/tools"
 
 /* with every step after the create: visibility, back and to */
@@ -1682,7 +1715,7 @@ static const NamespaceCase gitlab_create_cases[] = {
 static const NamespaceCase repo_migrate_cases[] = {
 	{ "owner", NULL, NULL, "{\"full_name\":\"acme/tools\"}", NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/tools\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n"
 	  "POST /api/v1/orgs/dst/repos\n"
@@ -1695,7 +1728,7 @@ static const NamespaceCase repo_migrate_cases[] = {
 	{ "source-owner", NULL, NULL, "{\"full_name\":\"src/tools\"}",
 	  NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), NULL },
-	  "POST /api/v1/orgs/src/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/src/tools\n"
 	  "POST /api/v1/repos/src/tools/push_mirrors\n"
 	  "POST /api/v1/orgs/dst/repos\n"
@@ -1706,14 +1739,14 @@ static const NamespaceCase repo_migrate_cases[] = {
 	  NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=me",
 	    "--private", "--mirror-back", NULL },
-	  "POST /api/v1/user/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/me/tools\n"
 	  "POST /api/v1/repos/me/tools/push_mirrors\n", { NULL },
 	  { NULL }, 0 },
 	{ "source-owner-is-user", NULL, "src",
 	  "{\"full_name\":\"src/tools\"}", NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--private", NULL },
-	  "POST /api/v1/user/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/src/tools\n", { NULL },
 	  { NULL }, 0 },
 	/* the forge may change the name */
@@ -1721,42 +1754,83 @@ static const NamespaceCase repo_migrate_cases[] = {
 	  NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=acme",
 	    "--name=my tools", "--private", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/my-tools\n", { NULL },
 	  { NULL }, 0 },
 	{ "response-other-owner", NULL, "acme",
 	  "{\"full_name\":\"me/tools\"}", NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
-	  "POST /api/v1/user/repos\n", { NULL },
+	  "POST /api/v1/repos/migrate\n", { NULL },
 	  { "WAS created, but as 'me/tools' and not under 'acme'. Not done: "
-	    "visibility, mirror back, push mirrors, clone and push", NULL },
+	    "visibility, mirror back, push mirrors\n", NULL },
 	  1 },
-	{ "response-no-owner", NULL, "me", "{\"id\":1}", NULL, NULL,
-	  { MIGRATE_ALL("forgejo"), "--owner=me", NULL },
-	  "POST /api/v1/user/repos\n", { NULL },
-	  { "repository 'tools' WAS created, but the response does not say "
-	    "under which owner. Not done: visibility, ", NULL }, 1 },
-	/* the request itself was addressed to acme */
+	/* the request always names the owner */
 	{ "response-no-owner-organization", NULL, NULL, "{\"id\":1}",
 	  NULL, NULL,
 	  { "repo", "migrate", SRC_URL, "--to=forgejo", "--owner=acme",
 	    "--private", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
 	  "PATCH /api/v1/repos/acme/tools\n", { NULL },
 	  { NULL }, 0 },
 	{ "create-refused", NULL, NULL, NULL, NULL, NULL,
 	  { MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
-	  "POST /api/v1/orgs/acme/repos\n", { NULL },
-	  { "error: ", "note: 'acme' was taken as an organization or group. "
-	    "For your own account set GITCTL_USER to it", NULL }, 1 },
+	  "POST /api/v1/repos/migrate\n", { NULL },
+	  { "error: ", "note: 'acme/tools' was not migrated. The owner must "
+	    "exist on git.fake.test", NULL }, 1 },
 	{ "mirror-back-refused", NULL, NULL,
 	  "{\"full_name\":\"acme/tools\"}", NULL, "/push_mirrors",
 	  { "--verbose", "repo", "migrate", SRC_URL, "--to=forgejo",
 	    "--owner=acme", "--mirror-back", NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "GET /api/v1/repos/src/tools\n"
+	  "POST /api/v1/repos/migrate\n"
+	  "PATCH /api/v1/repos/acme/tools\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n", { NULL },
 	  { "warning: push mirror setup failed for " SRC_URL
 	    ": {\"message\":\"refused by the test\"}", NULL }, 0 },
+	/* everything the options say is sent (VENTURE #950) */
+	{ "options", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\",\"private\":true}", NULL, NULL,
+	  { "--verbose", "repo", "migrate", SRC_URL, "--to=forgejo",
+	    "--owner=acme", "--private", "--mirror", "--service=gogs",
+	    "--include=issues, prs", "--token=lightsite-src", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "{\"clone_addr\":\"" SRC_URL ".git\",\"repo_name\":\"tools\","
+	    "\"repo_owner\":\"acme\",\"service\":\"gogs\","
+	    "\"auth_token\":\"lightsite-src\",\"private\":true,"
+	    "\"mirror\":true,\"lfs\":false,\"wiki\":false,"
+	    "\"issues\":true,\"pull_requests\":true,"
+	    "\"milestones\":false,\"labels\":false,\"releases\":false}",
+	    NULL },
+	  { "\"auth_token\":\"***\"", NULL }, 0 },
+	/* a public source gives a public copy */
+	{ "public-source", NULL, NULL,
+	  "{\"full_name\":\"acme/thing\",\"private\":false}", NULL, NULL,
+	  { "repo", "migrate", "https://git.fake.test/other/thing",
+	    "--to=forgejo", "--owner=acme", NULL },
+	  "GET /api/v1/repos/other/thing\n"
+	  "POST /api/v1/repos/migrate\n",
+	  { "\"private\":false,", NULL },
+	  { "note: migrated to acme/thing on git.fake.test\n", NULL }, 0 },
+	/* the destination has no ssh key */
+	{ "ssh-source", NULL, NULL,
+	  "{\"full_name\":\"acme/thing\",\"private\":true}", NULL, NULL,
+	  { "repo", "migrate", "git@fake-ssh-alias:other/thing.git",
+	    "--to=forgejo", "--owner=acme", "--private", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "{\"clone_addr\":\"https://git.fake.test/other/thing.git\",",
+	    NULL }, { NULL }, 0 },
+	{ "ssh-unknown-host", NULL, NULL, NULL, NULL, NULL,
+	  { "repo", "migrate", "git@else.fake.test:other/thing.git",
+	    "--to=forgejo", NULL }, "", { NULL },
+	  { "the destination cannot use ssh", NULL }, 1 },
+	{ "include-of-git", NULL, NULL, NULL, NULL, NULL,
+	  { "repo", "migrate", "https://else.fake.test/other/thing",
+	    "--to=forgejo", "--include=issues", NULL }, "", { NULL },
+	  { "--include issues needs to know what software", NULL }, 1 },
+	{ "options-to-gitlab", "gitlab", NULL, NULL, NULL, NULL,
+	  { "repo", "migrate", SRC_URL, "--to=gitlab", "--mirror", NULL },
+	  "", { NULL },
+	  { "error: --mirror needs a destination that copies", NULL }, 1 },
 	{ "gitlab-owner", "gitlab", NULL,
 	  "{\"path_with_namespace\":\"group/sub/tools\"}", GROUP_SUB, NULL,
 	  { "--verbose", "repo", "migrate", SRC_URL, "--to=gitlab",
@@ -1794,7 +1868,7 @@ static const NamespaceCase repo_migrate_cases[] = {
 	{ "dry-run", NULL, NULL, NULL, NULL, NULL,
 	  { "-n", MIGRATE_ALL("forgejo"), "--owner=acme", NULL },
 	  "", { NULL },
-	  { "/orgs/acme/repos\n", "/repos/acme/tools\n",
+	  { "/repos/migrate\n",
 	    "/repos/acme/tools/push_mirrors\n", NULL }, 0 }
 };
 
@@ -2053,11 +2127,11 @@ static const CredentialCase shared_token_cases[] = {
 	           "FORGEJO_TOKEN") },
 	{ "moved/url", WITH_URL(""), MOVED_ENV,
 	  MOVED_TO(GIT_REMOTE, MOVED_LIST,
-	           "https://second.fake.test/api/v1/users/acme/repos?per_page=30",
+	           "https://second.fake.test/api/v1/users/acme/repos?limit=30",
 	           "FORGEJO_TOKEN") },
 	{ "moved/url-no-api-url", TWO_HOSTS, MOVED_ENV,
 	  MOVED_TO(GIT_REMOTE, MOVED_LIST,
-	           "https://second.fake.test/api/v1/users/acme/repos?per_page=30",
+	           "https://second.fake.test/api/v1/users/acme/repos?limit=30",
 	           "FORGEJO_TOKEN") },
 	{ "moved/own-api-url",
 	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
@@ -2069,7 +2143,7 @@ static const CredentialCase shared_token_cases[] = {
 	  { "FORGEJO_TOKEN=" SHARED, "GITCTL_HOST_FORGEJO=new.fake.test",
 	    NULL },
 	  MOVED_TO(GIT_REMOTE, LIST_NEW,
-	           "https://new.fake.test/api/v1/users/acme/repos?per_page=30",
+	           "https://new.fake.test/api/v1/users/acme/repos?limit=30",
 	           "FORGEJO_TOKEN") },
 	/* the config's own token does not follow */
 	{ "moved/config-token", WITH_URL("    token: " SHARED "\n"),
@@ -2285,7 +2359,8 @@ static const CredentialCase own_token_cases[] = {
 	GIT_REMOTE, { "repo", "migrate", url, "--to=forgejo", \
 	"--owner=acme", "--mirror-back", NULL }
 #define MIGRATE_POSTS \
-	"POST /api/v1/orgs/acme/repos\n" \
+	"POST /api/v1/repos/migrate\n" \
+	"PATCH /api/v1/repos/acme/tools\n" \
 	"POST /api/v1/repos/acme/tools/push_mirrors\n"
 #define CREATE_WITH_MIRROR \
 	GIT_REMOTE, { "repo", "create", "acme/tools", \
@@ -2377,9 +2452,12 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "migrate-to-second-host", TWO_WITH("api_url: \"@API@\""),
 	  GITLAB_ENV, GIT_REMOTE, { "repo", "migrate",
 	  "https://git.fake.test/src/tools", "--to=forgejo", "--owner=acme",
+	  "--private",
 	  "--mirror-to=" TWO_URL, NULL },
-	  "POST /api/v1/orgs/acme/repos\n"
+	  "POST /api/v1/repos/migrate\n"
+	  "PATCH /api/v1/repos/acme/tools\n"
 	  "GET /api/v1/namespaces/dst\n"
+	  "PUT /api/v1/projects/dst/copy\n"
 	  "POST /api/v1/repos/acme/tools/push_mirrors\n",
 	  { NULL }, FALSE, { NULL }, 0 },
 	{ "migrate-to-missing-file",
@@ -2391,7 +2469,8 @@ static const CredentialCase mirror_token_cases[] = {
 	{ "migrate-destination-own-token", DEFAULT_ENTRY("token: " OWN),
 	  FORGEJO_ENV, GIT_REMOTE, { "repo", "migrate",
 	  "https://elsewhere.fake.test/src/tools", "--to=forgejo",
-	  "--owner=acme", NULL }, "POST /api/v1/orgs/acme/repos\n",
+	  "--owner=acme", NULL }, "POST /api/v1/repos/migrate\n"
+	  "PATCH /api/v1/repos/acme/tools\n",
 	  { "Authorization: token " OWN "\n", NULL }, FALSE, { NULL }, 0 },
 	{ "migrate-destination-missing-file",
 	  DEFAULT_ENTRY("token_file: \"@DIR@/missing\""), FORGEJO_ENV,
@@ -3249,28 +3328,28 @@ static const CredentialCase repo_list_token_cases[] = {
 };
 
 /* An owner is one path segment, whatever is in it. */
-#define OWNER_CASE(forge, name, arg, decoded, encoded) \
+#define OWNER_CASE(forge, limit, name, arg, decoded, encoded) \
 	{ forge "-" name, \
 	  "forges:\n  " forge ":\n    hosts: [git.fake.test]\n" \
 	  "    api_url: \"@API@\"\n", { NULL }, GIT_REMOTE, \
 	  { "repo", "list", arg, NULL }, \
 	  "GET /api/v1/users/" decoded "/repos\n", \
-	  { "/api/v1/users/" encoded "/repos?per_page=30", NULL }, FALSE, \
+	  { "/api/v1/users/" encoded "/repos?" limit "=30", NULL }, FALSE, \
 	  { NULL }, 0 }
-#define OWNER_CASES(forge) \
-	OWNER_CASE(forge, "query", "https://git.fake.test/a%3Fx=1", \
+#define OWNER_CASES(forge, limit) \
+	OWNER_CASE(forge, limit, "query", "https://git.fake.test/a%3Fx=1", \
 		"a?x=1", "a%3Fx%3D1"), \
-	OWNER_CASE(forge, "fragment", "https://git.fake.test/a%23b", \
+	OWNER_CASE(forge, limit, "fragment", "https://git.fake.test/a%23b", \
 		"a#b", "a%23b"), \
-	OWNER_CASE(forge, "slash", "https://git.fake.test/a%2Fb/tools", \
+	OWNER_CASE(forge, limit, "slash", "https://git.fake.test/a%2Fb/tools", \
 		"a/b", "a%2Fb"), \
-	OWNER_CASE(forge, "plain-query", "a?x=1", "a?x=1", "a%3Fx%3D1"), \
-	OWNER_CASE(forge, "plain-slash", "a/b", "a/b", "a%2Fb")
+	OWNER_CASE(forge, limit, "plain-query", "a?x=1", "a?x=1", "a%3Fx%3D1"), \
+	OWNER_CASE(forge, limit, "plain-slash", "a/b", "a/b", "a%2Fb")
 
 static const CredentialCase repo_list_owner_cases[] = {
-	OWNER_CASES("github"),
-	OWNER_CASES("forgejo"),
-	OWNER_CASES("gitea")
+	OWNER_CASES("github", "per_page"),
+	OWNER_CASES("forgejo", "limit"),
+	OWNER_CASES("gitea", "limit")
 };
 
 /* Refused with exit status 1 and no request; @err_part names why. */
@@ -5245,7 +5324,7 @@ static const VisCase vis_cases[] = {
 	  "--owner=me", "--private", "--mirror-to", VIS_URL,
 	  "--mirror-to=https://dest.fake.test/dst/two.git", NULL },
 	  P, P, EXISTS, FAILS, PUB,
-	  "POST /src/orgs/me/repos\nPATCH /src/repos/me/tools\n"
+	  "POST /src/repos/migrate\nPATCH /src/repos/me/tools\n"
 	  DEST_CREATE DEST_CHANGE DEST_GET TWO_ALL OWN_MIRROR,
 	  { NOT_CONFIRMED, "WAS created. Not done: push mirror to " VIS_URL
 	    "\n", NULL }, NULL, 1 },
@@ -5273,10 +5352,11 @@ static const VisCase vis_cases[] = {
 	  "--to=forgejo", "--owner=me", "--private", "--mirror-back",
 	  "--mirror-to", VIS_URL, NULL },
 	  P, PUB, EXISTS, P, P,
-	  "POST /src/orgs/me/repos\nPATCH /src/repos/me/tools\n" OWN_GET,
+	  "POST /src/repos/migrate\nPATCH /src/repos/me/tools\n" OWN_GET,
 	  { "error: repository 'me/tools' on git.fake.test WAS created, but "
 	    "is not confirmed private", "Not done: mirror back, push "
-	    "mirrors, clone and push\n", NULL }, "git push", 1 },
+	    "mirrors\n", "error: the code is there already", NULL },
+	  "note: migrated", 1 },
 
 	/* a forge that the config does not know */
 	{ "unknown-forge-private", 0, ADD("--private", "--url", ELSEWHERE),
@@ -5362,8 +5442,9 @@ static const VisCase vis_cases[] = {
 	{ "secret-source", 0, { "repo", "migrate",
 	  "https://bob:" TARGET_SECRET "@git.fake.test/src/tools",
 	  "--to=forgejo", "--owner=me", NULL },
-	  P, P, EXISTS, P, P, "POST /src/orgs/me/repos\n",
-	  { "git clone --bare https://git.fake.test/src/tools ", NULL },
+	  P, P, EXISTS, P, P, "GET /src/repos/src/tools\n"
+	  "POST /src/repos/migrate\nPATCH /src/repos/me/tools\n",
+	  { "note: migrated to me/tools on git.fake.test\n", NULL },
 	  NULL, 0 }
 };
 
@@ -5424,10 +5505,10 @@ two_handle(
 		g_autofree gchar *repo = NULL;
 		const gchar *start;
 
-		/* POST /orgs/me/repos {"name":"x",...} */
-		start = strstr(text, "\"name\":\"");
+		/* POST /orgs/me/repos {"name":"x",...}, or "repo_name" */
+		start = strstr(text, "name\":\"");
 		g_assert_nonnull(start);
-		start += strlen("\"name\":\"");
+		start += strlen("name\":\"");
 		repo = g_strndup(start, strcspn(start, "\""));
 		name = g_strconcat("me/", repo, NULL);
 		if (g_hash_table_contains(two->repos[i], name)) {
@@ -5627,8 +5708,8 @@ static const TwoCase two_cases[] = {
 	  NO_ADDRESS, 1 },
 	{ "no-address/migrate", PLAIN_HOST, { "repo", "migrate",
 	  "https://git.fake.test/src/y", "--to=forgejo", "--owner=me",
-	  "--mirror-to", X_URL, NULL }, FALSE,
-	  "POST /api/orgs/me/repos\n", "", NO_ADDRESS, 1 },
+	  "--public", "--mirror-to", X_URL, NULL }, FALSE,
+	  "POST /api/repos/migrate\n", "", NO_ADDRESS, 1 },
 	{ "no-address/next-url", PLAIN_HOST ON_B, TWO_ADD("--private",
 	  "--url", X_URL, "--url=http://127.0.0.1:@B@/me/x.git"), FALSE,
 	  X_MIRROR, ALL_OF("x"), NO_ADDRESS, 1 },
@@ -5908,6 +5989,17 @@ static const SecretCase secret_cases[] = {
 	  { NULL }, NULL, { "api", "GET", "/version", NULL }, { NULL },
 	  "error: ", NULL, NULL, 1 },
 
+	/* a CI secret's value has a common name (VENTURE #980) */
+	{ "ci-secret", NULL, { NULL }, NULL,
+	  { "api", "PUT", "/repos/lightsite/journeys/actions/secrets/KEY",
+	    "--body", "{\"data\":\"" HUSH "data\"}", NULL },
+	  { "{\"data\":\"" HUSH "data\"}", NULL }, "{\"data\":\"***\"}",
+	  NULL, NULL, 0 },
+	{ "ci-variable", NULL, { NULL }, NULL,
+	  { "api", "PUT", "/projects/1/variables/K", "--body",
+	    "{\"key\":\"K\",\"value\":\"" HUSH "value\"}", NULL },
+	  { HUSH "value", NULL }, "{\"key\":\"K\",\"value\":\"***\"}",
+	  NULL, NULL, 0 },
 	/* the request body */
 	{ "body-url", NULL, { NULL }, NULL,
 	  { "api", "POST", "/repos/lightsite/journeys/releases", "--body",
@@ -5965,7 +6057,7 @@ static const SecretCase secret_cases[] = {
 	  { "repo", "migrate", HUSH_URL("source"), "--to=forgejo",
 	    "--owner=acme", NULL },
 	  { "POST http://127.0.0.1", NULL },
-	  "git clone --bare https://git.fake.test/acme/copy.git ", NULL, NULL,
+	  "note: migrating https://git.fake.test/acme/copy.git -> ", NULL, NULL,
 	  0 },
 	{ "migrate-to", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools", "--to",
@@ -6148,7 +6240,7 @@ static const SecretCase secret_cases[] = {
 	{ "owner-query", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools",
 	    "--to=forgejo", "--owner=" HUSH_FULL("owner"), "--private",
-	    NULL }, { NULL }, "note: '" HUSH_SHOWN "' was taken as an ",
+	    NULL }, { NULL }, "nested groups like '" HUSH_SHOWN "'",
 	  NULL, NULL, 1 },
 	{ "owner-query-gitlab", SECRET_FORGE("gitlab"), { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools",
@@ -6158,8 +6250,8 @@ static const SecretCase secret_cases[] = {
 	{ "service", NULL, { NULL }, NULL,
 	  { "repo", "migrate", "https://git.fake.test/src/tools",
 	    "--to=forgejo", "--service=" HUSH_FULL("service"),
-	    "--owner=acme", NULL }, { NULL }, "service: " HUSH_SHOWN "\n",
-	  NULL, NULL, 0 },
+	    "--owner=acme", NULL }, { NULL }, "unknown --service '" HUSH_SHOWN "'",
+	  NULL, NULL, 1 },
 	{ "create-query", NULL, { NULL }, NULL,
 	  { "repo", "create", "acme/tools?token=" HUSH "arg", "--private",
 	    NULL }, { NULL }, "note: setting acme/tools visibility", NULL,
@@ -8316,6 +8408,284 @@ add_status_tests(void)
 	}
 }
 
+/* ── repo migrate --mass-migrate (VENTURE #950) ──────────────────────── */
+
+/* what the test server has: three pages of an owner's repositories */
+#define MASS_REPO(owner, name, is_private) \
+	"{\"name\":\"" name "\",\"owner\":{\"login\":\"" owner "\"}," \
+	"\"full_name\":\"" owner "/" name "\",\"private\":" is_private "}"
+
+typedef struct {
+	const gchar *name;
+	const gchar *pages[4];		/* the list, page by page; then "[]" */
+	const gchar *args[14];
+	const gchar *requests;		/* "METHOD path?query body-part" */
+	const gchar *err[4];
+	const gchar *never;		/* not in the log or stderr, or NULL */
+	gint status;
+	const gchar *user;		/* GITCTL_USER */
+	gboolean token;			/* FORGEJO_TOKEN is set */
+} MassCase;
+
+/*
+ * mass_handle:
+ *
+ * Lists the pages of the case and "migrates": the answer has the owner,
+ * name and visibility asked for.  A repository named "taken" exists.
+ */
+static void
+mass_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *raw_path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	Fixture *fx = (Fixture *)user_data;
+	const MassCase *c = (const MassCase *)fx->visibility;
+	SoupMessageBody *sent;
+	const gchar *method;
+	const gchar *page_text;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *body = NULL;
+	guint status;
+	guint page;
+	guint i;
+
+	method = soup_server_message_get_method(msg);
+	sent = soup_server_message_get_request_body(msg);
+	text = g_strndup(sent->data, sent->length);
+	g_string_append_printf(fx->log, "%s %s %s\n", method, raw_path, text);
+	status = SOUP_STATUS_OK;
+
+	if (g_strcmp0(method, "GET") == 0) {
+		page_text = query != NULL
+			? (const gchar *)g_hash_table_lookup(query, "page")
+			: NULL;
+		page = page_text != NULL
+			? (guint)g_ascii_strtoull(page_text, NULL, 10) : 1;
+		g_string_append_printf(fx->requests, "GET %s %u\n", raw_path,
+			page);
+		body = g_strdup("[]");
+		for (i = 0; i < 4 && c->pages[i] != NULL; i++) {
+			/* "*" is a server that knows no pages */
+			if (i + 1 == page || g_strcmp0(c->pages[1], "*") == 0) {
+				g_free(body);
+				body = g_strdup(c->pages[i]);
+				break;
+			}
+		}
+	} else if (g_str_has_suffix(raw_path, "/repos/migrate")) {
+		g_autoptr(JsonParser) parser = NULL;
+		JsonObject *obj;
+		const gchar *name;
+		gboolean is_private;
+
+		parser = json_parser_new();
+		g_assert_true(json_parser_load_from_data(parser, text, -1,
+			NULL));
+		obj = json_node_get_object(json_parser_get_root(parser));
+		name = json_object_get_string_member(obj, "repo_name");
+		is_private = json_object_get_boolean_member(obj, "private");
+		g_string_append_printf(fx->requests, "migrate %s %s/%s %s\n",
+			json_object_get_string_member(obj, "clone_addr"),
+			json_object_get_string_member(obj, "repo_owner"),
+			name, is_private ? "private" : "public");
+		if (g_strcmp0(name, "taken") == 0) {
+			status = SOUP_STATUS_CONFLICT;
+			body = g_strdup("{\"message\":\"exists\"}");
+		} else {
+			status = SOUP_STATUS_CREATED;
+			body = g_strdup_printf("{\"full_name\":\"%s/%s\","
+				"\"private\":%s}",
+				json_object_get_string_member(obj,
+					"repo_owner"), name,
+				is_private ? "true" : "false");
+		}
+	} else {
+		g_string_append_printf(fx->requests, "%s %s\n", method,
+			raw_path);
+		status = SOUP_STATUS_CREATED;
+		body = g_strdup("{}");
+	}
+
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+mass_setup(Fixture *fx, gconstpointer data)
+{
+	const MassCase *c = (const MassCase *)data;
+	static const gchar *env[] = { "FORGEJO_TOKEN=" SHARED, NULL };
+	g_autoptr(GSList) uris = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *path = NULL;
+	guint port;
+
+	fixture_setup(fx, NULL);
+	fx->visibility = c;
+	soup_server_add_handler(fx->server, NULL, mass_handle, fx, NULL);
+	uris = soup_server_get_uris(fx->server);
+	port = (guint)g_uri_get_port((GUri *)uris->data);
+	g_slist_free_full((GSList *)g_steal_pointer(&uris),
+		(GDestroyNotify)g_uri_unref);
+	yaml = g_strdup_printf(
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts: [git.fake.test]\n"
+		"    api_url: http://127.0.0.1:%u/fj\n"
+		"  gitlab:\n"
+		"    hosts: [lab.fake.test]\n"
+		"    api_url: http://127.0.0.1:%u/gl\n", port, port);
+	path = g_build_filename(fx->tmpdir, "xdg", "gitctl", "config.yaml",
+		NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+	if (c->token)
+		fx->env = env;
+}
+
+static void
+test_mass_case(Fixture *fx, gconstpointer data)
+{
+	const MassCase *c = (const MassCase *)data;
+	guint i;
+
+	if (c->user != NULL)
+		g_setenv("GITCTL_USER", c->user, TRUE);
+	run_gitctl_without_token(fx, c->args);
+	g_unsetenv("GITCTL_USER");
+
+	for (i = 0; i < G_N_ELEMENTS(c->err) && c->err[i] != NULL; i++) {
+		if (strstr(fx->err, c->err[i]) == NULL)
+			g_error("not in stderr: %s\n%s", c->err[i], fx->err);
+	}
+	g_assert_cmpstr(fx->requests->str, ==, c->requests);
+	g_assert_cmpint(fx->status, ==, c->status);
+	g_assert_null(strstr(fx->err, SHARED));
+	if (c->never != NULL) {
+		g_assert_null(strstr(fx->err, c->never));
+		g_assert_null(strstr(fx->log->str, c->never));
+	}
+}
+
+#define MASS(url, ...) { "repo", "migrate", url, "--to=forgejo", \
+	"--mass-migrate", __VA_ARGS__ }
+#define MASS_ACME "https://git.fake.test/acme"
+#define USER_LIST(page) "GET /fj/users/acme/repos " page "\n"
+#define COPY(name, vis) \
+	"migrate " MASS_ACME "/" name ".git new/" name " " vis "\n"
+
+static const MassCase mass_cases[] = {
+	/* every page; what is not known to be public becomes private */
+	{ "pages", { "[" MASS_REPO("acme", "one", "false") ","
+	  MASS_REPO("acme", "two", "true") "]",
+	  "[{\"name\":\"three\",\"owner\":{\"login\":\"acme\"}}]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") USER_LIST("3")
+	  COPY("one", "public") COPY("two", "private")
+	  COPY("three", "private"),
+	  { "note: migrated 3 of 3 repositories", NULL }, "auth_token", 0,
+	  NULL, FALSE },
+	{ "private", { "[" MASS_REPO("acme", "one", "false") "]", NULL },
+	  MASS(MASS_ACME "/", "--owner=new", "--private", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "private"), { NULL },
+	  NULL, 0, NULL, FALSE },
+	/* one that fails does not stop the others */
+	{ "one-fails", { "[" MASS_REPO("acme", "taken", "false") ","
+	  MASS_REPO("acme", "two", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("taken", "public")
+	  COPY("two", "public"),
+	  { "note: 'new/taken' was not migrated", "note: migrated 1 of 2 "
+	    "repositories", NULL }, NULL, 1, NULL, FALSE },
+	/* a server that sends the same page again and again */
+	{ "no-pages", { "[" MASS_REPO("acme", "one", "false") "]", "*" },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "public"),
+	  { "note: migrated 1 of 1", NULL }, NULL, 0, NULL, FALSE },
+	/* the token's own account has private ones, and those of others */
+	{ "own", { "[" MASS_REPO("acme", "one", "true") ","
+	  MASS_REPO("other", "foreign", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  "GET /fj/user/repos 1\nGET /fj/user/repos 2\n"
+	  COPY("one", "private"),
+	  { "gets the token for git.fake.test, to read the source", NULL },
+	  "foreign", 0, "acme", TRUE },
+	/* GITCTL_USER is another account there */
+	{ "own-is-not", { "[" MASS_REPO("other", "one", "true") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  "GET /fj/user/repos 1\nGET /fj/user/repos 2\n"
+	  USER_LIST("1") USER_LIST("2"),
+	  { "note: no repositories of acme found", NULL }, NULL, 0, "acme",
+	  TRUE },
+	{ "gitlab-group", { "[{\"path\":\"tool\",\"name\":\"A Tool\","
+	  "\"namespace\":{\"full_path\":\"a/b\"},"
+	  "\"visibility\":\"internal\"}]", NULL },
+	  MASS("https://lab.fake.test/a/b", "--owner=new",
+	  "--include=all", NULL),
+	  "GET /gl/groups/a%2Fb/projects 1\nGET /gl/groups/a%2Fb/projects 2\n"
+	  "migrate https://lab.fake.test/a/b/tool.git new/tool private\n",
+	  { NULL }, NULL, 0, NULL, FALSE },
+	{ "mirrors", { "[" MASS_REPO("acme", "one", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", "--mirror-back", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "public")
+	  "POST /fj/repos/new/one/push_mirrors\n", { NULL }, NULL, 0, NULL,
+	  FALSE },
+	{ "dry-run", { NULL }, { "-n", "repo", "migrate", MASS_ACME,
+	  "--to=forgejo", "--mass-migrate", "--owner=new", NULL }, "",
+	  { "would migrate each repository of acme", NULL }, NULL, 0, NULL,
+	  FALSE },
+
+	/* nothing is migrated from a list that cannot be trusted */
+	{ "bad-name", { "[" MASS_REPO("acme", "one", "false") ","
+	  MASS_REPO("acme", "../x", "false") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL), USER_LIST("1"),
+	  { "without a usable owner and name", NULL }, NULL, 1, NULL, FALSE },
+	{ "no-list", { "{\"message\":\"no\"}", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL), USER_LIST("1"),
+	  { "is not a list of repositories", NULL }, NULL, 1, NULL, FALSE },
+
+	/* refused before any request */
+	{ "repo-url", { NULL }, MASS(MASS_ACME "/one", "--owner=new", NULL),
+	  "", { "expects the URL of a user or organization", NULL }, NULL, 1,
+	  NULL, FALSE },
+	{ "nested-owner", { NULL }, MASS("https://lab.fake.test/a/b", NULL),
+	  "", { "has no nested groups like 'a/b'", NULL }, NULL, 1, NULL,
+	  FALSE },
+	{ "user-info", { NULL }, MASS("https://bob:pw-x@git.fake.test/acme",
+	  NULL), "", { "give a token with --token", NULL }, "pw-x", 1, NULL,
+	  FALSE },
+	{ "name", { NULL }, MASS(MASS_ACME, "--name=x", NULL), "",
+	  { "--name is for one repository", NULL }, NULL, 1, NULL, FALSE },
+	{ "to-gitlab", { NULL }, { "repo", "migrate", MASS_ACME,
+	  "--to=gitlab", "--mass-migrate", NULL }, "",
+	  { "error: --mass-migrate needs a destination that copies", NULL },
+	  NULL, 1, NULL, FALSE },
+	{ "include-unknown", { NULL }, MASS(MASS_ACME, "--include=lfs,stars",
+	  NULL), "", { "unknown --include item 'stars'", NULL }, NULL, 1,
+	  NULL, FALSE },
+	{ "both-directions", { NULL }, MASS(MASS_ACME, "--mirror",
+	  "--mirror-back", NULL), "", { "both directions", NULL }, NULL, 1,
+	  NULL, FALSE }
+};
+
+static void
+add_mass_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(mass_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/mass-migrate/", mass_cases[i].name,
+			NULL);
+		g_test_add(path, Fixture, &mass_cases[i], mass_setup,
+			test_mass_case, fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -8386,6 +8756,9 @@ main(
 	add_repo_target_tests();
 	add_namespace_tests("/cli/gitlab-create/", gitlab_create_cases,
 		G_N_ELEMENTS(gitlab_create_cases));
+	add_namespace_tests("/cli/mirror-owner/", mirror_owner_cases,
+		G_N_ELEMENTS(mirror_owner_cases));
+	add_mass_tests();
 	add_namespace_tests("/cli/repo-migrate/", repo_migrate_cases,
 		G_N_ELEMENTS(repo_migrate_cases));
 	add_repo_list_tests();

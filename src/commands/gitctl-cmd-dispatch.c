@@ -344,7 +344,7 @@ api_uri_of_host(
 }
 
 /*
- * check_url_port:
+ * gctl_cmd_check_url_port:
  * @app: the #GctlApp instance
  * @forge_type: the forge of @host
  * @url: a URL gctl_cmd_parse_mirror_url() took
@@ -358,8 +358,8 @@ api_uri_of_host(
  * Returns: (transfer full) (nullable): what is wrong with the port, or
  *     %NULL
  */
-static gchar *
-check_url_port(
+gchar *
+gctl_cmd_check_url_port(
 	GctlApp       *app,
 	GctlForgeType  forge_type,
 	const gchar   *url,
@@ -389,7 +389,7 @@ check_url_port(
 }
 
 /*
- * check_password_url:
+ * gctl_cmd_check_password_url:
  * @app: the #GctlApp instance
  * @forge_type: the forge of @host
  * @url: the URL of a push mirror that gctl_cmd_parse_mirror_url() took
@@ -407,8 +407,8 @@ check_url_port(
  * Returns: (transfer full) (nullable): why the token is not for @url, or
  *     %NULL if it is
  */
-static gchar *
-check_password_url(
+gchar *
+gctl_cmd_check_password_url(
 	GctlApp       *app,
 	GctlForgeType  forge_type,
 	const gchar   *url,
@@ -441,7 +441,7 @@ check_password_url(
 			return g_strdup("the URL is http, which sends a "
 				"password in clear text, and the config has "
 				"no http API address on that host");
-		/* check_url_port() has nothing to say about port 80 */
+		/* gctl_cmd_check_url_port() has nothing to say about port 80 */
 		if ((g_uri_get_port(uri) < 0 ||
 		     g_uri_get_port(uri) == default_port(uri)) &&
 		    uri_port(api) != default_port(uri))
@@ -457,7 +457,7 @@ check_password_url(
 			"another server's", g_uri_get_port(uri));
 	}
 
-	return check_url_port(app, forge_type, url, host);
+	return gctl_cmd_check_url_port(app, forge_type, url, host);
 }
 
 /* ── Repository visibility ───────────────────────────────────────────── */
@@ -568,15 +568,23 @@ parse_visibility(
 	GctlForgeType  forge_type
 ){
 	g_autoptr(JsonParser) parser = NULL;
+
+	parser = json_parser_new();
+	return gctl_cmd_visibility_of_repo(
+		load_object(parser, response), forge_type);
+}
+
+GctlRepoVisibility
+gctl_cmd_visibility_of_repo(
+	JsonObject    *obj,
+	GctlForgeType  forge_type
+){
 	JsonNode *node;
-	JsonObject *obj;
 	const gchar *text;
 	gboolean is_private;
 	gboolean is_internal;
 	gboolean has_private;
 
-	parser = json_parser_new();
-	obj = load_object(parser, response);
 	if (obj == NULL)
 		return GCTL_REPO_VISIBILITY_UNKNOWN;
 	has_private = json_bool(obj, "private", &is_private);
@@ -772,6 +780,32 @@ gctl_cmd_ensure_repo_visibility(
 }
 
 gboolean
+gctl_cmd_owner_is_org(const gchar *owner)
+{
+	g_auto(GStrv) own = NULL;
+	guint i;
+
+	if (owner == NULL)
+		return FALSE;
+	own = g_strsplit_set(gctl_cmd_own_accounts(), ", ", -1);
+	for (i = 0; own[i] != NULL; i++) {
+		if (own[i][0] != '\0' &&
+		    g_ascii_strcasecmp(own[i], owner) == 0)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+const gchar *
+gctl_cmd_own_accounts(void)
+{
+	const gchar *names;
+
+	names = g_getenv("GITCTL_USER");
+	return names != NULL ? names : "";
+}
+
+gboolean
 gctl_cmd_prepare_mirror_destination(
 	GctlApp            *app,
 	GctlForge          *forge,
@@ -792,6 +826,7 @@ gctl_cmd_prepare_mirror_destination(
 	GctlHttpAnswer answer;
 	const gchar *forge_name;
 	gboolean want_private;
+	gboolean names_owner;
 
 	forge_type = gctl_forge_get_forge_type(forge);
 	forge_name = gctl_forge_type_to_string(forge_type);
@@ -805,7 +840,8 @@ gctl_cmd_prepare_mirror_destination(
 			"default_host",
 			forge_name);
 	else
-		no_address = check_url_port(app, forge_type, url, host);
+		no_address = gctl_cmd_check_url_port(
+			app, forge_type, url, host);
 	if (no_address != NULL) {
 		g_printerr("error: cannot ask for %s/%s on %s: %s. No mirror "
 		           "to it was added. Set api_url on the entry of '%s' "
@@ -821,7 +857,15 @@ gctl_cmd_prepare_mirror_destination(
 	params = g_hash_table_new_full(
 		g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("name"), g_strdup(repo));
-	g_hash_table_insert(params, g_strdup("owner"), g_strdup(owner));
+	/*
+	 * On your own account a request that names the owner is refused.
+	 * GitLab looks the owner up, whatever it is (VENTURE #969).
+	 */
+	names_owner = forge_type == GCTL_FORGE_TYPE_GITLAB ||
+		gctl_cmd_owner_is_org(owner);
+	if (names_owner)
+		g_hash_table_insert(params, g_strdup("owner"),
+			g_strdup(owner));
 	if (want_private)
 		g_hash_table_insert(params, g_strdup("private"),
 			g_strdup("true"));
@@ -841,6 +885,23 @@ gctl_cmd_prepare_mirror_destination(
 		g_printerr("warning: repo creation on %s failed: %s; "
 		           "%s/%s on %s may already exist, continuing\n",
 		           forge_name, create_failure, owner, repo, host);
+	if (create_failure != NULL && names_owner &&
+	    forge_type != GCTL_FORGE_TYPE_GITLAB && result != NULL &&
+	    answer.status == 404)
+		g_printerr("note: '%s' was taken as an organization. If it is "
+		           "your own account, add it to GITCTL_USER.\n", owner);
+
+	/* the token may be of another account than GITCTL_USER says */
+	if (!names_owner && create_failure == NULL &&
+	    !gctl_app_get_dry_run(app) &&
+	    names_other_repo(
+	        gctl_command_result_get_stdout(result), context)) {
+		g_printerr("error: GITCTL_USER has %s, but the token for %s is "
+		           "of another account: the repository WAS created "
+		           "there and not as %s/%s. No mirror to it was "
+		           "added.\n", owner, host, owner, repo);
+		return FALSE;
+	}
 
 	if (visibility == GCTL_DEST_VISIBILITY_ANY)
 		return TRUE;
@@ -1066,7 +1127,7 @@ gctl_cmd_check_mirror_password(
 		return TRUE;
 
 	/* nobody asks for the token of a URL that gets none */
-	problem = check_password_url(app, forge_type, url, host);
+	problem = gctl_cmd_check_password_url(app, forge_type, url, host);
 	if (problem != NULL)
 		return TRUE;
 
@@ -1095,7 +1156,7 @@ gctl_cmd_choose_mirror_password(
 	if (token == NULL && env_name == NULL && error == NULL)
 		return TRUE;
 
-	problem = check_password_url(app, forge_type, url, host);
+	problem = gctl_cmd_check_password_url(app, forge_type, url, host);
 	if (problem != NULL) {
 		g_printerr("note: using no token for the mirror to %s: %s. "
 		           "To send one all the same, %s.\n",

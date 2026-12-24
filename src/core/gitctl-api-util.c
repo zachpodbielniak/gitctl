@@ -421,13 +421,16 @@ redact_string(const gchar *text)
 /*
  * redact_node:
  * @node: a JSON node, changed in place
+ * @hide_values: whether "data" and "value" are secrets here
  *
  * Replaces the value of every secret member below @node with "***", and
  * every other string by redact_string() of it.
  */
 static void
-redact_node(JsonNode *node)
-{
+redact_node(
+	JsonNode *node,
+	gboolean  hide_values
+){
 	if (JSON_NODE_HOLDS_OBJECT(node)) {
 		JsonObject *obj;
 		JsonObjectIter iter;
@@ -442,11 +445,14 @@ redact_node(JsonNode *node)
 		 */
 		json_object_iter_init(&iter, obj);
 		while (json_object_iter_next(&iter, &member, &child)) {
-			if (gctl_name_is_secret(member) &&
+			if ((gctl_name_is_secret(member) ||
+			     (hide_values &&
+			      (g_ascii_strcasecmp(member, "data") == 0 ||
+			       g_str_has_suffix(member, "value")))) &&
 			    !JSON_NODE_HOLDS_NULL(child))
 				json_node_init_string(child, "***");
 			else
-				redact_node(child);
+				redact_node(child, hide_values);
 		}
 	} else if (JSON_NODE_HOLDS_ARRAY(node)) {
 		JsonArray *arr;
@@ -454,7 +460,8 @@ redact_node(JsonNode *node)
 
 		arr = json_node_get_array(node);
 		for (i = 0; i < json_array_get_length(arr); i++)
-			redact_node(json_array_get_element(arr, i));
+			redact_node(json_array_get_element(arr, i),
+				hide_values);
 	} else if (JSON_NODE_HOLDS_VALUE(node) &&
 	           json_node_get_value_type(node) == G_TYPE_STRING) {
 		g_autofree gchar *shown = NULL;
@@ -463,6 +470,44 @@ redact_node(JsonNode *node)
 		if (g_strcmp0(shown, json_node_get_string(node)) != 0)
 			json_node_set_string(node, shown);
 	}
+}
+
+/*
+ * redact_json:
+ * @json: (nullable): a request body
+ * @hide_values: whether "data" and "value" are secrets here
+ *
+ * Returns: (transfer full) (nullable): the text to print
+ */
+static gchar *
+redact_json(
+	const gchar *json,
+	gboolean     hide_values
+){
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	JsonNode *root;
+
+	if (json == NULL)
+		return NULL;
+
+	parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, json, -1, NULL)) {
+		if (hide_values || gctl_name_is_secret(json))
+			return g_strdup("(not JSON, and it may hold a secret: "
+			                "not shown)");
+		return gctl_text_for_message(json, TRUE);
+	}
+
+	/* %NULL for a body with no value in it */
+	root = json_parser_get_root(parser);
+	if (root == NULL)
+		return g_strdup(json);
+	redact_node(root, hide_values);
+
+	gen = json_generator_new();
+	json_generator_set_root(gen, root);
+	return json_generator_to_data(gen, NULL);
 }
 
 /**
@@ -485,30 +530,32 @@ redact_node(JsonNode *node)
 gchar *
 gctl_api_json_redact(const gchar *json)
 {
-	g_autoptr(JsonParser) parser = NULL;
-	g_autoptr(JsonGenerator) gen = NULL;
-	JsonNode *root;
+	return redact_json(json, FALSE);
+}
 
-	if (json == NULL)
-		return NULL;
+/**
+ * gctl_api_json_redact_for_url:
+ * @json: (nullable): a request body
+ * @url: the address it is for
+ *
+ * Like gctl_api_json_redact().  In a request for the secrets or the
+ * variables of a CI, "data" and "value" hold the secret.  The names are
+ * too common to hide them everywhere.
+ *
+ * Returns: (transfer full) (nullable): the text to print
+ */
+gchar *
+gctl_api_json_redact_for_url(
+	const gchar *json,
+	const gchar *url
+){
+	g_autofree gchar *decoded = NULL;
+	g_autofree gchar *lower = NULL;
 
-	parser = json_parser_new();
-	if (!json_parser_load_from_data(parser, json, -1, NULL)) {
-		if (gctl_name_is_secret(json))
-			return g_strdup("(not JSON, and it may hold a secret: "
-			                "not shown)");
-		return gctl_text_for_message(json, TRUE);
-	}
-
-	/* %NULL for a body with no value in it */
-	root = json_parser_get_root(parser);
-	if (root == NULL)
-		return g_strdup(json);
-	redact_node(root);
-
-	gen = json_generator_new();
-	json_generator_set_root(gen, root);
-	return json_generator_to_data(gen, NULL);
+	decoded = g_uri_unescape_string(url, NULL);
+	lower = g_ascii_strdown(decoded != NULL ? decoded : url, -1);
+	return redact_json(json, strstr(lower, "/secrets") != NULL ||
+	                         strstr(lower, "/variables") != NULL);
 }
 
 /**
@@ -707,6 +754,87 @@ gctl_api_gitea_repo_edit_json(
 			forge_name);
 
 	return body;
+}
+
+/**
+ * gctl_api_gitea_migrate_json:
+ * @params: `clone_addr`, `name`, `owner`, `service`, and as wanted
+ *     `private` and `mirror` ("true"), `include` ("all" or a
+ *     comma-separated list), `source_token`, `source_user` and
+ *     `source_password`
+ *
+ * Builds the body of POST /repos/migrate, which is the same on Forgejo
+ * and Gitea.  Git data alone is copied unless `include` names more.  A
+ * name in it that is not known is left out; the caller has checked them.
+ *
+ * Returns: (transfer full): the body
+ */
+gchar *
+gctl_api_gitea_migrate_json(GHashTable *params)
+{
+	/* our param or item name, then the API's */
+	static const gchar * const texts[][2] = {
+		{ "clone_addr",      "clone_addr" },
+		{ "name",            "repo_name" },
+		{ "owner",           "repo_owner" },
+		{ "service",         "service" },
+		{ "source_token",    "auth_token" },
+		{ "source_user",     "auth_username" },
+		{ "source_password", "auth_password" }
+	};
+	static const gchar * const items[][2] = {
+		{ "lfs",        "lfs" },
+		{ "wiki",       "wiki" },
+		{ "issues",     "issues" },
+		{ "prs",        "pull_requests" },
+		{ "milestones", "milestones" },
+		{ "labels",     "labels" },
+		{ "releases",   "releases" }
+	};
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_auto(GStrv) wanted = NULL;
+	const gchar *include;
+	guint i;
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	for (i = 0; i < G_N_ELEMENTS(texts); i++) {
+		const gchar *value;
+
+		value = gctl_api_param(params, texts[i][0]);
+		if (value == NULL)
+			continue;
+		json_builder_set_member_name(builder, texts[i][1]);
+		json_builder_add_string_value(builder, value);
+	}
+
+	/* said also if it is false: the forge's default may be another */
+	json_builder_set_member_name(builder, "private");
+	json_builder_add_boolean_value(builder, g_strcmp0(
+		gctl_api_param(params, "private"), "true") == 0);
+	json_builder_set_member_name(builder, "mirror");
+	json_builder_add_boolean_value(builder, g_strcmp0(
+		gctl_api_param(params, "mirror"), "true") == 0);
+
+	include = gctl_api_param(params, "include");
+	wanted = g_strsplit(include != NULL ? include : "", ",", -1);
+	for (i = 0; wanted[i] != NULL; i++)
+		g_strstrip(wanted[i]);
+	for (i = 0; i < G_N_ELEMENTS(items); i++) {
+		json_builder_set_member_name(builder, items[i][1]);
+		json_builder_add_boolean_value(builder,
+			g_strv_contains((const gchar * const *)wanted, "all") ||
+			g_strv_contains((const gchar * const *)wanted,
+				items[i][0]));
+	}
+	json_builder_end_object(builder);
+
+	root = json_builder_get_root(builder);
+	gen = json_generator_new();
+	json_generator_set_root(gen, root);
+	return json_generator_to_data(gen, NULL);
 }
 
 /**
