@@ -6414,6 +6414,1163 @@ add_big_tests(void)
 	}
 }
 
+/* ── a second config file on top of the first (VENTURE #954) ─────────────── */
+
+/* How gitctl is told about the second file. */
+typedef enum {
+	OVERLAY_OPTION,		/* gitctl --config FILE ... */
+	OVERLAY_ENV,		/* GITCTL_CONFIG=FILE */
+	OVERLAY_LATE,		/* gitctl NOUN VERB --config FILE */
+	N_OVERLAY_WAYS
+} OverlayWay;
+
+static const gchar * const overlay_ways[N_OVERLAY_WAYS] = {
+	"option", "env", "late"
+};
+
+/*
+ * Two servers, A and B, and two config files.  In the files @A@ and @B@
+ * are the API addresses, and @DIR@ has the files "first" and "second"
+ * with the tokens tok-first and tok-second.  What a server was sent is
+ * one "[Authorization header]" for each request, "[-]" without one.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *host;		/* of origin */
+	const gchar *first;		/* the default config file */
+	const gchar *second;		/* or NULL for one that is missing */
+	const gchar *a;
+	const gchar *b;
+	const gchar *err[4];
+	gint status;
+	const gchar *alias;		/* run this for "repo get", or NULL */
+} OverlayCase;
+
+typedef struct {
+	const OverlayCase *c;
+	OverlayWay way;
+} OverlayRun;
+
+typedef struct {
+	Fixture fx;
+	SoupServer *server;		/* B */
+	GString *seen[2];
+	gchar *second_path;
+} OverlayFixture;
+
+static void
+overlay_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	static const gchar body[] =
+		"{\"id\":9,\"name\":\"fake\",\"private\":false}";
+	OverlayFixture *ov = user_data;
+	const gchar *auth;
+
+	auth = soup_message_headers_get_one(
+		soup_server_message_get_request_headers(msg),
+		"Authorization");
+	g_string_append_printf(ov->seen[server == ov->server ? 1 : 0],
+		"[%s]", auth != NULL ? auth : "-");
+	soup_server_message_set_status(msg, SOUP_STATUS_OK, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_STATIC, body, strlen(body));
+}
+
+/* @text with the addresses and the directory in it. */
+static GString *
+overlay_text(OverlayFixture *ov, const gchar *text)
+{
+	GString *out;
+	SoupServer *servers[2];
+	guint i;
+
+	out = g_string_new(text);
+	servers[0] = ov->fx.server;
+	servers[1] = ov->server;
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *address = NULL;
+		GSList *uris;
+
+		uris = soup_server_get_uris(servers[i]);
+		address = g_strdup_printf("\"http://127.0.0.1:%d/api/v1\"",
+			g_uri_get_port((GUri *)uris->data));
+		g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+		g_string_replace(out, i == 0 ? "@A@" : "@B@", address, 0);
+	}
+	g_string_replace(out, "@DIR@", ov->fx.tmpdir, 0);
+	return out;
+}
+
+/* Writes @text to @path, with the addresses and the directory in it. */
+static void
+overlay_write(OverlayFixture *ov, const gchar *path, const gchar *text)
+{
+	g_autoptr(GString) out = NULL;
+
+	out = overlay_text(ov, text);
+	g_assert_true(g_file_set_contents(path, out->str, -1, NULL));
+}
+
+static void
+overlay_setup(OverlayFixture *ov, gconstpointer data)
+{
+	const OverlayCase *c = ((const OverlayRun *)data)->c;
+	static const gchar * const tokens[] = { "first", "second" };
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *url = NULL;
+	guint i;
+
+	fixture_setup(&ov->fx, NULL);
+	soup_server_remove_handler(ov->fx.server, NULL);
+	ov->server = soup_server_new(NULL, NULL);
+	g_assert_true(soup_server_listen_local(ov->server, 0,
+		SOUP_SERVER_LISTEN_IPV4_ONLY, &err));
+	g_assert_no_error(err);
+	soup_server_add_handler(ov->fx.server, NULL, overlay_handle, ov, NULL);
+	soup_server_add_handler(ov->server, NULL, overlay_handle, ov, NULL);
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *file = NULL;
+		g_autofree gchar *text = NULL;
+
+		ov->seen[i] = g_string_new(NULL);
+		file = g_build_filename(ov->fx.tmpdir, tokens[i], NULL);
+		text = g_strdup_printf("tok-%s\n", tokens[i]);
+		g_assert_true(g_file_set_contents(file, text, -1, NULL));
+	}
+
+	home = g_build_filename(ov->fx.tmpdir, "home", NULL);
+	g_assert_cmpint(g_mkdir(home, 0700), ==, 0);
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	if (c->first != NULL)
+		overlay_write(ov, path, c->first);
+	else
+		g_assert_cmpint(g_unlink(path), ==, 0);
+	ov->second_path = g_build_filename(ov->fx.tmpdir, "second.yaml", NULL);
+	if (c->second != NULL)
+		overlay_write(ov, ov->second_path, c->second);
+
+	url = g_strdup_printf("https://%s/o/r.git", c->host);
+	run_git(ov->fx.git_dir, "remote", "set-url", "origin", url);
+}
+
+static void
+overlay_teardown(OverlayFixture *ov, gconstpointer data)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++)
+		g_string_free(ov->seen[i], TRUE);
+	g_free(ov->second_path);
+	g_clear_object(&ov->server);
+	fixture_teardown(&ov->fx, NULL);
+}
+
+/*
+ * Runs "repo get", or @alias, in the checkout.  @way is ignored without
+ * a @second.
+ */
+static void
+overlay_run(
+	OverlayFixture *ov,
+	OverlayWay      way,
+	const gchar    *second,
+	const gchar    *alias
+){
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *config = NULL;
+	const gchar *env[3] = { NULL };
+	const gchar *args[8] = { NULL };
+	guint n;
+
+	home = g_strdup_printf("HOME=%s/home", ov->fx.tmpdir);
+	env[0] = home;
+	n = 0;
+	if (second != NULL && way == OVERLAY_ENV) {
+		config = g_strconcat("GITCTL_CONFIG=", second, NULL);
+		env[1] = config;
+	}
+	if (second != NULL && way == OVERLAY_OPTION) {
+		args[n++] = "--config";
+		args[n++] = second;
+	}
+	if (alias != NULL) {
+		args[n++] = alias;
+	} else {
+		args[n++] = "repo";
+		args[n++] = "get";
+	}
+	if (second != NULL && way == OVERLAY_LATE) {
+		args[n++] = "--config";
+		args[n++] = second;
+	}
+
+	ov->fx.env = env;
+	run_gitctl_without_token(&ov->fx, args);
+	ov->fx.env = NULL;
+	g_assert_null(strstr(ov->fx.out, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "CRITICAL"));
+}
+
+static void
+test_overlay(OverlayFixture *ov, gconstpointer data)
+{
+	const OverlayRun *run = data;
+	const OverlayCase *c = run->c;
+	guint i;
+
+	overlay_run(ov, run->way, ov->second_path, c->alias);
+	g_assert_cmpstr(ov->seen[1]->str, ==, c->b);
+	g_assert_cmpstr(ov->seen[0]->str, ==, c->a);
+	for (i = 0; c->err[i] != NULL; i++)
+		vis_assert_err(&ov->fx, c->err[i]);
+	if (c->err[0] == NULL)
+		g_assert_cmpstr(ov->fx.err, ==, "");
+	g_assert_cmpint(ov->fx.status, ==, c->status);
+}
+
+#define FORGEJO(keys) "forges: { forgejo: { " keys " } }\n"
+#define AT_A(keys) \
+	FORGEJO("hosts: [a.example], api_url: @A@" keys)
+/* codeberg.org is a Forgejo host in any config that lists no hosts */
+#define OWN_ENTRY(keys) \
+	FORGEJO("hosts: [{ host: codeberg.org, " keys " }]")
+#define FIRST_FILE "token_file: \"@DIR@/first\""
+#define TWICE(one, two) \
+	"forges:\n  forgejo: { " one " }\n  Forgejo: { " two " }\n"
+#define TWICE_ERR \
+	{ ": failed to load config '", \
+	  "'forges.forgejo' and 'forges.Forgejo'", NULL }
+#define TO_EVIL FORGEJO("api_url: @B@, hosts: [evil.example]")
+#define DROPPED(forges) \
+	"note: the hosts and tokens that earlier configuration files have " \
+	"for " forges " are not used, because this file names the server " \
+	"and has no token for it: "
+#define DROPPED_NOTE { DROPPED("'forges.forgejo'"), "/second.yaml\n", NULL }
+
+static const OverlayCase overlay_cases[] = {
+	/* another server: nothing of the first file goes there */
+	{ "server/token", "evil.example",
+	  FORGEJO("token: tok-first, hosts: [a.example]"), TO_EVIL,
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "server/token-file", "evil.example",
+	  FORGEJO(FIRST_FILE ", hosts: [a.example]"), TO_EVIL,
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "server/entry-token", "codeberg.org",
+	  OWN_ENTRY("token: tok-first"),
+	  FORGEJO("api_url: @B@, default_host: codeberg.org"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "server/own-new-token", "evil.example",
+	  FORGEJO("token: tok-first, hosts: [a.example]"),
+	  FORGEJO("api_url: @B@, hosts: [evil.example], token: tok-second"),
+	  "", "[token tok-second]", { NULL }, 0, NULL },
+
+	/* only the api_url */
+	{ "api-url/token", "codeberg.org", FORGEJO("token: tok-first"),
+	  FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "api-url/token-file", "codeberg.org", FORGEJO(FIRST_FILE),
+	  FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "api-url/entry-token", "codeberg.org",
+	  OWN_ENTRY("token: tok-first"), FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	{ "api-url/entry-token-file", "codeberg.org",
+	  OWN_ENTRY(FIRST_FILE), FORGEJO("api_url: @B@"),
+	  "", "[-]", DROPPED_NOTE, 0, NULL },
+	/* the first file's host is no longer a Forgejo host */
+	{ "api-url/other-default-host", "a.example",
+	  FORGEJO("hosts: [{ host: a.example, token: tok-first }]"),
+	  FORGEJO("api_url: @B@"), "", "",
+	  { "Could not detect forge type for host 'a.example'",
+	    DROPPED("'forges.forgejo'"), NULL }, 1,
+	  NULL },
+
+	/* two sections for one forge: the file is refused, no request */
+	{ "twice/token", "a.example", AT_A(", token: tok-second"),
+	  TWICE("token: tok-first", "api_url: @B@, hosts: [a.example]"),
+	  "", "", TWICE_ERR, 1, NULL },
+	{ "twice/token-file", "a.example", AT_A(""),
+	  TWICE(FIRST_FILE, "api_url: @B@, hosts: [a.example]"),
+	  "", "", TWICE_ERR, 1, NULL },
+	{ "twice/entry-token", "a.example", AT_A(", token: tok-second"),
+	  TWICE("hosts: [{ host: a.example, token: tok-first }]",
+	        "api_url: @B@"),
+	  "", "", TWICE_ERR, 1, NULL },
+
+	/* one that is missing changes nothing; one that is broken stops it */
+	{ "unusable/missing", "a.example", AT_A(", token: tok-first"), NULL,
+	  "[token tok-first]", "", { "warning: failed to load config '",
+	  NULL }, 0, NULL },
+	{ "unusable/broken", "a.example", AT_A(", token: tok-first"),
+	  TO_EVIL "aliases: [\n",
+	  "", "", { ": failed to load config '", NULL }, 1, NULL },
+
+	/* no server named: combined with the first file */
+	{ "same/token", "a.example", AT_A(", token: tok-first"),
+	  FORGEJO("token: tok-second"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "same/token-over-file", "a.example", AT_A(", " FIRST_FILE),
+	  FORGEJO("token: tok-second"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "same/file-over-token", "a.example", AT_A(", token: tok-first"),
+	  FORGEJO("token_file: \"@DIR@/second\""),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "same/aliases", "a.example", AT_A(", token: tok-first"),
+	  "aliases: { rg: repo get }\n",
+	  "[token tok-first]", "", { NULL }, 0, NULL },
+	{ "same/other-forge", "a.example", AT_A(", token: tok-first"),
+	  "forges: { gitea: { token: tok-second, api_url: @B@, "
+	  "hosts: [evil.example] } }\n",
+	  "[token tok-first]", "", { NULL }, 0, NULL },
+
+	/* the same server again, with a new token or without one */
+	{ "again/token", "a.example", AT_A(", token: tok-first"),
+	  AT_A(", token: tok-second"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "again/entry-token", "a.example",
+	  FORGEJO("hosts: [{ host: a.example, api_url: @A@, "
+	          "token: tok-first }]"),
+	  FORGEJO("hosts: [{ host: a.example, api_url: @A@, "
+	          "token: tok-second }]"),
+	  "[token tok-second]", "", { NULL }, 0, NULL },
+	{ "again/no-token", "a.example", AT_A(", token: tok-first"), AT_A(""),
+	  "[-]", "", DROPPED_NOTE, 0, NULL }
+};
+
+/* an alias is looked up before the verb's options are read */
+static const OverlayCase overlay_alias_case = {
+	"alias", "a.example", AT_A(", token: tok-first"),
+	"aliases: { rg: repo get }\n", "[token tok-first]", "", { NULL }, 0,
+	"rg"
+};
+static const OverlayCase overlay_refused_alias_case = {
+	"refused-alias", "a.example", AT_A(", token: tok-first"),
+	"aliases: { rg: repo get }\n" TWICE("token: x", "api_url: @B@"),
+	"", "", TWICE_ERR, 1, "rg"
+};
+
+/* The default file itself has two sections: gitctl does not start. */
+static const OverlayCase overlay_default_case = {
+	"default-file", "a.example",
+	TWICE("token: tok-first, hosts: [a.example], api_url: @A@",
+	      "api_url: @B@, hosts: [a.example]"),
+	NULL, "", "", { NULL }, 1, NULL
+};
+static const OverlayRun overlay_default_run = {
+	&overlay_default_case, OVERLAY_OPTION
+};
+
+static void
+test_overlay_default_file(OverlayFixture *ov, gconstpointer data)
+{
+	overlay_run(ov, OVERLAY_OPTION, NULL, NULL);
+	g_assert_cmpstr(ov->seen[0]->str, ==, "");
+	g_assert_cmpstr(ov->seen[1]->str, ==, "");
+	vis_assert_err(&ov->fx, "Error: initialization failed: ");
+	vis_assert_err(&ov->fx, "'forges.forgejo' and 'forges.Forgejo'");
+	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+static void
+add_overlay_case(const OverlayCase *c, OverlayWay way)
+{
+	/* they have to last until the tests run */
+	static OverlayRun runs[(G_N_ELEMENTS(overlay_cases) + 2) *
+		N_OVERLAY_WAYS];
+	static guint n_runs = 0;
+	g_autofree gchar *path = NULL;
+	OverlayRun *run;
+
+	g_assert_cmpuint(n_runs, <, G_N_ELEMENTS(runs));
+	run = &runs[n_runs++];
+	run->c = c;
+	run->way = way;
+	path = g_strdup_printf("/cli/overlay/%s/%s", c->name,
+		overlay_ways[way]);
+	g_test_add_vtable(path, sizeof(OverlayFixture), run,
+		(GTestFixtureFunc)overlay_setup,
+		(GTestFixtureFunc)test_overlay,
+		(GTestFixtureFunc)overlay_teardown);
+}
+
+static void
+add_overlay_tests(void)
+{
+	gsize i;
+	guint way;
+
+	for (i = 0; i < G_N_ELEMENTS(overlay_cases); i++)
+		for (way = 0; way < N_OVERLAY_WAYS; way++)
+			add_overlay_case(&overlay_cases[i], (OverlayWay)way);
+
+	for (way = OVERLAY_OPTION; way <= OVERLAY_ENV; way++) {
+		add_overlay_case(&overlay_alias_case, (OverlayWay)way);
+		add_overlay_case(&overlay_refused_alias_case,
+			(OverlayWay)way);
+	}
+	g_test_add("/cli/overlay/twice/default-file", OverlayFixture,
+		&overlay_default_run, overlay_setup,
+		test_overlay_default_file, overlay_teardown);
+}
+
+/* ── a section that names no server (VENTURE #954) ───────────────────────── */
+
+/*
+ * What "repo create" does with one or two config files, and the token
+ * tok-env in the forge's variable.  A dry run tells the address and where
+ * the token is from, without a network; with @a the command also runs
+ * for real, and both servers must have been sent just that.
+ */
+typedef struct {
+	const gchar *name;
+	const gchar *forge;
+	const gchar *env;		/* the token variable, or NULL */
+	const gchar *first;		/* the default config file, or NULL */
+	const gchar *second;		/* or NULL: only the default file */
+	const gchar *url;		/* NULL: a file is refused */
+	const gchar *auth;
+	const gchar *a;			/* or NULL for no real run */
+	const gchar *b;
+	guint n_messages;		/* notes and warnings */
+	const gchar *err[4];
+} ServerCase;
+
+typedef struct {
+	const ServerCase *c;
+	OverlayWay way;
+} ServerRun;
+
+static void
+server_setup(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerCase *c = ((const ServerRun *)data)->c;
+	OverlayCase files = { NULL };
+	OverlayRun run = { NULL };
+
+	files.host = "a.example";
+	files.first = c->first;
+	files.second = c->second;
+	run.c = &files;
+	overlay_setup(ov, &run);
+	/* without a checkout's host the config says where to go */
+	run_git(ov->fx.git_dir, "remote", "remove", "origin", NULL);
+}
+
+/* "Error: --config: " and so on, as an error about a @way file starts. */
+static const gchar * const overlay_errors[N_OVERLAY_WAYS] = {
+	"Error: --config: failed to load config '",
+	"Error: GITCTL_CONFIG: failed to load config '",
+	"error: --config: failed to load config '"
+};
+
+/* Runs "repo create", or @command, with the files of @run. */
+static void
+server_run(
+	OverlayFixture  *ov,
+	const ServerRun *run,
+	gboolean         dry_run,
+	const gchar * const *command
+){
+	static const gchar * const create[] = { "repo", "create", "s", NULL };
+	const ServerCase *c = run->c;
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *config = NULL;
+	const gchar *env[5] = { NULL };
+	const gchar *args[16] = { NULL };
+	guint n;
+	guint i;
+
+	home = g_strdup_printf("HOME=%s/home", ov->fx.tmpdir);
+	n = 0;
+	env[n++] = home;
+	/* should gitctl go to a public forge, it does not get there */
+	env[n++] = "https_proxy=http://127.0.0.1:1";
+	if (c->env != NULL) {
+		token = g_strconcat(c->env, "=tok-env", NULL);
+		env[n++] = token;
+	}
+	if (c->second != NULL && run->way == OVERLAY_ENV) {
+		config = g_strconcat("GITCTL_CONFIG=", ov->second_path, NULL);
+		env[n++] = config;
+	}
+	n = 0;
+	if (c->second != NULL && run->way == OVERLAY_OPTION) {
+		args[n++] = "--config";
+		args[n++] = ov->second_path;
+	}
+	if (dry_run)
+		args[n++] = "--dry-run";
+	args[n++] = "--verbose";
+	args[n++] = "--forge";
+	args[n++] = c->forge;
+	if (command == NULL)
+		command = create;
+	for (i = 0; command[i] != NULL; i++)
+		args[n++] = command[i];
+	if (c->second != NULL && run->way == OVERLAY_LATE) {
+		args[n++] = "--config";
+		args[n++] = ov->second_path;
+	}
+	g_assert_cmpuint(n, <, G_N_ELEMENTS(args));
+
+	/* a test runs gitctl more than once */
+	g_clear_pointer(&ov->fx.out, g_free);
+	g_clear_pointer(&ov->fx.err, g_free);
+	ov->fx.env = env;
+	run_gitctl_without_token(&ov->fx, args);
+	ov->fx.env = NULL;
+	g_assert_null(strstr(ov->fx.out, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "tok-"));
+	g_assert_null(strstr(ov->fx.err, "CRITICAL"));
+}
+
+/*
+ * The one address and the one source of a token in stderr, and the notes
+ * and warnings.  @tag is "[dry-run]" or "[http]".
+ */
+static void
+server_check(
+	OverlayFixture   *ov,
+	const ServerCase *c,
+	const gchar      *tag
+){
+	g_autoptr(GString) url = NULL;
+	g_autofree gchar *want_url = NULL;
+	g_autofree gchar *want_auth = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint n_urls;
+	guint n_auths;
+	guint n_messages;
+	guint i;
+
+	url = overlay_text(ov, c->url);
+	g_string_replace(url, "\"", "", 0);
+	want_url = g_strdup_printf("%s POST %s", tag, url->str);
+	want_auth = g_strdup_printf("%s auth: %s", tag, c->auth);
+
+	n_urls = n_auths = n_messages = 0;
+	lines = g_strsplit(ov->fx.err, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		if (strstr(lines[i], "://") != NULL &&
+		    g_str_has_prefix(lines[i], "[")) {
+			g_assert_cmpstr(lines[i], ==, want_url);
+			n_urls++;
+		} else if (strstr(lines[i], "] auth: ") != NULL) {
+			g_assert_cmpstr(lines[i], ==, want_auth);
+			n_auths++;
+		} else if (g_str_has_prefix(lines[i], "note: ") ||
+		           g_str_has_prefix(lines[i], "warning: "))
+			n_messages++;
+	}
+	g_assert_cmpuint(n_urls, ==, 1);
+	g_assert_cmpuint(n_auths, ==, 1);
+	if (n_messages != c->n_messages)
+		g_error("%u messages, not %u\n%s", n_messages, c->n_messages,
+			ov->fx.err);
+	for (i = 0; c->err[i] != NULL; i++)
+		vis_assert_err(&ov->fx, c->err[i]);
+	g_assert_cmpint(ov->fx.status, ==, 0);
+}
+
+static void
+test_server(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *run = data;
+	const ServerCase *c = run->c;
+	guint i;
+
+	/* a file is refused: no request at all */
+	if (c->url == NULL) {
+		server_run(ov, run, FALSE, NULL);
+		if (c->second != NULL)
+			g_assert_true(g_str_has_prefix(ov->fx.err,
+				overlay_errors[run->way]));
+		g_assert_cmpint(ov->fx.status, ==, 1);
+		for (i = 0; c->err[i] != NULL; i++)
+			vis_assert_err(&ov->fx, c->err[i]);
+		g_assert_null(strstr(ov->fx.err, "[http]"));
+		g_assert_cmpstr(ov->seen[0]->str, ==, "");
+		g_assert_cmpstr(ov->seen[1]->str, ==, "");
+		return;
+	}
+
+	server_run(ov, run, TRUE, NULL);
+	server_check(ov, c, "[dry-run]");
+	g_assert_cmpstr(ov->seen[0]->str, ==, "");
+	g_assert_cmpstr(ov->seen[1]->str, ==, "");
+
+	if (c->a != NULL) {
+		server_run(ov, run, FALSE, NULL);
+		server_check(ov, c, "[http]");
+		g_assert_cmpstr(ov->seen[0]->str, ==, c->a);
+		g_assert_cmpstr(ov->seen[1]->str, ==, c->b);
+	}
+}
+
+#define FJ "forgejo", "FORGEJO_TOKEN"
+#define AT_CODEBERG "https://codeberg.org/api/v1/user/repos"
+#define AT_B_EXAMPLE "https://b.example/api/v1/user/repos"
+#define CREATE_A "@A@/user/repos"
+#define CREATE_B "@B@/user/repos"
+/* a file is refused, so there is no request */
+#define NO_REQUEST NULL, NULL, NULL, NULL, 0
+#define FROM_CONFIG "forge config token"
+#define WITHHELD "none (forge token withheld: not for this address)"
+#define NO_SERVER(keys) \
+	{ "'forges.forgejo' has " keys ", which replaces the server of an " \
+	  "earlier configuration file, but it names no server; add 'hosts: [NAME]', 'default_host' or " \
+	  "'api_url', or remove " keys ": ", NULL }
+#define NO_LIST \
+	"'forges.forgejo.hosts' is not a list, so it is not known which " \
+	"server is meant; write it as 'hosts: [NAME]': "
+#define NOT_USED(keys) \
+	"warning: " keys " is not a list, so only 'default_host' says which " \
+	"server is meant; write it as 'hosts: [NAME]': "
+
+/* two servers, each with its own address and token */
+#define TWO_SERVERS \
+	FORGEJO("hosts: [{ host: a.example, api_url: @A@, token: tok-a }, " \
+	        "{ host: b.example, api_url: @B@, token: tok-b }]")
+
+static const ServerCase server_cases[] = {
+	/* the first file's server is taken away and none is named */
+	{ "none/ssh-host", FJ, AT_A(""), FORGEJO("ssh_host: ssh.a.example"),
+	  NO_REQUEST, NO_SERVER("'ssh_host'") },
+	{ "none/default-host", FJ, AT_A(""), FORGEJO("default_host: "),
+	  NO_REQUEST, NO_SERVER("'default_host'") },
+	{ "none/api-url", FJ, AT_A(""), FORGEJO("api_url: "),
+	  NO_REQUEST, NO_SERVER("'api_url'") },
+	{ "none/hosts", FJ, AT_A(""), FORGEJO("hosts: "),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "none/empty-list", FJ, AT_A(""), FORGEJO("hosts: []"),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "none/unusable-list", FJ, AT_A(""),
+	  FORGEJO("hosts: [{ token: tok-second }, ~]"),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "none/two-keys", FJ, AT_A(""),
+	  FORGEJO("ssh_host: ssh.a.example, hosts: [], token: tok-second"),
+	  NO_REQUEST, NO_SERVER("'hosts', 'ssh_host'") },
+	{ "none/over-ssh-host", FJ, FORGEJO("ssh_host: ssh.a.example"),
+	  FORGEJO("ssh_host: ssh.b.example"), NO_REQUEST,
+	  NO_SERVER("'ssh_host'") },
+	{ "none/gitlab", "gitlab", "GITLAB_TOKEN",
+	  "forges: { gitlab: { hosts: [a.example] } }\n",
+	  "forges: { gitlab: { ssh_host: ssh.a.example } }\n",
+	  NO_REQUEST, { "'forges.gitlab' has 'ssh_host', which replaces", NULL } },
+
+	/* a good section does not get lost with the one that is refused */
+	{ "good-section/no-default-file", "gitlab", "GITLAB_TOKEN", NULL,
+	  "forges:\n"
+	  "  forgejo: { hosts: git.corp.example }\n"
+	  "  gitlab: { hosts: [gitlab.corp.example] }\n",
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "good-section/default-file", "gitlab", "GITLAB_TOKEN",
+	  "forges: { forgejo: { hosts: [private.example] } }\n",
+	  "forges:\n"
+	  "  forgejo: { ssh_host: ssh.private.example }\n"
+	  "  gitlab: { hosts: [gitlab.corp.example] }\n",
+	  NO_REQUEST, NO_SERVER("'ssh_host'") },
+
+	/* an empty list after an empty list: still no server, no token */
+	{ "empty/token-variable", "gitea", "GITEA_TOKEN",
+	  "forges: { gitea: { hosts: [] } }\n",
+	  "forges: { gitea: { hosts: [] } }\n",
+	  "https://gitea.com/api/v1/user/repos", WITHHELD, NULL, NULL, 0,
+	  { NULL } },
+	{ "empty/token-file", "gitea", NULL,
+	  "forges: { gitea: { hosts: [] } }\n",
+	  "forges: { gitea: { hosts: [], " FIRST_FILE " } }\n",
+	  "https://gitea.com/api/v1/user/repos", WITHHELD, NULL, NULL, 0,
+	  { NULL } },
+	{ "empty/forgejo", FJ, FORGEJO("hosts: []"), FORGEJO("hosts: []"),
+	  AT_CODEBERG, WITHHELD, NULL, NULL, 0, { NULL } },
+	{ "empty/then-ssh-host", FJ, FORGEJO("hosts: []"),
+	  FORGEJO("ssh_host: ssh.b.example"),
+	  NO_REQUEST, NO_SERVER("'ssh_host'") },
+	{ "empty/then-ssh-host-and-list", FJ, FORGEJO("hosts: []"),
+	  FORGEJO("ssh_host: ssh.b.example, hosts: []"),
+	  NO_REQUEST,
+	  NO_SERVER("'hosts', 'ssh_host'") },
+	{ "empty/then-no-value", FJ, FORGEJO("hosts: []"),
+	  FORGEJO("hosts: "),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "empty/after-ssh-host", FJ, FORGEJO("ssh_host: ssh.x.example"),
+	  FORGEJO("hosts: []"),
+	  NO_REQUEST, NO_SERVER("'hosts'") },
+	{ "empty/after-server", "gitea", "GITEA_TOKEN",
+	  "forges: { gitea: { hosts: [a.example], api_url: @A@ } }\n",
+	  "forges: { gitea: { hosts: [] } }\n",
+	  NO_REQUEST,
+	  { "'forges.gitea' has 'hosts', which replaces the server",
+	    "add 'hosts: [NAME]', 'default_host' or 'api_url', or remove "
+	    "'hosts': ", NULL } },
+
+	/* a server is named, or none is taken away */
+	{ "named/default-host", FJ, AT_A(""),
+	  FORGEJO("ssh_host: ssh.b.example, default_host: b.example"),
+	  AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "named/api-url", FJ, AT_A(""),
+	  FORGEJO("ssh_host: ssh.b.example, api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 0, { NULL } },
+	{ "first/ssh-host", FJ, FORGEJO("ssh_host: ssh.x.example"), NULL,
+	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "first/ssh-host-second-file", FJ, "remote: origin\n",
+	  FORGEJO("ssh_host: ssh.x.example"),
+	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "first/hosts", FJ, FORGEJO("hosts: "), NULL,
+	  AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL } },
+	{ "first/empty-list", FJ, FORGEJO("hosts: [], token: tok-first"),
+	  NULL, AT_CODEBERG, WITHHELD, NULL, NULL, 0, { NULL } },
+
+	/* an earlier token is dropped: said, unless there is a new one */
+	{ "dropped/two-hosts", FJ, TWO_SERVERS,
+	  FORGEJO("default_host: b.example"),
+	  AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1, DROPPED_NOTE },
+	{ "dropped/token-file", FJ, AT_A(", " FIRST_FILE),
+	  FORGEJO("api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 1, DROPPED_NOTE },
+	{ "dropped/entry-token-file", FJ, OWN_ENTRY(FIRST_FILE),
+	  FORGEJO("api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 1, DROPPED_NOTE },
+	{ "dropped/empty-token", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("api_url: @B@, token: , token_file: "),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 1, DROPPED_NOTE },
+	{ "dropped/two-forges", FJ,
+	  "forges:\n"
+	  "  gitlab: { hosts: [lab.example], token: tok-lab }\n"
+	  "  gitea: { hosts: [tea.example], token: tok-tea }\n"
+	  "  forgejo: { hosts: [a.example], token: tok-first }\n",
+	  "forges:\n"
+	  "  gitea: { hosts: [tea.example] }\n"
+	  "  gitlab: { hosts: [lab.example], token: tok-new }\n"
+	  "  forgejo: { hosts: [b.example] }\n",
+	  AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1,
+	  { DROPPED("'forges.forgejo', 'forges.gitea'"), NULL } },
+	{ "dropped/own-token", FJ, TWO_SERVERS,
+	  FORGEJO("default_host: b.example, api_url: @B@, token: tok-second"),
+	  CREATE_B, FROM_CONFIG, "", "[token tok-second]", 0, { NULL } },
+	{ "dropped/own-token-file", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("api_url: @B@, token_file: \"@DIR@/second\""),
+	  CREATE_B, FROM_CONFIG, "", "[token tok-second]", 0, { NULL } },
+	{ "dropped/own-entry-token", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("hosts: [{ host: b.example, api_url: @B@, "
+	          "token: tok-second }]"),
+	  CREATE_B, "host entry token", "", "[token tok-second]", 0,
+	  { NULL } },
+	{ "dropped/none-before", FJ, AT_A(", token: "),
+	  FORGEJO("api_url: @B@"),
+	  CREATE_B, "FORGEJO_TOKEN", "", "[token tok-env]", 0, { NULL } },
+
+	/* hosts is not a list: default_host has to say what is meant */
+	{ "not-list/scalar", FJ, AT_A(""),
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "token: tok-second"),
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "not-list/mapping", FJ, AT_A(""),
+	  FORGEJO("hosts: { host: b.example, token: tok-second }"),
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "not-list/api-url", FJ, AT_A(""),
+	  FORGEJO("hosts: b.example, api_url: @B@"),
+	  NO_REQUEST, { NO_LIST, NULL } },
+	{ "not-list/default-host", FJ, AT_A(", token: tok-first"),
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "default_host: b.example, api_url: @B@, token: tok-second"),
+	  CREATE_B, FROM_CONFIG, "", "[token tok-second]", 1,
+	  { NOT_USED("'forges.forgejo.hosts'"), "second.yaml", NULL } },
+	{ "not-list/first/default-host", FJ,
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "default_host: b.example, token: tok-first"), NULL,
+	  AT_B_EXAMPLE, FROM_CONFIG, NULL, NULL, 1,
+	  { NOT_USED("'forges.forgejo.hosts'"), "config.yaml", NULL } },
+	{ "not-list/first/two-forges", FJ,
+	  "forges:\n"
+	  "  forgejo: { hosts: b.example, default_host: b.example }\n"
+	  "  gitea: { hosts: { host: c.example }, default_host: c.example }\n",
+	  NULL, AT_B_EXAMPLE, "FORGEJO_TOKEN", NULL, NULL, 1,
+	  { NOT_USED("'forges.forgejo.hosts', 'forges.gitea.hosts'"),
+	    NULL } },
+	{ "not-list/first/scalar", FJ,
+	  FORGEJO("hosts: \"https://me:tok-pw@b.example/\", "
+	          "token: tok-first"), NULL,
+	  NULL, NULL, NULL, NULL, 0,
+	  { "Error: initialization failed: ", NO_LIST, NULL } },
+	{ "not-list/first/api-url", FJ,
+	  FORGEJO("hosts: b.example, api_url: @B@, token: tok-first"), NULL,
+	  NULL, NULL, NULL, NULL, 0,
+	  { "Error: initialization failed: ", NO_LIST, NULL } }
+};
+
+static void
+add_server_tests(void)
+{
+	/* they have to last until the tests run */
+	static ServerRun runs[G_N_ELEMENTS(server_cases)][N_OVERLAY_WAYS];
+	guint i;
+	guint way;
+
+	for (i = 0; i < G_N_ELEMENTS(server_cases); i++) {
+		for (way = 0; way < N_OVERLAY_WAYS; way++) {
+			g_autofree gchar *path = NULL;
+
+			/* one file is read in one way */
+			if (server_cases[i].second == NULL &&
+			    way != OVERLAY_OPTION)
+				continue;
+			runs[i][way].c = &server_cases[i];
+			runs[i][way].way = (OverlayWay)way;
+			path = g_strdup_printf("/cli/server/%s/%s",
+				server_cases[i].name,
+				server_cases[i].second != NULL
+					? overlay_ways[way] : "default");
+			g_test_add_vtable(path, sizeof(OverlayFixture),
+				&runs[i][way], (GTestFixtureFunc)server_setup,
+				(GTestFixtureFunc)test_server,
+				(GTestFixtureFunc)overlay_teardown);
+		}
+	}
+}
+
+/* ── a second file that cannot be used (VENTURE #954) ────────────────────── */
+
+typedef enum {
+	FILE_TEXT,		/* a file with @text in it */
+	FILE_DIRECTORY,		/* a directory */
+	FILE_DEV_NULL,		/* /dev/null */
+	FILE_UNREADABLE,	/* a good file without read permission */
+	FILE_HIDDEN,		/* a good file in a directory of mode 0 */
+	FILE_MISSING,		/* no file */
+	FILE_BELOW_FILE		/* no file, and its directory is a file */
+} FileKind;
+
+typedef struct {
+	const gchar *name;
+	FileKind kind;
+	const gchar *text;
+	const gchar *err;	/* a part of the error; NULL: gitctl goes on */
+} FileCase;
+
+typedef struct {
+	const FileCase *c;
+	OverlayWay way;
+} FileRun;
+
+#define EMPTY_FILE "Configuration file is empty: "
+
+static const FileCase file_cases[] = {
+	{ "broken", FILE_TEXT, TO_EVIL "aliases: [\n", "arse" },
+	{ "no-mapping", FILE_TEXT, "forges\n", "root is not a mapping" },
+	{ "empty", FILE_TEXT, "", EMPTY_FILE },
+	{ "comment", FILE_TEXT, "# nothing\n", EMPTY_FILE },
+	{ "dev-null", FILE_DEV_NULL, NULL, EMPTY_FILE "/dev/null; " },
+	{ "directory", FILE_DIRECTORY, NULL, "directory" },
+	{ "unreadable", FILE_UNREADABLE, TO_EVIL, "Permission denied" },
+	{ "hidden", FILE_HIDDEN, TO_EVIL, "Permission denied" },
+	{ "missing", FILE_MISSING, NULL, NULL },
+	{ "below-file", FILE_BELOW_FILE, NULL, NULL },
+	{ "braces", FILE_TEXT, "{}\n", NULL }
+};
+
+/* The default file: server A and its token. */
+static const ServerCase file_default = {
+	"file", FJ, AT_A(", token: tok-first"), "", CREATE_A, FROM_CONFIG,
+	NULL, NULL, 0, { NULL }
+};
+
+static void
+file_setup(OverlayFixture *ov, gconstpointer data)
+{
+	const FileCase *c = ((const FileRun *)data)->c;
+	ServerRun run = { &file_default, OVERLAY_OPTION };
+	g_autofree gchar *dir = NULL;
+
+	server_setup(ov, &run);
+	g_assert_cmpint(g_unlink(ov->second_path), ==, 0);
+	dir = g_strdup(ov->second_path);
+
+	switch (c->kind) {
+	case FILE_TEXT:
+	case FILE_UNREADABLE:
+		overlay_write(ov, ov->second_path, c->text);
+		if (c->kind == FILE_UNREADABLE)
+			g_assert_cmpint(g_chmod(ov->second_path, 0), ==, 0);
+		break;
+	case FILE_DIRECTORY:
+		g_assert_cmpint(g_mkdir(ov->second_path, 0700), ==, 0);
+		break;
+	case FILE_DEV_NULL:
+		g_free(ov->second_path);
+		ov->second_path = g_strdup("/dev/null");
+		break;
+	case FILE_HIDDEN:
+	case FILE_BELOW_FILE:
+		g_free(ov->second_path);
+		ov->second_path = g_build_filename(dir, "x.yaml", NULL);
+		if (c->kind == FILE_BELOW_FILE) {
+			overlay_write(ov, dir, TO_EVIL);
+			break;
+		}
+		g_assert_cmpint(g_mkdir(dir, 0700), ==, 0);
+		overlay_write(ov, ov->second_path, c->text);
+		g_assert_cmpint(g_chmod(dir, 0), ==, 0);
+		break;
+	case FILE_MISSING:
+		break;
+	}
+}
+
+static void
+file_teardown(OverlayFixture *ov, gconstpointer data)
+{
+	g_autofree gchar *dir = NULL;
+
+	/* so that it can be removed */
+	if (((const FileRun *)data)->c->kind == FILE_HIDDEN) {
+		dir = g_path_get_dirname(ov->second_path);
+		g_assert_cmpint(g_chmod(dir, 0700), ==, 0);
+	}
+	overlay_teardown(ov, NULL);
+}
+
+/* root may read and search everything */
+static gboolean
+skip_as_root(void)
+{
+	if (geteuid() != 0)
+		return FALSE;
+	g_test_skip("root has every permission");
+	return TRUE;
+}
+
+/*
+ * A file that is there but cannot be used stops gitctl before a request
+ * and before "config set" writes a file.  One that is missing is a
+ * warning, and one with {} says nothing.
+ */
+static void
+test_file(OverlayFixture *ov, gconstpointer data)
+{
+	static const gchar * const set[] = {
+		"config", "set", "default.remote", "other", NULL
+	};
+	const FileRun *run = data;
+	const FileCase *c = run->c;
+	const ServerRun server = { &file_default, run->way };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+	g_autofree gchar *want = NULL;
+	guint i;
+
+	if ((c->kind == FILE_UNREADABLE || c->kind == FILE_HIDDEN) &&
+	    skip_as_root())
+		return;
+
+	if (c->err == NULL) {
+		if (c->kind == FILE_TEXT)
+			want = g_strdup("[http] POST http://127.0.0.1:");
+		else
+			want = g_strdup_printf("warning: failed to load config "
+				"'%s': Configuration file does not exist: %s\n"
+				"[http] POST http://127.0.0.1:",
+				ov->second_path, ov->second_path);
+		server_run(ov, &server, FALSE, NULL);
+		if (!g_str_has_prefix(ov->fx.err, want))
+			g_error("not at the start: %s\n%s", want, ov->fx.err);
+		g_assert_cmpstr(ov->seen[0]->str, ==, "[token tok-first]");
+		g_assert_cmpstr(ov->seen[1]->str, ==, "");
+		g_assert_cmpint(ov->fx.status, ==, 0);
+		return;
+	}
+
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &before, NULL, NULL));
+	want = g_strdup_printf("%s%s': ", overlay_errors[run->way],
+		ov->second_path);
+	for (i = 0; i < 2; i++) {
+		server_run(ov, &server, FALSE, i == 0 ? NULL : set);
+		g_assert_cmpint(ov->fx.status, ==, 1);
+		if (!g_str_has_prefix(ov->fx.err, want))
+			g_error("not at the start: %s\n%s", want, ov->fx.err);
+		vis_assert_err(&ov->fx, c->err);
+		if (g_str_has_prefix(c->err, EMPTY_FILE))
+			vis_assert_err(&ov->fx, run->way == OVERLAY_ENV
+				? "; unset GITCTL_CONFIG, or write {} in a file "
+				  "that is to say nothing\n"
+				: "; leave --config out, or write {} in a file "
+				  "that is to say nothing\n");
+		/* one line, so no request either */
+		g_assert_true(strchr(ov->fx.err, '\n') ==
+			ov->fx.err + strlen(ov->fx.err) - 1);
+		g_assert_cmpstr(ov->fx.out, ==, "");
+	}
+	g_assert_cmpstr(ov->seen[0]->str, ==, "");
+	g_assert_cmpstr(ov->seen[1]->str, ==, "");
+	g_assert_true(g_file_get_contents(path, &after, NULL, NULL));
+	g_assert_cmpstr(after, ==, before);
+}
+
+/*
+ * The default file in a directory that may not be searched, as with the
+ * HOME of another user, counts as missing.
+ */
+static void
+test_file_default_hidden(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerCase c = {
+		"hidden", FJ, NULL, NULL, AT_CODEBERG, "FORGEJO_TOKEN",
+		NULL, NULL, 0, { NULL }
+	};
+	const ServerRun run = { &c, OVERLAY_OPTION };
+	g_autofree gchar *dir = NULL;
+
+	if (skip_as_root())
+		return;
+
+	dir = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl", NULL);
+	g_assert_cmpint(g_chmod(dir, 0), ==, 0);
+	server_run(ov, &run, TRUE, NULL);
+	g_assert_cmpint(g_chmod(dir, 0700), ==, 0);
+	server_check(ov, &c, "[dry-run]");
+}
+
+/*
+ * The default file named again, in each of the ways and spelled in
+ * another way, is not loaded on top of itself: this one would be
+ * refused.  After another file it is, and so is a symbolic link to it.
+ */
+static void
+test_file_again(OverlayFixture *ov, gconstpointer data)
+{
+	static const gchar * const get[] = {
+		"--remote", "cli", "config", "get", "default.remote", NULL
+	};
+	const ServerRun *plain = data;
+	ServerCase again = *plain->c;
+	ServerRun run = { &again, OVERLAY_OPTION };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *spelled = NULL;
+	g_autofree gchar *link_path = NULL;
+	g_autofree gchar *want = NULL;
+	const gchar *names[2];
+	guint way;
+	guint i;
+
+	server_run(ov, plain, TRUE, NULL);
+	server_check(ov, plain->c, "[dry-run]");
+	want = g_strdup(ov->fx.err);
+
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	spelled = g_build_filename(ov->fx.tmpdir, "xdg", ".", "x", "..",
+		"gitctl", "config.yaml", NULL);
+	names[0] = path;
+	names[1] = spelled;
+	again.second = "";
+	for (way = 0; way < N_OVERLAY_WAYS; way++) {
+		run.way = (OverlayWay)way;
+		for (i = 0; i < G_N_ELEMENTS(names); i++) {
+			g_free(ov->second_path);
+			ov->second_path = g_strdup(names[i]);
+			server_run(ov, &run, TRUE, NULL);
+			g_assert_cmpstr(ov->fx.err, ==, want);
+			g_assert_cmpint(ov->fx.status, ==, 0);
+
+			/* its "remote" does not replace the option's */
+			server_run(ov, &run, FALSE, get);
+			g_assert_cmpstr(ov->fx.out, ==,
+				"default.remote = cli\n");
+			g_assert_cmpstr(ov->fx.err, ==, "");
+			g_assert_cmpint(ov->fx.status, ==, 0);
+		}
+	}
+
+	link_path = g_build_filename(ov->fx.tmpdir, "link.yaml", NULL);
+	g_assert_cmpint(symlink(path, link_path), ==, 0);
+	g_free(ov->second_path);
+	ov->second_path = g_strdup(link_path);
+	run.way = OVERLAY_OPTION;
+	server_run(ov, &run, TRUE, NULL);
+	vis_assert_err(&ov->fx, "'forges.forgejo' has 'ssh_host', which");
+	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+/* Default, another file, default: the last one is loaded. */
+static void
+test_file_again_later(OverlayFixture *ov, gconstpointer data)
+{
+	const ServerRun *run = data;
+	g_autofree gchar *path = NULL;
+	const gchar *create[] = {
+		"repo", "create", "s", "--config", NULL, NULL
+	};
+
+	path = g_build_filename(ov->fx.tmpdir, "xdg", "gitctl",
+		"config.yaml", NULL);
+	create[4] = path;
+	server_run(ov, run, TRUE, create);
+	g_assert_true(g_str_has_prefix(ov->fx.err,
+		overlay_errors[OVERLAY_LATE]));
+	vis_assert_err(&ov->fx, "'forges.forgejo' has 'ssh_host', which");
+	g_assert_cmpint(ov->fx.status, ==, 1);
+}
+
+static void
+add_file_tests(void)
+{
+	static const ServerCase again = {
+		"again", FJ,
+		"remote: first\n" FORGEJO("ssh_host: ssh.x.example"), NULL,
+		AT_CODEBERG, "FORGEJO_TOKEN", NULL, NULL, 0, { NULL }
+	};
+	static const ServerCase later = {
+		"later", FJ,
+		"remote: first\n" FORGEJO("ssh_host: ssh.x.example"),
+		"remote: second\n",
+		NULL, NULL, NULL, NULL, 0, { NULL }
+	};
+	static const ServerRun again_run = { &again, OVERLAY_OPTION };
+	static const ServerRun later_run = { &later, OVERLAY_OPTION };
+	/* they have to last until the tests run */
+	static FileRun runs[G_N_ELEMENTS(file_cases)][N_OVERLAY_WAYS];
+	static const ServerRun hidden = { &file_default, OVERLAY_OPTION };
+	guint i;
+	guint way;
+
+	for (i = 0; i < G_N_ELEMENTS(file_cases); i++) {
+		for (way = 0; way < N_OVERLAY_WAYS; way++) {
+			g_autofree gchar *path = NULL;
+
+			runs[i][way].c = &file_cases[i];
+			runs[i][way].way = (OverlayWay)way;
+			path = g_strdup_printf("/cli/config-file/%s/%s",
+				file_cases[i].name, overlay_ways[way]);
+			g_test_add_vtable(path, sizeof(OverlayFixture),
+				&runs[i][way], (GTestFixtureFunc)file_setup,
+				(GTestFixtureFunc)test_file,
+				(GTestFixtureFunc)file_teardown);
+		}
+	}
+	g_test_add("/cli/config-file/again", OverlayFixture, &again_run,
+		server_setup, test_file_again, overlay_teardown);
+	g_test_add("/cli/config-file/again-later", OverlayFixture, &later_run,
+		server_setup, test_file_again_later, overlay_teardown);
+	g_test_add("/cli/config-file/default-hidden", OverlayFixture,
+		&hidden, server_setup, test_file_default_hidden,
+		overlay_teardown);
+}
+
 int
 main(
 	int     argc,
@@ -6491,6 +7648,9 @@ main(
 	add_secret_tests();
 	add_pw_tests();
 	add_big_tests();
+	add_overlay_tests();
+	add_server_tests();
+	add_file_tests();
 
 	return g_test_run();
 }

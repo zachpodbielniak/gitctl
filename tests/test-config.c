@@ -174,8 +174,7 @@ test_config_load_nonexistent(void)
 
 	g_assert_false(ok);
 	g_assert_nonnull(error);
-	g_assert_cmpint(error->domain, ==, GCTL_ERROR);
-	g_assert_cmpint(error->code, ==, GCTL_ERROR_CONFIG_PARSE);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_NOT_FOUND);
 }
 
 /*
@@ -565,13 +564,13 @@ test_config_forge_token_origins(void)
 	g_rmdir(tmpdir);
 }
 
-/* Loads @yaml from a temporary file. */
-static GctlConfig *
-config_from_yaml(const gchar *yaml)
+/* Loads @yaml from a temporary file on top of what @config has. */
+static gboolean
+load_yaml(GctlConfig *config, const gchar *yaml, GError **load_error)
 {
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *path = NULL;
-	GctlConfig *config;
+	gboolean ok;
 	gint fd;
 
 	fd = g_file_open_tmp("gitctl-config-XXXXXX", &path, &error);
@@ -580,11 +579,365 @@ config_from_yaml(const gchar *yaml)
 	g_file_set_contents(path, yaml, -1, &error);
 	g_assert_no_error(error);
 
+	ok = gctl_config_load(config, path, load_error);
+	g_unlink(path);
+	return ok;
+}
+
+/* A new config with @yaml loaded. */
+static GctlConfig *
+config_from_yaml(const gchar *yaml)
+{
+	g_autoptr(GError) error = NULL;
+	GctlConfig *config;
+
 	config = gctl_config_new();
-	g_assert_true(gctl_config_load(config, path, &error));
+	g_assert_true(load_yaml(config, yaml, &error));
+	g_assert_no_error(error);
+	return config;
+}
+
+/* @yaml loaded on top of @first. */
+static GctlConfig *
+config_from_two(const gchar *first, const gchar *yaml)
+{
+	g_autoptr(GError) error = NULL;
+	GctlConfig *config;
+
+	config = config_from_yaml(first);
+	g_assert_true(load_yaml(config, yaml, &error));
+	g_assert_no_error(error);
+	return config;
+}
+
+/* A first file that says all there is to say about two forges. */
+#define FULL_FIRST \
+	"output: json\n" \
+	"remote: upstream\n" \
+	"aliases: { a: pr list, b: issue list }\n" \
+	"forges:\n" \
+	"  forgejo:\n" \
+	"    token: tok-first\n" \
+	"    token_file: /nonexistent/first\n" \
+	"    api_url: https://api.a.example/v1\n" \
+	"    ssh_host: ssh.a.example\n" \
+	"    default_host: a.example\n" \
+	"    hosts:\n" \
+	"      - a.example\n" \
+	"      - { host: own.example, token: tok-own }\n" \
+	"  gitea:\n" \
+	"    token: tok-gitea\n" \
+	"    hosts: [tea.example, codeberg.org]\n"
+
+/*
+ * test_config_overlay_server: a later section that names a server, with
+ * hosts, default_host or api_url, leaves nothing of the earlier file's
+ * section, and the other forge alone.
+ */
+static void
+test_config_overlay_server(void)
+{
+	static const struct {
+		const gchar *keys;
+		const gchar *default_host;
+		const gchar *ssh_host;
+		const gchar *api_url;
+	} rows[] = {
+		{ "hosts: [evil.example]", "evil.example", "evil.example", NULL },
+		{ "default_host: evil.example", "evil.example", "evil.example",
+		  NULL },
+		{ "default_host: evil.example\n    ssh_host: ssh.evil.example\n"
+		  "    hosts: []", "evil.example", "ssh.evil.example", NULL },
+		{ "api_url: https://evil.example/v1", "codeberg.org",
+		  "codeberg.org", "https://evil.example/v1" }
+	};
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	const GctlForgeType tea = GCTL_FORGE_TYPE_GITEA;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autoptr(GctlConfig) config = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *yaml = NULL;
+
+		g_test_message("%s", rows[i].keys);
+		yaml = g_strdup_printf("forges:\n  Forgejo:\n    %s\n",
+			rows[i].keys);
+		config = config_from_two(FULL_FIRST, yaml);
+
+		g_assert_null(gctl_config_get_token(config, fj, &error));
+		g_assert_no_error(error);
+		g_assert_null(gctl_config_get_host_token(config, fj,
+			"own.example", &error));
+		g_assert_no_error(error);
+		g_assert_false(gctl_config_has_host(config, fj, "a.example"));
+		g_assert_false(gctl_config_has_host(config, fj, "own.example"));
+		g_assert_cmpstr(gctl_config_get_default_host(config, fj), ==,
+			rows[i].default_host);
+		g_assert_cmpstr(gctl_config_get_ssh_host(config, fj), ==,
+			rows[i].ssh_host);
+		g_assert_cmpstr(gctl_config_get_api_url(config, fj), ==,
+			rows[i].api_url);
+
+		/* the built-in codeberg.org does not take the other's host */
+		g_assert_cmpint(gctl_config_get_forge_for_host(config,
+			"codeberg.org"), ==, tea);
+		g_assert_cmpstr(gctl_config_get_token(config, tea, &error), ==,
+			"tok-gitea");
+		g_assert_no_error(error);
+		g_assert_cmpstr(gctl_config_get_default_host(config, tea), ==,
+			"tea.example");
+		g_assert_cmpstr(gctl_config_get_default_remote(config), ==,
+			"upstream");
+		g_assert_cmpstr(gctl_config_get_alias(config, "a"), ==,
+			"pr list");
+	}
+}
+
+/* What FULL_FIRST says is all there, and nothing else. */
+static void
+assert_full_first(GctlConfig *config)
+{
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(gctl_config_get_default_output_format(config), ==,
+		GCTL_OUTPUT_FORMAT_JSON);
+	g_assert_cmpstr(gctl_config_get_default_remote(config), ==,
+		"upstream");
+	g_assert_cmpstr(gctl_config_get_alias(config, "a"), ==, "pr list");
+	g_assert_null(gctl_config_get_token(config, GCTL_FORGE_TYPE_GITLAB,
+		&error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_token(config, fj, &error), ==,
+		"tok-first");
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_host_token(config, fj, "own.example",
+		&error), ==, "tok-own");
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_default_host(config, fj), ==,
+		"a.example");
+	g_assert_cmpstr(gctl_config_get_ssh_host(config, fj), ==,
+		"ssh.a.example");
+	g_assert_cmpstr(gctl_config_get_api_url(config, fj), ==,
+		"https://api.a.example/v1");
+}
+
+/*
+ * test_config_overlay_no_server: a later section with a server key but
+ * without a usable server refuses the file, and nothing of the file is
+ * applied, also not what stands before that section.  Also when the
+ * server is not from the file just before.
+ */
+static void
+test_config_overlay_no_server(void)
+{
+	static const gchar * const rows[] = {
+		"hosts: []",
+		"hosts: ",
+		"hosts: [\"  \", { api_url: \"https://x.example\" }]",
+		"hosts: evil.example",
+		"hosts: evil.example\n    api_url: https://evil.example/v1",
+		"hosts: { host: evil.example }",
+		"default_host: ",
+		"default_host: \"  \"",
+		"api_url: ",
+		"ssh_host: ssh.evil.example",
+		"ssh_host: ",
+		"ssh_host: ssh.evil.example\n    hosts: []"
+	};
+	guint i;
+
+	for (i = 0; i < 2 * G_N_ELEMENTS(rows); i++) {
+		const gchar *keys = rows[i % G_N_ELEMENTS(rows)];
+		g_autoptr(GctlConfig) config = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *yaml = NULL;
+
+		g_test_message("%s", keys);
+		config = config_from_yaml(FULL_FIRST);
+		if (i >= G_N_ELEMENTS(rows)) {
+			g_assert_true(load_yaml(config, "remote: upstream\n",
+				&error));
+			g_assert_no_error(error);
+		}
+		yaml = g_strdup_printf(
+			"output: csv\n"
+			"remote: other\n"
+			"aliases: { a: repo list }\n"
+			"forges:\n"
+			"  gitlab: { token: tok-lab }\n"
+			"  Forgejo:\n"
+			"    token: tok-second\n"
+			"    %s\n", keys);
+		g_assert_false(load_yaml(config, yaml, &error));
+		g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE);
+		g_assert_nonnull(strstr(error->message, "'forges.Forgejo"));
+		g_assert_null(strstr(error->message, "evil.example"));
+		g_assert_null(strstr(error->message, "tok-"));
+		assert_full_first(config);
+	}
+}
+
+/*
+ * test_config_overlay_template: a copy of the default config, which has
+ * `gitea: { hosts: [] }`, loads on top of another copy, and its other
+ * sections count.  It is refused on top of a file with a Gitea server,
+ * whichever of the files before it that is.
+ */
+static void
+test_config_overlay_template(void)
+{
+	const GctlForgeType hub = GCTL_FORGE_TYPE_GITHUB;
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	const GctlForgeType tea = GCTL_FORGE_TYPE_GITEA;
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlConfig) real = NULL;
+	g_autoptr(GString) first = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+
+	/* build/TYPE/modules is in the source tree */
+	path = g_build_filename(GCTL_DEV_MODULE_DIR, "..", "..", "..", "data",
+		"default-config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &yaml, NULL, &error));
+	g_assert_no_error(error);
+
+	/* the first copy has other hosts, to see that the second counts */
+	first = g_string_new(yaml);
+	g_assert_cmpuint(g_string_replace(first, "      - github.com\n",
+		"      - hub.example\n", 0), ==, 1);
+	g_assert_cmpuint(g_string_replace(first, "      - codeberg.org\n",
+		"      - fj.example\n", 0), ==, 1);
+	config = config_from_two(first->str, yaml);
+	g_assert_cmpstr(gctl_config_get_default_host(config, hub), ==,
+		"github.com");
+	g_assert_cmpstr(gctl_config_get_default_host(config, fj), ==,
+		"codeberg.org");
+	g_assert_false(gctl_config_has_host(config, fj, "fj.example"));
+	g_assert_null(gctl_config_get_default_host(config, tea));
+
+	real = config_from_yaml(
+		"forges: { gitea: { hosts: [tea.example], token: tok-tea } }\n");
+	g_assert_true(load_yaml(real,
+		"forges: { gitea: { token: tok-new } }\n", &error));
+	g_assert_no_error(error);
+	g_assert_false(load_yaml(real, yaml, &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE);
+	g_assert_nonnull(strstr(error->message, "'forges.gitea' has 'hosts'"));
+	g_assert_nonnull(strstr(error->message, "add 'hosts: [NAME]'"));
+	g_assert_nonnull(strstr(error->message, "or remove 'hosts': "));
+	g_clear_error(&error);
+	g_assert_cmpstr(gctl_config_get_default_host(real, tea), ==,
+		"tea.example");
+	g_assert_cmpstr(gctl_config_get_token(real, tea, &error), ==,
+		"tok-new");
+	g_assert_no_error(error);
+}
+
+/*
+ * test_config_overlay_same_server: a later section that names no server
+ * is combined with the earlier one; its token or token_file is the one
+ * that counts, whichever of the two the earlier file had.
+ */
+static void
+test_config_overlay_same_server(void)
+{
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	g_autoptr(GctlConfig) token = NULL;
+	g_autoptr(GctlConfig) file = NULL;
+	g_autoptr(GctlConfig) other = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	gint fd;
+
+	token = config_from_two(FULL_FIRST,
+		"forges: { forgejo: { token: tok-second } }\n");
+	g_assert_cmpstr(gctl_config_get_token(token, fj, &error), ==,
+		"tok-second");
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_default_host(token, fj), ==,
+		"a.example");
+	g_assert_cmpstr(gctl_config_get_ssh_host(token, fj), ==,
+		"ssh.a.example");
+	g_assert_cmpstr(gctl_config_get_api_url(token, fj), ==,
+		"https://api.a.example/v1");
+	g_assert_cmpstr(gctl_config_get_host_token(token, fj, "own.example",
+		&error), ==, "tok-own");
+	g_assert_no_error(error);
+
+	fd = g_file_open_tmp("gitctl-token-XXXXXX", &path, &error);
+	g_assert_no_error(error);
+	close(fd);
+	g_assert_true(g_file_set_contents(path, "tok-file\n", -1, NULL));
+	yaml = g_strdup_printf("forges: { forgejo: { token_file: \"%s\" } }\n",
+		path);
+	file = config_from_two(FULL_FIRST, yaml);
+	g_assert_cmpstr(gctl_config_get_token(file, fj, &error), ==,
+		"tok-file");
 	g_assert_no_error(error);
 	g_unlink(path);
-	return config;
+
+	other = config_from_two(FULL_FIRST,
+		"output: csv\n"
+		"aliases: { b: repo list }\n"
+		"forges: { gitlab: { hosts: [lab.example] } }\n");
+	g_assert_cmpstr(gctl_config_get_token(other, fj, &error), ==,
+		"tok-first");
+	g_assert_no_error(error);
+	g_assert_cmpstr(gctl_config_get_default_host(other, fj), ==,
+		"a.example");
+	g_assert_cmpint(gctl_config_get_default_output_format(other), ==,
+		GCTL_OUTPUT_FORMAT_CSV);
+	g_assert_cmpstr(gctl_config_get_default_remote(other), ==, "upstream");
+	g_assert_cmpstr(gctl_config_get_alias(other, "a"), ==, "pr list");
+	g_assert_cmpstr(gctl_config_get_alias(other, "b"), ==, "repo list");
+}
+
+/*
+ * test_config_forge_twice: two keys for one forge refuse the file and
+ * change nothing.  Of a key written twice in the same way yaml-glib has
+ * only the last value, so nothing of the first can be combined with it.
+ */
+static void
+test_config_forge_twice(void)
+{
+	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlConfig) same_key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+
+	config = config_from_yaml(FULL_FIRST);
+	path = g_strdup(gctl_config_get_config_path(config));
+	g_assert_false(load_yaml(config,
+		"output: csv\n"
+		"remote: other\n"
+		"aliases: { a: repo list }\n"
+		"forges:\n"
+		"  gitlab: { token: tok-lab }\n"
+		"  forgejo: { token: tok-second }\n"
+		"  FORGEJO:\n", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE);
+	g_assert_nonnull(strstr(error->message,
+		"'forges.forgejo' and 'forges.FORGEJO'"));
+	g_assert_null(strstr(error->message, "tok-"));
+	g_clear_error(&error);
+
+	g_assert_cmpstr(gctl_config_get_config_path(config), ==, path);
+	assert_full_first(config);
+
+	same_key = config_from_yaml(
+		"forges:\n"
+		"  forgejo: { token: tok-first, hosts: [a.example] }\n"
+		"  forgejo: { api_url: \"https://b.example/v1\" }\n");
+	g_assert_null(gctl_config_get_token(same_key, fj, &error));
+	g_assert_no_error(error);
+	g_assert_false(gctl_config_has_host(same_key, fj, "a.example"));
+	g_assert_cmpstr(gctl_config_get_api_url(same_key, fj), ==,
+		"https://b.example/v1");
 }
 
 /*
@@ -931,6 +1284,14 @@ main(
 		test_config_nul_in_token_file);
 	g_test_add_func("/config/default-host-choice", test_config_default_host_choice);
 	g_test_add_func("/config/tilde-token-file", test_config_tilde_token_file);
+	g_test_add_func("/config/overlay/server", test_config_overlay_server);
+	g_test_add_func("/config/overlay/no-server",
+		test_config_overlay_no_server);
+	g_test_add_func("/config/overlay/template",
+		test_config_overlay_template);
+	g_test_add_func("/config/overlay/same-server",
+		test_config_overlay_same_server);
+	g_test_add_func("/config/forge-twice", test_config_forge_twice);
 
 	return g_test_run();
 }

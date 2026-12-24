@@ -47,6 +47,8 @@ GQuark gctl_error_quark (void);
  * @GCTL_ERROR_INVALID_ARGS: Invalid command-line arguments.
  * @GCTL_ERROR_NO_REPO: Not inside a git repository.
  * @GCTL_ERROR_NO_REMOTE: No git remote configured.
+ * @GCTL_ERROR_CONFIG_NOT_FOUND: The configuration file does not exist.
+ * @GCTL_ERROR_CONFIG_EMPTY: The configuration file has nothing in it.
  *
  * Error codes for the %GCTL_ERROR domain.
  */
@@ -71,6 +73,8 @@ typedef enum
     GCTL_ERROR_NO_REMOTE,
     GCTL_ERROR_HTTP,
     GCTL_ERROR_AUTH,
+    GCTL_ERROR_CONFIG_NOT_FOUND,
+    GCTL_ERROR_CONFIG_EMPTY,
 } GctlError;
 
 G_END_DECLS

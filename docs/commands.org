@@ -19,7 +19,7 @@ These options apply to all commands:
 | =--output FORMAT= | =-o=  | Output format: =table=, =json=, =yaml=, =csv=       |
 | =--forge TYPE=    | =-f=  | Force forge: =github=, =gitlab=, =forgejo=, =gitea= |
 | =--remote NAME=   | =-r=  | Git remote to use (default: =origin=)               |
-| =--config PATH=   | =-c=  | Configuration file path                             |
+| =--config PATH=   | =-c=  | A further configuration file, see [[*Configuration Files][Configuration Files]] |
 | =--repo OWNER/REPO= | =-R= | Override repository; last slash splits name from nested groups |
 
 Global options may come before the noun or after the verb: =gitctl -o json pr list= and =gitctl pr list -o json= are the same.  When a verb has its own option with the same short letter, the verb's option wins after the verb (=release create -n= is =--notes=; =repo migrate -o= is =--owner=); use the long name (=--dry-run=, =--output=) there.  =--version= and =--license= are read only before the noun.
@@ -29,6 +29,65 @@ No message has the user name and password of a URL in it, nor the query and frag
 =--repo= and =GITCTL_REPO= take =owner/repo= only. A URL, an scp-style remote (=git@host:a/b=), or a name with an empty, =.= or =..= component is refused with exit status 1 before any request is sent, and the message names the one that was wrong.
 
 Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
+
+* Configuration Files
+gitctl reads up to three files, each on top of the ones before it:
+
+1. =$XDG_CONFIG_HOME/gitctl/config.yaml=, or =~/.config/gitctl/config.yaml= (always, if it is there);
+2. the file of =--config= before the noun, else the one =GITCTL_CONFIG= names;
+3. the file of =--config= after the verb.
+
+A file that is the same as the one before it is read once, so =GITCTL_CONFIG= may name the default file. Only the names are compared: a symbolic link to the file is another file.
+
+A later file changes only what it says:
+
+- *Scalars* (=output=, =remote=, =default_branch=, =default_forge=) and *aliases*: the later value of the same key counts. An alias of a file given after the verb comes too late, because the command is already known.
+- *A forge that the later file does not name* stays as it was.
+- *A forge whose section in the later file names a server*, which is any of the keys =hosts=, =default_host=, =api_url= and =ssh_host=: *everything the earlier files said about that forge is dropped*, and the section starts from the built-in defaults. That is its =token=, =token_file=, =api_url=, =ssh_host=, =default_host= and all =hosts= entries with their own tokens. So no token goes to a server that it was not given for, also if the server is the same one: repeat the =token= or =token_file= in the later file, together with the rest of the section.
+- Such a section must have a usable value itself, if an earlier file said anything about the server of that forge: a =hosts= list with at least one hostname, a =default_host= or an =api_url=. =ssh_host= is not enough, because it is only a second name of the default host, and neither is a key without a value. Otherwise the forge would be back at its built-in server, such as codeberg.org, and a token from the environment would go there. gitctl refuses the file; add the server, or remove the key. In a file without an earlier one for that forge, =ssh_host= alone is fine.
+- One section without a server is accepted: =hosts: []=, without an =ssh_host=, if none of the earlier files gave a value for the server of that forge. The forge has no default host then, and none of its tokens is sent. =data/default-config.yaml= has this for =gitea=, so a copy of it can be loaded on top of another copy. On top of a file with a Gitea server it is refused: remove the =gitea= section, or name a host in it.
+- If a token is dropped that way and the new section has neither =token= nor =token_file=, also not on a =hosts= entry, one line on stderr says so, with the file and the forges. It never shows the token. This also happens for an overlay with only =default_host: b.example=, where the earlier file has =b.example= in =hosts= with an address and a token of its own: both are gone.
+- *A forge whose section names no server* keeps the earlier server. Its =token= or =token_file= replaces the forge-level =token= and =token_file= of the earlier files. A =hosts= entry with a token of its own keeps that token.
+
+#+begin_src yaml
+# ~/.config/gitctl/config.yaml
+forges:
+  forgejo:
+    hosts: [git.example.com]
+    token_file: ~/.config/gitctl/example.token
+#+end_src
+
+#+begin_src yaml
+# --config bot.yaml: the same server, git.example.com, with another token
+forges:
+  forgejo:
+    token_file: ~/.config/gitctl/bot.token
+#+end_src
+
+#+begin_src yaml
+# --config other.yaml: another server; example.token is not used for it
+forges:
+  forgejo:
+    hosts: [git.other.example]
+    token_file: ~/.config/gitctl/other.token
+#+end_src
+
+=hosts= must be a list, also with a single name: =hosts: [git.example.com]=. For a value that is not a list, in any of the files:
+
+- with a =default_host= in the same section, =hosts= is not used, and a warning on stderr says so;
+- without one the file is refused, also if there is an =api_url=: the built-in server would be the default host, and the token of the forge belongs to the default host.
+
+This is about tokens in the files. The token variables (=GITCTL_FORGEJO_TOKEN= and the like) and =GITCTL_HOST_<FORGE>= apply to whatever the files add up to.
+
+Forge names are read in any letter case. A file with two sections for one forge, such as =forgejo:= and =Forgejo:=, is refused, and the error names both keys. The same key written twice is not noticed: the YAML reader keeps only the last one, and nothing of the first.
+
+If a file is there but cannot be used, gitctl stops with exit status 1. It sends no request and writes no file, also not with =config set=. That holds for all three files, and for each of these: the file is refused by one of the rules above, it is not valid YAML, it is empty, it cannot be read, or it is a directory. Going on without the file would send the command to the server of an earlier file or to a built-in one, with a token that is not meant for it. The error starts with =--config:= or =GITCTL_CONFIG:= if the file came from there.
+
+=/dev/null= is an empty file too. To use no further file, leave =--config= out and unset =GITCTL_CONFIG=; the default file is read in any case. A file that is to say nothing has ={}= in it.
+
+A file that does not exist is different. The default file need not be there, and it also counts as missing if it is in a directory that gitctl may not search. For =--config= and =GITCTL_CONFIG=, where such a directory is an error, gitctl prints a warning and *goes on with the files before it*, so the command can still reach the server that those name, or a built-in one.
+
+=gitctl --help=, =--version= and =--license= read no configuration file, so they work with a broken one. The help of a command, such as =gitctl pr --help=, does read the default file and the one of =GITCTL_CONFIG= or of a =--config= before the noun, and stops if one of them cannot be used. So does =gitctl completion=.
 
 * Output Formats
 =--output= selects how resources are rendered:

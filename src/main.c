@@ -93,6 +93,7 @@ typedef struct {
 	gchar    *forge;
 	gchar    *remote;
 	gchar    *config;
+	gboolean  config_from_env;	/* @config came from GITCTL_CONFIG */
 	gchar    *repo;
 	gboolean  repo_from_env;	/* @repo came from GITCTL_REPO */
 } GctlGlobalOptions;
@@ -177,6 +178,38 @@ global_options_clear(
 }
 
 /*
+ * config_is_loaded:
+ * @config: the #GctlConfig
+ * @path: a configuration file
+ *
+ * Whether @path is the file that @config loaded last, such as the
+ * default file.  A file that is good by itself can be refused on top of
+ * itself, and its values would replace those of options in between.
+ * Only the last one counts: on top of another file it says something
+ * again.  The names are compared, without a look at the file system, so
+ * a symbolic link is another file.
+ *
+ * Returns: %TRUE if @path need not be loaded
+ */
+static gboolean
+config_is_loaded(
+	GctlConfig  *config,
+	const gchar *path
+){
+	g_autofree gchar *loaded = NULL;
+	g_autofree gchar *wanted = NULL;
+
+	/* "" names no file, but would become the working directory */
+	if (gctl_config_get_config_path(config) == NULL || *path == '\0')
+		return FALSE;
+
+	loaded = g_canonicalize_filename(
+		gctl_config_get_config_path(config), NULL);
+	wanted = g_canonicalize_filename(path, NULL);
+	return g_strcmp0(loaded, wanted) == 0;
+}
+
+/*
  * apply_global_options:
  * @app: the initialized #GctlApp
  * @opts: the options one parse read
@@ -217,8 +250,14 @@ apply_global_options(
 		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
 	}
 
-	/* --config: a failed load is a warning, as before */
-	if (opts->config != NULL) {
+	/*
+	 * --config: a file that is there but cannot be used is an error.
+	 * Without it the command would go to the server of an earlier file
+	 * or to a built-in one, with a token that is not for it.  A file
+	 * that does not exist is only a warning.
+	 */
+	if (opts->config != NULL &&
+	    !config_is_loaded(gctl_app_get_config(app), opts->config)) {
 		GctlConfig *config;
 		g_autoptr(GError) cfg_err = NULL;
 
@@ -230,6 +269,26 @@ apply_global_options(
 			shown = gctl_arg_for_message(opts->config);
 			said = gctl_text_hide_arg(cfg_err->message,
 			                          opts->config);
+			if (!g_error_matches(cfg_err, GCTL_ERROR,
+			                     GCTL_ERROR_CONFIG_NOT_FOUND)) {
+				const gchar *hint = "";
+
+				/* it may be /dev/null, or cut short */
+				if (g_error_matches(cfg_err, GCTL_ERROR,
+				                    GCTL_ERROR_CONFIG_EMPTY))
+					hint = opts->config_from_env
+						? "; unset GITCTL_CONFIG, or write "
+						  "{} in a file that is to say nothing"
+						: "; leave --config out, or write "
+						  "{} in a file that is to say nothing";
+				g_set_error(error, cfg_err->domain,
+				            cfg_err->code,
+				            "%s: failed to load config '%s': %s%s",
+				            opts->config_from_env
+				                ? "GITCTL_CONFIG" : "--config",
+				            shown, said, hint);
+				return FALSE;
+			}
 			g_printerr("warning: failed to load config '%s': %s\n",
 			           shown, said);
 		}
@@ -538,8 +597,10 @@ main(
 	}
 
 	/* Environment variable defaults (CLI flags override) */
-	if (early_opts.config == NULL)
+	if (early_opts.config == NULL) {
 		early_opts.config = g_strdup(g_getenv("GITCTL_CONFIG"));
+		early_opts.config_from_env = TRUE;
+	}
 	if (early_opts.forge == NULL)
 		early_opts.forge = g_strdup(g_getenv("GITCTL_FORGE"));
 	if (early_opts.remote == NULL)

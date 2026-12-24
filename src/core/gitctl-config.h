@@ -45,9 +45,11 @@ gctl_config_new(void);
  * @path: the path to a YAML configuration file
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Loads configuration from the file at @path.  Currently YAML parsing
- * is not yet implemented; this method logs a warning and returns %TRUE
- * with built-in defaults unchanged.
+ * Loads configuration from the YAML file at @path on top of what @self
+ * has.  A forge's section with `hosts`, `default_host`, `api_url` or
+ * `ssh_host` replaces everything earlier files said about that forge,
+ * tokens included, and must name a server itself.  On error @self stays
+ * as it was; %GCTL_ERROR_CONFIG_NOT_FOUND means that there is no file.
  *
  * Returns: %TRUE on success, %FALSE on error
  */

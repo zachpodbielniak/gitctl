@@ -208,8 +208,11 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 Configuration is loaded from YAML with the following precedence:
 
 1. Command-line flags (highest priority)
-2. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
-3. Built-in defaults (lowest priority)
+2. The file of =--config= or =GITCTL_CONFIG=
+3. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
+4. Built-in defaults (lowest priority)
+
+=gctl_config_load()= puts a file on top of what the =GctlConfig= has. A forge's section that names a server replaces what earlier files said about that forge, tokens included; see "Configuration Files" in [[file:commands.org][commands.org]]. Everything that can fail is checked first, so a file that is refused changes nothing. Refused are two sections for one forge, a section that takes the server of an earlier file away and names none, and a =hosts= that is not a list in a section without =default_host=. In each of these a token could go to a server that nobody named for it. For the same reason =apply_global_options()= in =main.c= makes any failed load of a =--config= or =GITCTL_CONFIG= file an error with exit status 1, before a command runs. The one exception is =GCTL_ERROR_CONFIG_NOT_FOUND=, a file that does not exist: it is a warning, and gitctl goes on with the files before it. =gctl_config_load()= takes that from the error of reading the file, not from a separate check.
 
 The configuration controls:
 
