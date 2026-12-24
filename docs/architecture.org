@@ -188,7 +188,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - Default timeout is 30 seconds. =0= disables the timeout.
 - Auth headers depend on forge type: GitHub =Authorization: Bearer=, GitLab =PRIVATE-TOKEN=, Forgejo/Gitea =Authorization: token=.
 - The token is chosen per request origin; see "API credentials" under Configuration System.
-- Forge-level tokens, for the =default_host= only, come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN=.
+- Forge-level tokens, for the =default_host= only, come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo), =GITEA_TOKEN= (Gitea). =GITEA_TOKEN= is never used for Forgejo: a Gitea server's token must not reach a Forgejo host. When a Forgejo request without a token is refused and =GITEA_TOKEN= is set, the note says to set =FORGEJO_TOKEN=.
 - =--dry-run= and =--verbose= print an =auth:= line naming where the token came from (=host entry token=, =forge config token=, an environment variable name, or =none=). The value is never printed.
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
@@ -318,8 +318,9 @@ The token of a request is chosen in this order:
    Another entry's token is never used, even one with the same address.
 2. The forge-level credential: =forges.<name>.token=, then
    =token_file=, then the forge's environment variables
-   (=GITCTL_FORGEJO_TOKEN=, =FORGEJO_TOKEN=, =GITEA_TOKEN= for Forgejo;
-   likewise for the others).  It is only sent to these addresses
+   (=GITCTL_FORGEJO_TOKEN=, =FORGEJO_TOKEN= for Forgejo;
+   =GITCTL_GITEA_TOKEN=, =GITEA_TOKEN= for Gitea; likewise for the
+   others).  It is only sent to these addresses
    (scheme, host, port and path, and what is below that path):
    - the address of the =default_host=: =GITCTL_HOST_<FORGE>= if set,
      else the explicit =default_host=, else the first =hosts= entry,
@@ -395,7 +396,8 @@ credential, a bad one does not matter.
 password for another host.  It is chosen for that host by the same rule:
 a token option on the command line, else the =token= / =token_file= of the
 host's own entry, else the forge's variable (=GITHUB_TOKEN=,
-=GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=) if the host is the
+=GITLAB_TOKEN=, =FORGEJO_TOKEN= for a Forgejo host or =GITEA_TOKEN= for
+a Gitea host) if the host is the
 =default_host= or its =ssh_host=, else none and a note.  The forge-level
 =token= / =token_file= and the =GITCTL_*_TOKEN= variables are not used
 there.  The tokens of all hosts involved are checked before the first

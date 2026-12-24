@@ -65,7 +65,7 @@ forge_token_env_vars(GctlForgeType forge_type)
 		"GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN", NULL
 	};
 	static const gchar * const forgejo[] = {
-		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN", NULL
+		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", NULL
 	};
 	static const gchar * const gitea[] = {
 		"GITCTL_GITEA_TOKEN", "GITEA_TOKEN", NULL
@@ -1346,6 +1346,7 @@ gctl_http_client_send_for_answer(
 	     status == SOUP_STATUS_FORBIDDEN ||
 	     status == SOUP_STATUS_NOT_FOUND)) {
 		g_autofree gchar *where = NULL;
+		const gchar *rename_hint = "";
 
 		if (choice.takes_forge_token) {
 			g_autofree gchar *env_names = NULL;
@@ -1356,6 +1357,16 @@ gctl_http_client_send_for_answer(
 				"one of %s, or token or token_file under "
 				"forges.%s in the config", env_names,
 				gctl_forge_type_to_string(forge_type));
+			/* a Gitea token is another server's: say so */
+			if (forge_type == GCTL_FORGE_TYPE_FORGEJO) {
+				const gchar *gitea;
+
+				gitea = g_getenv("GITEA_TOKEN");
+				if (gitea != NULL && *gitea != '\0')
+					rename_hint = " GITEA_TOKEN is not "
+						"used for Forgejo, set "
+						"FORGEJO_TOKEN.";
+			}
 		} else {
 			g_autofree gchar *host = NULL;
 
@@ -1368,8 +1379,8 @@ gctl_http_client_send_for_answer(
 		exit_code = 1;
 		stderr_text = g_strdup_printf(
 			"%s\nnote: no token was sent, and a forge answers %u "
-			"for a private repository without one. Set %s.",
-			shown_answer, status, where);
+			"for a private repository without one. Set %s.%s",
+			shown_answer, status, where, rename_hint);
 	} else if (status >= 400) {
 		exit_code = 1;
 		stderr_text = g_strdup(shown_answer);

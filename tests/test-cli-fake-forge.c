@@ -2672,6 +2672,123 @@ add_credential_tests(void)
 		G_N_ELEMENTS(verbose_mirror_cases));
 }
 
+/* ── which variable is for Forgejo (VENTURE #991) ─────────────────── */
+
+/* SHARED is a Gitea server's token here, OWN a Forgejo server's */
+typedef struct {
+	CredentialCase run;		/* first: credential_setup() reads it */
+	guint refuse;			/* status of .../version, 0 is 200 */
+	gboolean bare;			/* no request has Authorization */
+	const gchar *whole_err;		/* exactly stderr, or NULL */
+} ForgejoEnvCase;
+
+#define BOTH_FORGES \
+	"forges:\n  forgejo:\n    hosts: [git.fake.test]\n" \
+	"    api_url: \"@API@\"\n" \
+	"  gitea:\n    hosts: [tea.fake.test]\n" \
+	"    api_url: \"@API@\"\n"
+#define TEA_REMOTE "https://tea.fake.test/acme/tools.git"
+#define GITEA_ENV { "GITEA_TOKEN=" SHARED, NULL }
+#define BOTH_ENV { "GITEA_TOKEN=" SHARED, "FORGEJO_TOKEN=" OWN, NULL }
+#define VERSION_ASKED "GET /api/v1/version\n"
+#define NO_TOKEN_TEXT(status) \
+	"error: {\"message\":\"refused by the test\"}\n" \
+	"note: no token was sent, and a forge answers " status " for a " \
+	"private repository without one. Set one of GITCTL_FORGEJO_TOKEN, " \
+	"FORGEJO_TOKEN, or token or token_file under forges.forgejo in " \
+	"the config."
+#define RENAME_HINT \
+	" GITEA_TOKEN is not used for Forgejo, set FORGEJO_TOKEN."
+#define FORGEJO_MIRROR \
+	MIRROR_ADD("https://git.fake.test/dst/copy.git")
+
+static const ForgejoEnvCase forgejo_env_cases[] = {
+	{ { "gitea-only-401", BOTH_FORGES, GITEA_ENV, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 1 },
+	  401, TRUE, NO_TOKEN_TEXT("401") RENAME_HINT "\n" },
+	{ { "gitea-only-403", BOTH_FORGES, GITEA_ENV, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 1 },
+	  403, TRUE, NO_TOKEN_TEXT("403") RENAME_HINT "\n" },
+	/* nothing to say about a request that works */
+	{ { "gitea-only-success", BOTH_FORGES, GITEA_ENV, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 0 },
+	  0, TRUE, "" },
+	{ { "no-gitea-401", BOTH_FORGES, { NULL }, GIT_REMOTE,
+	    GET_VERSION, VERSION_ASKED, { NULL }, FALSE, { NULL }, 1 },
+	  401, TRUE, NO_TOKEN_TEXT("401") "\n" },
+	{ { "empty-gitea-401", BOTH_FORGES, { "GITEA_TOKEN=", NULL },
+	    GIT_REMOTE, GET_VERSION, VERSION_ASKED, { NULL }, FALSE,
+	    { NULL }, 1 },
+	  401, TRUE, NO_TOKEN_TEXT("401") "\n" },
+	{ { "gitea-only-mirror", BOTH_FORGES, GITEA_ENV, FORGEJO_MIRROR,
+	    MIRROR_POST, { NULL }, FALSE, { NULL }, 0 },
+	  0, TRUE, NULL },
+	/* the same mirror does get a password from Forgejo's variable */
+	{ { "both-mirror", BOTH_FORGES, BOTH_ENV, FORGEJO_MIRROR,
+	    MIRROR_POST,
+	    { "Authorization: token " OWN "\n", PASSWORD(OWN), NULL },
+	    FALSE, { NULL }, 0 },
+	  0, FALSE, NULL },
+	/* one run, two forges, each with its own */
+	{ { "both-gitea-to-forgejo", BOTH_FORGES, BOTH_ENV, TEA_REMOTE,
+	    { "mirror", "add", "--no-create-repo", "--url",
+	      "https://git.fake.test/dst/copy.git", NULL }, MIRROR_POST,
+	    { "Authorization: token " SHARED "\n", PASSWORD(OWN), NULL },
+	    TRUE, { NULL }, 0 },
+	  0, FALSE, NULL },
+	{ { "gitea-host", BOTH_FORGES, GITEA_ENV, TEA_REMOTE, GET_VERSION,
+	    VERSION_ASKED, { "Authorization: token " SHARED "\n", NULL },
+	    TRUE, { NULL }, 0 },
+	  0, FALSE, "" },
+	{ { "gitea-host-gitctl-wins", BOTH_FORGES,
+	    { "GITEA_TOKEN=" SHARED, "GITCTL_GITEA_TOKEN=" OWN, NULL },
+	    TEA_REMOTE, GET_VERSION, VERSION_ASKED,
+	    { "Authorization: token " OWN "\n", NULL }, FALSE, { NULL }, 0 },
+	  0, FALSE, "" }
+};
+
+static void
+forgejo_env_setup(Fixture *fx, gconstpointer data)
+{
+	const ForgejoEnvCase *c = data;
+
+	credential_setup(fx, &c->run);
+	if (c->refuse != 0) {
+		fx->refuse = "/version";
+		fx->refuse_status = c->refuse;
+	}
+}
+
+static void
+test_forgejo_env_case(Fixture *fx, gconstpointer data)
+{
+	const ForgejoEnvCase *c = data;
+
+	test_credential_case(fx, &c->run);
+	if (c->bare) {
+		g_assert_null(strstr(fx->raw->str, "Authorization"));
+		g_assert_null(strstr(fx->raw->str, "remote_password"));
+	}
+	if (c->whole_err != NULL)
+		g_assert_cmpstr(fx->err, ==, c->whole_err);
+}
+
+static void
+add_forgejo_env_tests(void)
+{
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(forgejo_env_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/forgejo-env/",
+			forgejo_env_cases[i].run.name, NULL);
+		g_test_add(path, Fixture, &forgejo_env_cases[i],
+			forgejo_env_setup, test_forgejo_env_case,
+			fixture_teardown);
+	}
+}
+
 /* ── repo list URL (VENTURE #947) ────────────────────────────────── */
 
 /*
@@ -7658,6 +7775,7 @@ main(
 	g_unsetenv("GITCTL_USER");
 
 	add_credential_tests();
+	add_forgejo_env_tests();
 	g_test_add("/cli/api/get-prints-body", Fixture, NULL,
 		fixture_setup, test_api_get_prints_body, fixture_teardown);
 	g_test_add("/cli/api/body-before-method", Fixture, NULL,

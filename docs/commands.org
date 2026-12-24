@@ -489,7 +489,7 @@ The source forge signs in to the remote with this password, for =mirror add= as 
 
 1. the token option on the command line, if given
 2. the =token= or =token_file= of the remote host's own entry under =forges.<name>.hosts=
-3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= or =GITEA_TOKEN=, only if the remote host is that forge's =default_host= (or its =ssh_host=)
+3. =GITHUB_TOKEN=, =GITLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo hosts) or =GITEA_TOKEN= (Gitea hosts only), only if the remote host is that forge's =default_host= (or its =ssh_host=)
 4. none, with a note if the variable is set
 
 A token of 2. or 3. is given to the URL only if the URL is the server that the config knows the host as:

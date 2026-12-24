@@ -32,7 +32,8 @@ forges:
     # codeberg.org to keep it.
     #
     # The forge-level token / token_file (and GITCTL_FORGEJO_TOKEN,
-    # FORGEJO_TOKEN, GITEA_TOKEN) is sent only to default_host (its
+    # FORGEJO_TOKEN; not GITEA_TOKEN, which is for Gitea only) is sent
+    # only to default_host (its
     # ssh_host alias, and api_url above).  default_host is the first
     # entry of hosts unless it is set.  With several hosts, give every
     # other one its own token or token_file; without it they get no
