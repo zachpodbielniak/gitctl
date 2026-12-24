@@ -270,6 +270,7 @@ cmd_commit_get(
 	{
 		const gchar *git_argv[] = {
 			"git", "show", "--no-color", "--stat",
+			"--encoding=UTF-8",
 			"--end-of-options", sha, "--", NULL
 		};
 

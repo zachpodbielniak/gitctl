@@ -2311,6 +2311,129 @@ check_hook_events(
 	return TRUE;
 }
 
+/* Whether --output or GITCTL_OUTPUT was given */
+static gboolean output_chosen = FALSE;
+
+void
+gctl_cmd_set_output_chosen(void)
+{
+	output_chosen = TRUE;
+}
+
+/*
+ * is_of_kind:
+ * @obj: the answer to a change
+ * @kind: what was changed
+ *
+ * The answer to a comment, a review or a merge is about that, and its "id"
+ * is not one of @kind.
+ *
+ * Returns: %FALSE if @obj is no pull request or issue but should be one
+ */
+static gboolean
+is_of_kind(
+	JsonObject       *obj,
+	GctlResourceKind  kind
+){
+	if (kind != GCTL_RESOURCE_KIND_PR && kind != GCTL_RESOURCE_KIND_ISSUE)
+		return TRUE;
+	return json_object_has_member(obj, "number") ||
+	       json_object_has_member(obj, "iid");
+}
+
+/*
+ * print_as_chosen:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @kind: what was changed
+ * @text: the answer
+ * @root: (nullable): the same, parsed
+ *
+ * Prints the answer in the format of --output, if it is a resource.
+ */
+static void
+print_as_chosen(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlResourceKind  kind,
+	const gchar      *text,
+	JsonNode         *root
+){
+	static gboolean printed = FALSE;
+	GctlOutputFormatter *formatter;
+	g_autoptr(GPtrArray) resources = NULL;
+
+	if (root != NULL && JSON_NODE_HOLDS_ARRAY(root)) {
+		resources = gctl_forge_parse_list_output(forge, kind, text,
+		                                         NULL);
+	} else if (root != NULL && JSON_NODE_HOLDS_OBJECT(root)) {
+		JsonObject *obj;
+		GctlResource *resource;
+
+		obj = json_node_get_object(root);
+		resource = is_of_kind(obj, kind)
+			? gctl_forge_parse_get_output(forge, kind, text, NULL)
+			: NULL;
+		if (resource != NULL) {
+			resources = g_ptr_array_new_with_free_func(
+				(GDestroyNotify)gctl_resource_free);
+			g_ptr_array_add(resources, resource);
+		} else if (json_object_has_member(obj, "id")) {
+			g_printerr("note: the forge answered with something "
+			           "that has no form for --output; leave "
+			           "--output out to see it\n");
+		}
+	}
+	if (resources == NULL || resources->len == 0)
+		return;
+
+	/* `mirror add` with two URLs has two answers */
+	formatter = gctl_app_get_formatter(app);
+	if (printed && gctl_app_get_output_format(app) ==
+	               GCTL_OUTPUT_FORMAT_YAML)
+		g_print("---\n");
+	gctl_output_formatter_print_list(formatter, kind, resources);
+	printed = TRUE;
+}
+
+void
+gctl_cmd_print_change_answer(
+	GctlApp                 *app,
+	GctlForge               *forge,
+	GctlResourceKind         kind,
+	const GctlCommandResult *result
+){
+	g_autoptr(JsonParser) parser = NULL;
+	g_autofree gchar *cleaned = NULL;
+	const gchar *text;
+	JsonNode *root;
+
+	text = gctl_command_result_get_stdout(result);
+	if (text == NULL)
+		text = "";
+	parser = json_parser_new();
+	root = json_parser_load_from_data(parser, text, -1, NULL)
+		? json_parser_get_root(parser) : NULL;
+
+	if (output_chosen) {
+		print_as_chosen(app, forge, kind, text, root);
+		return;
+	}
+
+	/* GitLab gives the secret that registers a runner for the project */
+	if (root != NULL && JSON_NODE_HOLDS_OBJECT(root) &&
+	    json_object_has_member(json_node_get_object(root),
+	                           "runners_token")) {
+		json_object_remove_member(json_node_get_object(root),
+		                          "runners_token");
+		cleaned = json_to_string(root, FALSE);
+		gctl_output_write_answer(NULL, cleaned);
+		return;
+	}
+	gctl_output_write_answer(gctl_command_result_get_stdout_bytes(result),
+	                         text);
+}
+
 GctlCommandResult *
 gctl_cmd_send_verb(
 	GctlApp          *app,
@@ -2429,9 +2552,12 @@ gctl_cmd_execute_verb(
 			return 1;
 		}
 		gctl_output_formatter_print_resource(formatter, resource);
+	} else if (verb == GCTL_VERB_DIFF || verb == GCTL_VERB_LOG) {
+		gctl_output_write_answer(
+			gctl_command_result_get_stdout_bytes(result),
+			gctl_command_result_get_stdout(result));
 	} else {
-		if (verb != GCTL_VERB_DIFF && verb != GCTL_VERB_LOG &&
-		    !gctl_cmd_check_change_answer(result))
+		if (!gctl_cmd_check_change_answer(result))
 			return 1;
 		if (kind == GCTL_RESOURCE_KIND_MIRROR &&
 		    verb == GCTL_VERB_CREATE &&
@@ -2443,9 +2569,7 @@ gctl_cmd_execute_verb(
 		    !check_hook_events(
 		        gctl_forge_get_forge_type(forge), params, result))
 			return 1;
-		gctl_output_write_answer(
-			gctl_command_result_get_stdout_bytes(result),
-			gctl_command_result_get_stdout(result));
+		gctl_cmd_print_change_answer(app, forge, kind, result);
 	}
 
 	return 0;

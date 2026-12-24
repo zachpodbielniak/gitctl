@@ -1068,50 +1068,24 @@ test_table_display_width(void)
 	g_assert_nonnull(strstr(accent, "\nv1   e\xcc\x81      today\n"));
 }
 
-/* A long title is cut between characters, and the row fits 80 columns */
+/*
+ * A table that is no terminal's is whole: grep would not find what is cut.
+ * How a terminal's is cut is in test-cli-output.c.
+ */
 static void
-test_table_truncate(void)
+test_table_whole(void)
 {
-	static const gchar *pieces[] = {
-		"a", "\xc3\xa9", "\xe6\x97\xa5", "\xf0\x9f\x98\x80",
-		"e\xcc\x81", "x\xe6\x97\xa5"
-	};
-	guint i;
+	g_autofree gchar *title = NULL;
+	g_autofree gchar *output = NULL;
 
-	for (i = 0; i < G_N_ELEMENTS(pieces); i++) {
-		g_autoptr(GString) title = NULL;
-		g_autofree gchar *output = NULL;
-		g_auto(GStrv) lines = NULL;
-		const gchar *p;
-		const gchar *end;
-		guint width;
-
-		title = g_string_new(NULL);
-		while (title->len < 1500)
-			g_string_append(title, pieces[i]);
-		output = format_title(GCTL_OUTPUT_FORMAT_TABLE, title->str);
-		g_assert_true(g_utf8_validate(output, -1, NULL));
-
-		lines = g_strsplit(output, "\n", -1);
-		g_assert_true(g_str_has_suffix(lines[1], "  today"));
-		end = strstr(lines[1], "\xe2\x80\xa6");
-		g_assert_nonnull(end);
-		/* nothing of a character that has its accent cut off */
-		g_assert_false(g_str_has_suffix(pieces[i], "\x81") &&
-		               end[-1] == 'e');
-
-		width = 0;
-		for (p = lines[1]; *p != '\0'; p = g_utf8_next_char(p)) {
-			gunichar c;
-
-			c = g_utf8_get_char(p);
-			if (!g_unichar_iszerowidth(c))
-				width += g_unichar_iswide(c) ? 2 : 1;
-		}
-		/* a real terminal can have another width */
-		if (!isatty(STDOUT_FILENO))
-			g_assert_cmpuint(width, ==, 80);
+	if (isatty(STDOUT_FILENO)) {
+		g_test_skip("stdout is a terminal");
+		return;
 	}
+	title = g_strnfill(1500, 'x');
+	output = format_title(GCTL_OUTPUT_FORMAT_TABLE, title);
+	g_assert_nonnull(strstr(output, title));
+	g_assert_null(strstr(output, "\xe2\x80\xa6"));
 }
 
 static void
@@ -1211,8 +1185,8 @@ main(
 		test_text_multiline);
 	g_test_add_func("/output-formatter/table-display-width",
 		test_table_display_width);
-	g_test_add_func("/output-formatter/table-truncate",
-		test_table_truncate);
+	g_test_add_func("/output-formatter/table-whole",
+		test_table_whole);
 	g_test_add_func("/output-formatter/csv-lone-cr", test_csv_lone_cr);
 	g_test_add_func("/output-formatter/data-unchanged",
 		test_data_unchanged);

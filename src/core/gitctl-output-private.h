@@ -43,6 +43,25 @@ gctl_output_write(
 );
 
 /*
+ * gctl_output_set_data:
+ * @data: whether what g_print() is given from now on is JSON, YAML or CSV
+ *
+ * Those are UTF-8 in every locale, for the program that reads them.  Other
+ * text is converted to the character set of the console, which can lose
+ * characters.
+ */
+void
+gctl_output_set_data(gboolean data);
+
+/*
+ * gctl_output_is_data:
+ *
+ * Returns: what gctl_output_set_data() was given last, or %FALSE
+ */
+gboolean
+gctl_output_is_data(void);
+
+/*
  * gctl_output_write_answer:
  * @bytes: (nullable): what a forge sent
  * @text: (nullable): the same as valid UTF-8, for when @bytes is %NULL

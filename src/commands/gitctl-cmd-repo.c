@@ -1654,7 +1654,9 @@ cmd_repo_create(
 	if (pending->len == 0 && owner == NULL &&
 	    !gctl_cmd_check_change_answer(result))
 		goto out;
-	g_print("%s", gctl_command_result_get_stdout(result));
+	if (!gctl_app_get_dry_run(app))
+		gctl_cmd_print_change_answer(app, forge,
+			GCTL_RESOURCE_KIND_REPO, result);
 	if (pending->len == 0 &&
 	    (owner == NULL || gctl_app_get_dry_run(app)))
 	{
