@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-output-private.h"
 
 #include <json-glib/json-glib.h>
 #include <stdio.h>
@@ -76,44 +77,22 @@ state_color(
 	return "";
 }
 
-/*
- * reset_if_color:
- * @colorize: whether color output is enabled
- *
- * Returns the ANSI reset sequence if @colorize is %TRUE, else "".
- */
-static const gchar *
-reset_if_color(gboolean colorize)
-{
-	return colorize ? ANSI_RESET : "";
-}
-
 /* ── CSV quoting helper ───────────────────────────────────────────── */
 
 /*
- * csv_quote:
- * @value: (nullable): the string to quote
- *
- * Returns a properly quoted CSV field.  If @value contains commas,
- * double quotes, or newlines, the field is wrapped in double quotes
- * with internal double quotes doubled.
- *
- * Returns: (transfer full): the quoted string
+ * A field with a comma, a double quote or a line break (LF or CR) is
+ * wrapped in double quotes, and double quotes in it are doubled.
  */
-static gchar *
-csv_quote(const gchar *value)
+gchar *
+gctl_csv_quote(const gchar *value)
 {
 	GString *buf;
 
 	if (value == NULL)
 		return g_strdup("");
 
-	if (strchr(value, ',') == NULL &&
-	    strchr(value, '"') == NULL &&
-	    strchr(value, '\n') == NULL)
-	{
+	if (strpbrk(value, ",\"\n\r") == NULL)
 		return g_strdup(value);
-	}
 
 	buf = g_string_new("\"");
 	while (*value != '\0') {
@@ -223,7 +202,7 @@ get_resource_field(
 			 */
 			static _Thread_local gchar num_buf[32];
 
-			g_snprintf(num_buf, sizeof(num_buf), "#%d",
+			g_snprintf(num_buf, sizeof(num_buf), "#%" G_GINT64_FORMAT,
 			           gctl_resource_get_number(resource));
 			return num_buf;
 		}
@@ -311,7 +290,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar ci_buf[32];
 
-				g_snprintf(ci_buf, sizeof(ci_buf), "%d",
+				g_snprintf(ci_buf, sizeof(ci_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return ci_buf;
 			}
@@ -383,7 +362,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar notif_buf[32];
 
-				g_snprintf(notif_buf, sizeof(notif_buf), "%d",
+				g_snprintf(notif_buf, sizeof(notif_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return notif_buf;
 			}
@@ -417,7 +396,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar key_buf[32];
 
-				g_snprintf(key_buf, sizeof(key_buf), "%d",
+				g_snprintf(key_buf, sizeof(key_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return key_buf;
 			}
@@ -445,7 +424,7 @@ get_resource_field(
 			if (gctl_resource_get_number(resource) >= 0) {
 				static _Thread_local gchar hook_buf[32];
 
-				g_snprintf(hook_buf, sizeof(hook_buf), "%d",
+				g_snprintf(hook_buf, sizeof(hook_buf), "%" G_GINT64_FORMAT,
 				           gctl_resource_get_number(resource));
 				return hook_buf;
 			}
@@ -472,15 +451,6 @@ get_resource_field(
 }
 
 /*
- * format_as_table:
- * @self: the formatter
- * @resources: array of #GctlResource pointers
- *
- * Renders the resources as a padded, column-aligned table.
- *
- * Returns: (transfer full): the table string
- */
-/*
  * get_terminal_width:
  *
  * Returns the terminal width in columns, or 80 as a fallback.
@@ -496,12 +466,97 @@ get_terminal_width(void)
 	return 80;
 }
 
+/*
+ * char_width:
+ * @c: a character
+ *
+ * Returns: the number of terminal columns that @c takes
+ */
+static guint
+char_width(gunichar c)
+{
+	if (g_unichar_iszerowidth(c))
+		return 0;
+	return g_unichar_iswide(c) ? 2 : 1;
+}
+
+/*
+ * text_width:
+ * @text: a text in UTF-8 without control characters
+ *
+ * Returns: the number of terminal columns that @text takes
+ */
+static guint
+text_width(const gchar *text)
+{
+	guint width;
+
+	width = 0;
+	for (; *text != '\0'; text = g_utf8_next_char(text))
+		width += char_width(g_utf8_get_char(text));
+	return width;
+}
+
+/*
+ * append_cell:
+ * @buf: the row
+ * @text: the text of the cell
+ * @width: the width of the column
+ *
+ * Appends @text with spaces up to @width.  A longer text is cut between
+ * two characters and ends with an ellipsis.  Accents and other marks stay
+ * with the character before them.
+ */
+static void
+append_cell(
+	GString     *buf,
+	const gchar *text,
+	guint        width
+){
+	guint used;
+
+	used = text_width(text);
+	if (used <= width) {
+		g_string_append(buf, text);
+	} else {
+		const gchar *p;
+
+		used = 0;
+		for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+			guint w;
+
+			w = char_width(g_utf8_get_char(p));
+			if (used + w > width - 1)
+				break;
+			used += w;
+		}
+		g_string_append_len(buf, text, (gssize)(p - text));
+		g_string_append(buf, "\xe2\x80\xa6");
+		used++;
+	}
+
+	for (; used < width; used++)
+		g_string_append_c(buf, ' ');
+}
+
+/*
+ * format_as_table:
+ * @self: the formatter
+ * @resources: array of #GctlResource pointers
+ *
+ * Renders the resources as a padded, column-aligned table.  The cells go
+ * through gctl_text_for_terminal(), so none of them can move the cursor
+ * or start a line.
+ *
+ * Returns: (transfer full): the table string
+ */
 static gchar *
 format_as_table(
 	GctlOutputFormatter  *self,
 	GPtrArray            *resources
 ){
 	GString *buf;
+	g_autoptr(GPtrArray) cells = NULL;
 	const gchar **headers;
 	guint n_cols;
 	guint *widths;
@@ -524,18 +579,18 @@ format_as_table(
 	for (j = 0; j < n_cols; j++)
 		widths[j] = (guint)strlen(headers[j]);
 
+	cells = g_ptr_array_new_with_free_func(g_free);
 	for (i = 0; i < resources->len; i++) {
 		GctlResource *res;
 
 		res = (GctlResource *)g_ptr_array_index(resources, i);
 		for (j = 0; j < n_cols; j++) {
-			const gchar *val;
-			guint len;
+			gchar *cell;
 
-			val = get_resource_field(res, kind, j);
-			len = (val != NULL) ? (guint)g_utf8_strlen(val, -1) : 0;
-			if (len > widths[j])
-				widths[j] = len;
+			cell = gctl_text_for_terminal(
+				get_resource_field(res, kind, j), FALSE);
+			g_ptr_array_add(cells, cell);
+			widths[j] = MAX(widths[j], text_width(cell));
 		}
 	}
 
@@ -602,54 +657,30 @@ format_as_table(
 
 	/* Data rows */
 	for (i = 0; i < resources->len; i++) {
-		GctlResource *res;
-
-		res = (GctlResource *)g_ptr_array_index(resources, i);
 		for (j = 0; j < n_cols; j++) {
-			const gchar *val;
-			guint val_len;
-			gboolean is_last;
+			const gchar *cell;
+			const gchar *color;
 
-			val = get_resource_field(res, kind, j);
-			if (val == NULL)
-				val = "";
+			cell = (const gchar *)g_ptr_array_index(
+				cells, i * n_cols + j);
 
-			val_len = (guint)g_utf8_strlen(val, -1);
-			is_last = (j == n_cols - 1);
-
-			if (j > 0)
-				g_string_append(buf, "  ");
-
-			/*
-			 * Apply color to state columns:
-			 * col 2 for PR/Issue kinds.
-			 */
+			/* The state of a PR or an issue has a color */
+			color = "";
 			if (j == 2 &&
 			    (kind == GCTL_RESOURCE_KIND_PR ||
 			     kind == GCTL_RESOURCE_KIND_ISSUE))
-			{
-				g_string_append(buf, state_color(val, self->colorize));
-				if (val_len > widths[j] && !is_last) {
-					g_string_append_len(buf, val, (gssize)(widths[j] - 1));
-					g_string_append_c(buf, '\xe2'); /* UTF-8 ellipsis */
-					g_string_append_c(buf, '\x80');
-					g_string_append_c(buf, '\xa6');
-				} else if (is_last) {
-					g_string_append(buf, val);
-				} else {
-					g_string_append_printf(buf, "%-*s", (gint)widths[j], val);
-				}
-				g_string_append(buf, reset_if_color(self->colorize));
-			} else if (val_len > widths[j] && !is_last) {
-				/* Truncate with ellipsis */
-				g_string_append_len(buf, val, (gssize)(widths[j] - 1));
-				g_string_append(buf, "\xe2\x80\xa6");
-			} else if (is_last) {
-				/* Last column: no padding */
-				g_string_append(buf, val);
-			} else {
-				g_string_append_printf(buf, "%-*s", (gint)widths[j], val);
-			}
+				color = state_color(cell, self->colorize);
+
+			if (j > 0)
+				g_string_append(buf, "  ");
+			g_string_append(buf, color);
+			/* Last column: no padding and not cut */
+			if (j == n_cols - 1)
+				g_string_append(buf, cell);
+			else
+				append_cell(buf, cell, widths[j]);
+			if (*color != '\0')
+				g_string_append(buf, ANSI_RESET);
 		}
 		g_string_append_c(buf, '\n');
 	}
@@ -659,51 +690,102 @@ format_as_table(
 	return g_string_free(buf, FALSE);
 }
 
-/* ── JSON formatting ──────────────────────────────────────────────── */
+/* ── YAML scalars ─────────────────────────────────────────────────── */
 
 /*
- * yaml_scalar:
- * @value: (nullable): the value to render
+ * yaml_needs_escape:
+ * @c: a character
  *
- * Renders @value as a YAML scalar, quoting it when a plain scalar
- * would not survive a round trip.  Values such as a mirror's
- * "last_error" routinely contain ": ", which YAML would otherwise read
- * as a nested mapping and reject.
- *
- * Single quotes are used for the common case (internal quotes doubled);
- * values containing newlines fall back to a double-quoted scalar with
- * the line breaks escaped.  Plain values are emitted untouched so that
- * booleans and numbers keep their YAML types.
- *
- * Returns: (transfer full): the scalar, ready to append after "key: "
+ * Returns: %TRUE for a character that a YAML text cannot have, or that a
+ *     reader takes for a line break or a byte order mark.  Only a
+ *     double-quoted scalar can name it.
  */
-static gchar *
-yaml_scalar(const gchar *value)
+static gboolean
+yaml_needs_escape(gunichar c)
+{
+	return c < 0x20 || (c >= 0x7f && c < 0xa0) ||
+	       c == 0x2028 || c == 0x2029 || c == 0xfeff ||
+	       c == 0xfffe || c == 0xffff;
+}
+
+/*
+ * yaml_is_other_type:
+ * @value: a string that is not empty
+ *
+ * A reader takes some plain scalars for a null, a boolean, a number, a
+ * date or a merge key.  Which ones depends on the version of YAML: "no"
+ * and "1:30" are a boolean and a number only in 1.1.  This is what any of
+ * them does, and some strings more that look like a number.
+ *
+ * Returns: %TRUE if @value has to be quoted to stay a string
+ */
+static gboolean
+yaml_is_other_type(const gchar *value)
+{
+	static const gchar *words[] = {
+		"~", "null", "true", "false", "yes", "no", "on", "off",
+		"y", "n", "=", "<<", ".inf", "+.inf", "-.inf", ".nan", NULL
+	};
+	guint i;
+
+	for (i = 0; words[i] != NULL; i++) {
+		if (g_ascii_strcasecmp(value, words[i]) == 0)
+			return TRUE;
+	}
+
+	/* 12, 0x1f, 0o17, 1_000, 1e5, 1:30, 2026-01-31T10:00:00.5Z */
+	if (strchr("0123456789+-.", value[0]) == NULL)
+		return FALSE;
+	return strspn(value, "0123456789abcdefABCDEFxXoOtTzZ_+-.: ") ==
+	       strlen(value);
+}
+
+/*
+ * Plain where that is safe, else in single quotes (a quote in it is
+ * doubled).  Only a value with a character that needs an escape is
+ * written in double quotes.
+ */
+gchar *
+gctl_yaml_scalar(const gchar *value)
 {
 	static const gchar *indicators = "-?:,[]{}#&*!|>'\"%@`";
+	g_autofree gchar *valid = NULL;
 	GString *buf;
 	const gchar *p;
 	gsize len;
+	gboolean needs_escape;
 	gboolean needs_quote;
 
 	if (value == NULL || *value == '\0')
 		return g_strdup("''");
 
-	len = strlen(value);
+	/* YAML has no way to write a byte that is not UTF-8 */
+	valid = g_utf8_make_valid(value, -1);
 
-	/* Multi-line values only round trip as double-quoted scalars */
-	if (strpbrk(value, "\n\r") != NULL) {
+	needs_escape = FALSE;
+	for (p = valid; *p != '\0' && !needs_escape; p = g_utf8_next_char(p))
+		needs_escape = yaml_needs_escape(g_utf8_get_char(p));
+
+	if (needs_escape) {
 		buf = g_string_new("\"");
 
-		for (p = value; *p != '\0'; p++) {
-			switch (*p) {
-				case '\\': g_string_append(buf, "\\\\"); break;
-				case '"':  g_string_append(buf, "\\\""); break;
-				case '\n': g_string_append(buf, "\\n");  break;
-				case '\r': g_string_append(buf, "\\r");  break;
-				case '\t': g_string_append(buf, "\\t");  break;
-				default:   g_string_append_c(buf, *p);   break;
-			}
+		for (p = valid; *p != '\0'; p = g_utf8_next_char(p)) {
+			gunichar c;
+
+			c = g_utf8_get_char(p);
+			if (c == '\\' || c == '"')
+				g_string_append_printf(buf, "\\%c", (gchar)c);
+			else if (c == '\n')
+				g_string_append(buf, "\\n");
+			else if (c == '\r')
+				g_string_append(buf, "\\r");
+			else if (c == '\t')
+				g_string_append(buf, "\\t");
+			else if (yaml_needs_escape(c))
+				g_string_append_printf(buf, "\\u%04X",
+				                       (guint)c);
+			else
+				g_string_append_unichar(buf, c);
 		}
 
 		g_string_append_c(buf, '"');
@@ -712,23 +794,25 @@ yaml_scalar(const gchar *value)
 
 	/*
 	 * A plain scalar breaks on a leading indicator character, on
-	 * surrounding whitespace, on a comment marker, and on any ": "
-	 * or trailing ":" that would read as a mapping.
+	 * surrounding spaces, on a comment marker, and on any ": " or
+	 * trailing ":" that would read as a mapping.
 	 */
+	len = strlen(valid);
 	needs_quote =
-		strchr(indicators, value[0]) != NULL ||
-		g_ascii_isspace(value[0]) ||
-		g_ascii_isspace(value[len - 1]) ||
-		value[len - 1] == ':' ||
-		strstr(value, ": ") != NULL ||
-		strstr(value, " #") != NULL;
+		strchr(indicators, valid[0]) != NULL ||
+		valid[0] == ' ' ||
+		valid[len - 1] == ' ' ||
+		valid[len - 1] == ':' ||
+		strstr(valid, ": ") != NULL ||
+		strstr(valid, " #") != NULL ||
+		yaml_is_other_type(valid);
 
 	if (!needs_quote)
-		return g_strdup(value);
+		return g_steal_pointer(&valid);
 
 	buf = g_string_new("'");
 
-	for (p = value; *p != '\0'; p++) {
+	for (p = valid; *p != '\0'; p++) {
 		if (*p == '\'')
 			g_string_append_c(buf, '\'');
 		g_string_append_c(buf, *p);
@@ -738,6 +822,34 @@ yaml_scalar(const gchar *value)
 
 	return g_string_free(buf, FALSE);
 }
+
+/*
+ * append_yaml_field:
+ * @buf: the document
+ * @indent: spaces before the key
+ * @key: the key
+ * @value: (nullable): the value; %NULL leaves the field out
+ */
+static void
+append_yaml_field(
+	GString     *buf,
+	const gchar *indent,
+	const gchar *key,
+	const gchar *value
+){
+	g_autofree gchar *shown_key = NULL;
+	g_autofree gchar *shown_value = NULL;
+
+	if (value == NULL)
+		return;
+
+	shown_key = gctl_yaml_scalar(key);
+	shown_value = gctl_yaml_scalar(value);
+	g_string_append_printf(buf, "%s%s: %s\n",
+	                       indent, shown_key, shown_value);
+}
+
+/* ── JSON formatting ──────────────────────────────────────────────── */
 
 /*
  * sorted_extra_keys:
@@ -763,6 +875,37 @@ sorted_extra_keys(GctlResource *resource)
 	keys = g_hash_table_get_keys(extras);
 
 	return g_list_sort(keys, (GCompareFunc)g_strcmp0);
+}
+
+/*
+ * escape_c1:
+ * @json: (transfer full): a JSON text
+ *
+ * json-glib escapes the control characters up to U+001F, but a terminal
+ * obeys those from U+0080 to U+009F too.  They are only in strings.
+ *
+ * Returns: (transfer full): the same data without them
+ */
+static gchar *
+escape_c1(gchar *json)
+{
+	GString *out;
+	const gchar *p;
+
+	out = g_string_sized_new(strlen(json));
+	for (p = json; *p != '\0'; p++) {
+		/* in UTF-8 they are C2 80 to C2 9F */
+		if ((guchar)p[0] == 0xc2 && (guchar)p[1] >= 0x80 &&
+		    (guchar)p[1] < 0xa0) {
+			p++;
+			g_string_append_printf(out, "\\u%04x",
+				(guint)(guchar)*p);
+		} else {
+			g_string_append_c(out, *p);
+		}
+	}
+	g_free(json);
+	return g_string_free(out, FALSE);
 }
 
 /*
@@ -883,7 +1026,7 @@ format_as_json(GPtrArray *resources)
 
 	json_str = json_generator_to_data(gen, NULL);
 
-	return json_str;
+	return escape_c1(json_str);
 }
 
 /* ── YAML formatting ──────────────────────────────────────────────── */
@@ -892,9 +1035,10 @@ format_as_json(GPtrArray *resources)
  * format_as_yaml:
  * @resources: array of #GctlResource pointers
  *
- * Renders resources as simple key: value pairs separated by "---".
+ * Renders each resource as a YAML document, separated by "---", with the
+ * fields of format_as_json() in the same order.
  *
- * Returns: (transfer full): the YAML-ish string
+ * Returns: (transfer full): the YAML string
  */
 static gchar *
 format_as_yaml(GPtrArray *resources)
@@ -906,6 +1050,7 @@ format_as_yaml(GPtrArray *resources)
 
 	for (i = 0; i < resources->len; i++) {
 		GctlResource *res;
+		const gchar *title;
 
 		res = (GctlResource *)g_ptr_array_index(resources, i);
 
@@ -916,51 +1061,24 @@ format_as_yaml(GPtrArray *resources)
 			gctl_resource_kind_to_string(gctl_resource_get_kind(res)));
 
 		if (gctl_resource_get_number(res) >= 0) {
-			g_string_append_printf(buf, "number: %d\n",
+			g_string_append_printf(buf, "number: %" G_GINT64_FORMAT "\n",
 				gctl_resource_get_number(res));
 		}
 
-		{
-			g_autofree gchar *title = NULL;
-
-			title = yaml_scalar(gctl_resource_get_title(res));
-			g_string_append_printf(buf, "title: %s\n", title);
-		}
-
-		if (gctl_resource_get_state(res) != NULL) {
-			g_autofree gchar *state = NULL;
-
-			state = yaml_scalar(gctl_resource_get_state(res));
-			g_string_append_printf(buf, "state: %s\n", state);
-		}
-
-		if (gctl_resource_get_author(res) != NULL) {
-			g_autofree gchar *author = NULL;
-
-			author = yaml_scalar(gctl_resource_get_author(res));
-			g_string_append_printf(buf, "author: %s\n", author);
-		}
-
-		if (gctl_resource_get_url(res) != NULL) {
-			g_autofree gchar *url = NULL;
-
-			url = yaml_scalar(gctl_resource_get_url(res));
-			g_string_append_printf(buf, "url: %s\n", url);
-		}
-
-		if (gctl_resource_get_created_at(res) != NULL) {
-			g_autofree gchar *created = NULL;
-
-			created = yaml_scalar(gctl_resource_get_created_at(res));
-			g_string_append_printf(buf, "created_at: %s\n", created);
-		}
-
-		if (gctl_resource_get_updated_at(res) != NULL) {
-			g_autofree gchar *updated = NULL;
-
-			updated = yaml_scalar(gctl_resource_get_updated_at(res));
-			g_string_append_printf(buf, "updated_at: %s\n", updated);
-		}
+		title = gctl_resource_get_title(res);
+		append_yaml_field(buf, "", "title", title != NULL ? title : "");
+		append_yaml_field(buf, "", "state",
+			gctl_resource_get_state(res));
+		append_yaml_field(buf, "", "author",
+			gctl_resource_get_author(res));
+		append_yaml_field(buf, "", "description",
+			gctl_resource_get_description(res));
+		append_yaml_field(buf, "", "url",
+			gctl_resource_get_url(res));
+		append_yaml_field(buf, "", "created_at",
+			gctl_resource_get_created_at(res));
+		append_yaml_field(buf, "", "updated_at",
+			gctl_resource_get_updated_at(res));
 
 		/* Forge-specific fields, nested to match the JSON shape */
 		{
@@ -974,12 +1092,9 @@ format_as_yaml(GPtrArray *resources)
 
 				for (it = keys; it != NULL; it = it->next) {
 					const gchar *key = (const gchar *)it->data;
-					g_autofree gchar *val = NULL;
 
-					val = yaml_scalar(
+					append_yaml_field(buf, "  ", key,
 						gctl_resource_get_extra(res, key));
-					g_string_append_printf(buf, "  %s: %s\n",
-						key, val);
 				}
 			}
 		}
@@ -992,6 +1107,7 @@ format_as_yaml(GPtrArray *resources)
 
 /*
  * format_as_csv:
+ * @kind: the resource kind, which gives the columns
  * @resources: array of #GctlResource pointers
  *
  * Renders resources as CSV with a header row.  Fields are properly
@@ -1000,19 +1116,16 @@ format_as_yaml(GPtrArray *resources)
  * Returns: (transfer full): the CSV string
  */
 static gchar *
-format_as_csv(GPtrArray *resources)
-{
+format_as_csv(
+	GctlResourceKind  kind,
+	GPtrArray        *resources
+){
 	GString *buf;
 	guint n_cols;
 	const gchar **headers;
-	GctlResourceKind kind;
 	guint i;
 	guint j;
 
-	if (resources->len == 0)
-		return g_strdup("");
-
-	kind    = gctl_resource_get_kind((GctlResource *)g_ptr_array_index(resources, 0));
 	headers = get_columns_for_kind(kind, &n_cols);
 
 	buf = g_string_new(NULL);
@@ -1023,7 +1136,7 @@ format_as_csv(GPtrArray *resources)
 
 		if (j > 0)
 			g_string_append_c(buf, ',');
-		q = csv_quote(headers[j]);
+		q = gctl_csv_quote(headers[j]);
 		g_string_append(buf, q);
 	}
 	g_string_append_c(buf, '\n');
@@ -1040,7 +1153,7 @@ format_as_csv(GPtrArray *resources)
 			if (j > 0)
 				g_string_append_c(buf, ',');
 			val = get_resource_field(res, kind, j);
-			q = csv_quote(val);
+			q = gctl_csv_quote(val);
 			g_string_append(buf, q);
 		}
 		g_string_append_c(buf, '\n');
@@ -1090,6 +1203,29 @@ gctl_output_formatter_format_resources(
 	g_return_val_if_fail(GCTL_IS_OUTPUT_FORMATTER(self), NULL);
 	g_return_val_if_fail(resources != NULL, NULL);
 
+	/* Without a resource the kind is not known, and so no CSV header */
+	if (resources->len == 0) {
+		if (self->format == GCTL_OUTPUT_FORMAT_CSV)
+			return g_strdup("");
+		return gctl_output_formatter_format_list(
+			self, GCTL_RESOURCE_KIND_PR, resources);
+	}
+
+	return gctl_output_formatter_format_list(self,
+		gctl_resource_get_kind(
+			(GctlResource *)g_ptr_array_index(resources, 0)),
+		resources);
+}
+
+gchar *
+gctl_output_formatter_format_list(
+	GctlOutputFormatter  *self,
+	GctlResourceKind      kind,
+	GPtrArray            *resources
+){
+	g_return_val_if_fail(GCTL_IS_OUTPUT_FORMATTER(self), NULL);
+	g_return_val_if_fail(resources != NULL, NULL);
+
 	switch (self->format) {
 	case GCTL_OUTPUT_FORMAT_TABLE:
 		return format_as_table(self, resources);
@@ -1098,7 +1234,7 @@ gctl_output_formatter_format_resources(
 	case GCTL_OUTPUT_FORMAT_YAML:
 		return format_as_yaml(resources);
 	case GCTL_OUTPUT_FORMAT_CSV:
-		return format_as_csv(resources);
+		return format_as_csv(kind, resources);
 	default:
 		return format_as_table(self, resources);
 	}
@@ -1132,6 +1268,21 @@ gctl_output_formatter_print_resources(
 	g_return_if_fail(resources != NULL);
 
 	output = gctl_output_formatter_format_resources(self, resources);
+	g_print("%s", output);
+}
+
+void
+gctl_output_formatter_print_list(
+	GctlOutputFormatter  *self,
+	GctlResourceKind      kind,
+	GPtrArray            *resources
+){
+	g_autofree gchar *output = NULL;
+
+	g_return_if_fail(GCTL_IS_OUTPUT_FORMATTER(self));
+	g_return_if_fail(resources != NULL);
+
+	output = gctl_output_formatter_format_list(self, kind, resources);
 	g_print("%s", output);
 }
 

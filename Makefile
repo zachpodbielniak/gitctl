@@ -37,6 +37,7 @@ LIB_SRCS := \
 	src/core/gitctl-redact.c \
 	src/core/gitctl-context-resolver.c \
 	src/core/gitctl-config.c \
+	src/core/gitctl-output.c \
 	src/core/gitctl-output-formatter.c \
 	src/boxed/gitctl-command-result.c \
 	src/boxed/gitctl-forge-context.c \
@@ -44,6 +45,8 @@ LIB_SRCS := \
 	src/boxed/gitctl-http-request.c \
 	src/interfaces/gitctl-forge.c \
 	src/commands/gitctl-cmd-dispatch.c \
+	src/commands/gitctl-cmd-prepare.c \
+	src/commands/gitctl-cmd-list.c \
 	src/commands/gitctl-cmd-pr.c \
 	src/commands/gitctl-cmd-issue.c \
 	src/commands/gitctl-cmd-repo.c \

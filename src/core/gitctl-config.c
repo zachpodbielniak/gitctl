@@ -500,30 +500,26 @@ token_host(
 /*
  * parse_output_format:
  * @str: the output format string from the config file
+ * @format: (out): where the format goes
  *
- * Parses a string into a #GctlOutputFormat.  Returns
- * GCTL_OUTPUT_FORMAT_TABLE if the string is unrecognised.
+ * Returns: %TRUE if @str is a format; @format is left alone if not
  */
-static GctlOutputFormat
-parse_output_format(const gchar *str)
-{
-	g_autofree gchar *shown = NULL;
-
-	if (str == NULL)
-		return GCTL_OUTPUT_FORMAT_TABLE;
-
+static gboolean
+parse_output_format(
+	const gchar      *str,
+	GctlOutputFormat *format
+){
 	if (g_ascii_strcasecmp(str, "table") == 0)
-		return GCTL_OUTPUT_FORMAT_TABLE;
-	if (g_ascii_strcasecmp(str, "json") == 0)
-		return GCTL_OUTPUT_FORMAT_JSON;
-	if (g_ascii_strcasecmp(str, "yaml") == 0)
-		return GCTL_OUTPUT_FORMAT_YAML;
-	if (g_ascii_strcasecmp(str, "csv") == 0)
-		return GCTL_OUTPUT_FORMAT_CSV;
-
-	shown = gctl_arg_for_message(str);
-	g_warning("gitctl: unknown output format '%s', using 'table'", shown);
-	return GCTL_OUTPUT_FORMAT_TABLE;
+		*format = GCTL_OUTPUT_FORMAT_TABLE;
+	else if (g_ascii_strcasecmp(str, "json") == 0)
+		*format = GCTL_OUTPUT_FORMAT_JSON;
+	else if (g_ascii_strcasecmp(str, "yaml") == 0)
+		*format = GCTL_OUTPUT_FORMAT_YAML;
+	else if (g_ascii_strcasecmp(str, "csv") == 0)
+		*format = GCTL_OUTPUT_FORMAT_CSV;
+	else
+		return FALSE;
+	return TRUE;
 }
 
 /*
@@ -549,14 +545,42 @@ populate_defaults(GctlConfig *self)
 }
 
 /*
+ * scalar_setting:
+ * @root_map: the root #YamlMapping from the config file
+ * @key: a top-level key whose value is a string
+ *
+ * A list or a mapping there is not used, and a warning says so.
+ *
+ * Returns: (transfer none) (nullable): the value, or %NULL if @key is
+ *     missing, has no value or not a string
+ */
+static const gchar *
+scalar_setting(
+	YamlMapping *root_map,
+	const gchar *key
+){
+	YamlNode *node;
+
+	node = yaml_mapping_get_member(root_map, key);
+	if (node == NULL || yaml_node_is_null(node))
+		return NULL;
+	if (yaml_node_get_node_type(node) != YAML_NODE_SCALAR) {
+		g_warning("gitctl: '%s' is not a string, so it is not used",
+		          key);
+		return NULL;
+	}
+	return yaml_node_get_string(node);
+}
+
+/*
  * apply_scalar_overrides:
  * @self: a #GctlConfig
  * @root_map: the root #YamlMapping from the config file
  *
  * Reads optional top-level scalar keys ("output", "remote",
- * "default_forge") from @root_map and overrides the corresponding
- * fields on @self.  Missing keys are silently ignored so the
- * previously-loaded defaults remain intact.
+ * "default_branch", "default_forge") from @root_map and overrides the
+ * corresponding fields on @self.  A missing key leaves the value of the
+ * earlier files, and so does one that is not valid, with a warning.
  */
 static void
 apply_scalar_overrides(
@@ -566,26 +590,33 @@ apply_scalar_overrides(
 	const gchar *val;
 
 	/* output format */
-	val = yaml_mapping_get_string_member(root_map, "output");
-	if (val != NULL)
-		self->default_output_format = parse_output_format(val);
+	val = scalar_setting(root_map, "output");
+	if (val != NULL &&
+	    !parse_output_format(val, &self->default_output_format)) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(val);
+		g_warning("gitctl: unknown output format '%s' in output, "
+		          "keeping default (valid: table, json, yaml, csv)",
+		          shown);
+	}
 
 	/* default remote */
-	val = yaml_mapping_get_string_member(root_map, "remote");
+	val = scalar_setting(root_map, "remote");
 	if (val != NULL) {
 		g_free(self->default_remote);
 		self->default_remote = g_strdup(val);
 	}
 
 	/* default branch for new repos */
-	val = yaml_mapping_get_string_member(root_map, "default_branch");
+	val = scalar_setting(root_map, "default_branch");
 	if (val != NULL) {
 		g_free(self->default_branch);
 		self->default_branch = g_strdup(val);
 	}
 
 	/* default forge */
-	val = yaml_mapping_get_string_member(root_map, "default_forge");
+	val = scalar_setting(root_map, "default_forge");
 	if (val != NULL) {
 		GctlForgeType ft;
 
@@ -2893,4 +2924,108 @@ gctl_config_get_alias(
 	g_return_val_if_fail(alias != NULL, NULL);
 
 	return (const gchar *)g_hash_table_lookup(self->aliases, alias);
+}
+
+/*
+ * compare_names:
+ *
+ * The GCompareFunc for an array of strings.
+ */
+static gint
+compare_names(
+	gconstpointer a,
+	gconstpointer b
+){
+	return g_strcmp0(*(const gchar * const *)a, *(const gchar * const *)b);
+}
+
+gchar **
+gctl_config_list_aliases(GctlConfig *self)
+{
+	GPtrArray *names;
+	GHashTableIter iter;
+	gpointer name;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	names = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, self->aliases);
+	while (g_hash_table_iter_next(&iter, &name, NULL))
+		g_ptr_array_add(names, g_strdup((const gchar *)name));
+	g_ptr_array_sort(names, compare_names);
+	g_ptr_array_add(names, NULL);
+	return (gchar **)g_ptr_array_free(names, FALSE);
+}
+
+/*
+ * escape_comments:
+ * @text: the text of an alias
+ *
+ * g_shell_parse_argv() takes a '#' at the start of a word for a comment,
+ * and drops the rest.  In an alias it is a part of the command, such as
+ * an issue number or a color, so each one outside of quotes gets a
+ * backslash.
+ *
+ * Returns: (transfer full): @text without a comment for the parser
+ */
+static gchar *
+escape_comments(const gchar *text)
+{
+	GString *out;
+	const gchar *p;
+	gchar quote;
+
+	out = g_string_new(NULL);
+	quote = '\0';
+	for (p = text; *p != '\0'; p++) {
+		if (quote == '\0' && *p == '#')
+			g_string_append_c(out, '\\');
+		g_string_append_c(out, *p);
+
+		/* no backslash escapes anything in single quotes */
+		if (*p == '\\' && quote != '\'' && p[1] != '\0')
+			g_string_append_c(out, *++p);
+		else if (quote != '\0')
+			quote = *p == quote ? '\0' : quote;
+		else if (*p == '\'' || *p == '"')
+			quote = *p;
+	}
+	return g_string_free(out, FALSE);
+}
+
+gboolean
+gctl_config_split_alias(
+	GctlConfig    *self,
+	const gchar   *alias,
+	gchar       ***words,
+	GError       **error
+){
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *shown = NULL;
+	g_autoptr(GError) split_error = NULL;
+	const gchar *value;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), FALSE);
+	g_return_val_if_fail(alias != NULL && words != NULL, FALSE);
+
+	*words = NULL;
+	value = gctl_config_get_alias(self, alias);
+	g_return_val_if_fail(value != NULL, FALSE);
+
+	text = escape_comments(value);
+	if (g_shell_parse_argv(text, NULL, words, &split_error))
+		return TRUE;
+
+	/* GLib's message has the whole text, which can have a token in it */
+	shown = gctl_arg_for_message(alias);
+	if (g_error_matches(split_error, G_SHELL_ERROR,
+	                    G_SHELL_ERROR_EMPTY_STRING))
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+		            "alias '%s' has no command", shown);
+	else
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+		            "alias '%s' has a quote or a backslash that is not "
+		            "closed; its text is split like a shell command, so "
+		            "write a plain ' as \"'\" or \\'", shown);
+	return FALSE;
 }

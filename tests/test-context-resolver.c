@@ -143,9 +143,12 @@ test_resolver_resolve_no_remote_no_forge(void)
 	/*
 	 * No forced forge, but the config has a default_forge (GITHUB
 	 * from populate_defaults).  The resolver should fall back to
-	 * it and return a context with the default host.
+	 * it and return a context with the default host.  That is for a
+	 * place without a repository, whatever the tests run in.
 	 */
+	g_setenv("GIT_DIR", "/nonexistent", TRUE);
 	ctx = gctl_context_resolver_resolve(resolver, "bogus-remote", &error);
+	g_unsetenv("GIT_DIR");
 
 	g_assert_nonnull(ctx);
 	g_assert_no_error(error);
@@ -538,18 +541,17 @@ test_resolver_invalid_remote(void)
 	resolver = gctl_context_resolver_new(config);
 
 	/*
-	 * Ask for a remote that does not exist.  The resolver falls
-	 * back to the config's default_forge (GITHUB) and returns a
-	 * valid context rather than failing.
+	 * Ask for a remote that does not exist, in a repository that has
+	 * another one.  The default forge must not take its place: that
+	 * is another server than the checkout's (VENTURE #1004).
 	 */
 	ctx = gctl_context_resolver_resolve(resolver, "upstream", &error);
 
 	g_unsetenv("GIT_DIR");
 
-	g_assert_nonnull(ctx);
-	g_assert_no_error(error);
-	g_assert_cmpint(gctl_forge_context_get_forge_type(ctx), ==,
-	                GCTL_FORGE_TYPE_GITHUB);
+	g_assert_null(ctx);
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_NO_REMOTE);
+	g_assert_nonnull(strstr(error->message, "(remotes: origin)"));
 
 	cleanup_temp_repo(tmpdir);
 }

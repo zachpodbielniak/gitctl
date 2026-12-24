@@ -479,21 +479,6 @@ gctl_executor_run(
 	out_text = bytes_to_text(out_bytes);
 	err_text = error_text(err_bytes, argv);
 
-	/* Check for user interruption.
-	 * g_interrupted is defined in main.c and exported via --export-dynamic.
-	 * We use a weak reference so the library links cleanly on its own;
-	 * the symbol is resolved at load time when linked into the gitctl
-	 * executable. */
-	{
-		extern volatile sig_atomic_t g_interrupted __attribute__((weak));
-		if (&g_interrupted != NULL && g_interrupted) {
-			g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_GENERAL,
-			                    "Interrupted");
-			/* result may be partially valid -- return NULL to signal error */
-			return NULL;
-		}
-	}
-
 	if (g_subprocess_get_if_signaled(proc))
 		exit_code = 128 + g_subprocess_get_term_sig(proc);
 	else if (g_subprocess_get_if_exited(proc))

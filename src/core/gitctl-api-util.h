@@ -13,6 +13,7 @@
 #endif
 
 #include <glib.h>
+#include <json-glib/json-glib.h>
 #include "gitctl-enums.h"
 #include "gitctl-types.h"
 
@@ -105,6 +106,22 @@ gctl_api_rename_params(
 );
 
 gchar *
+gctl_api_json_add_list(
+	gchar        *object,
+	const gchar  *key,
+	const gchar  *csv,
+	gboolean      as_numbers
+);
+
+gboolean
+gctl_api_check_merge_method(
+	const gchar         *forge_name,
+	const gchar         *method,
+	const gchar * const *methods,
+	GError             **error
+);
+
+gchar *
 gctl_api_gitea_repo_edit_json(
 	GHashTable   *params,
 	const gchar  *forge_name,
@@ -148,6 +165,10 @@ gctl_api_make_request(
 	GHashTable        *params,
 	const gchar       *body
 );
+
+/* the root of an answer: a list, or an object with one */
+JsonArray *
+gctl_api_find_list(JsonNode *root);
 
 G_END_DECLS
 

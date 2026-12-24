@@ -898,6 +898,36 @@ new_message(
 }
 
 /*
+ * read_page_headers:
+ * @msg: a message with its answer
+ * @page: (out): what it says about other pages
+ */
+static void
+read_page_headers(
+	SoupMessage  *msg,
+	GctlHttpPage *page
+){
+	SoupMessageHeaders *headers;
+	const gchar *links;
+	const gchar *total;
+
+	headers = soup_message_get_response_headers(msg);
+	links = soup_message_headers_get_list(headers, "Link");
+	page->status = soup_message_get_status(msg);
+	page->has_links = links != NULL;
+	page->has_next = links != NULL &&
+		(strstr(links, "rel=\"next\"") != NULL ||
+		 strstr(links, "rel=next") != NULL);
+
+	/* the second one is GitLab's */
+	total = soup_message_headers_get_one(headers, "X-Total-Count");
+	if (total == NULL)
+		total = soup_message_headers_get_one(headers, "X-Total");
+	page->total = total != NULL && g_ascii_isdigit(total[0])
+		? g_ascii_strtoll(total, NULL, 10) : -1;
+}
+
+/*
  * send_following:
  * @self: a #GctlHttpClient
  * @request: the request
@@ -908,6 +938,7 @@ new_message(
  * @out_without_token: (out) (transfer full): the origin of the last
  *     address if a redirect led to where @request's credentials do not
  *     belong, else %NULL
+ * @page: (out) (optional): what the last answer says about other pages
  * @out_after_write: (out): whether the server answered a write with 303,
  *     so that it may have handled it, also if this fails
  * @error: (nullable): return location for a #GError
@@ -931,6 +962,7 @@ send_following(
 	gboolean                follow,
 	SoupStatus             *out_status,
 	gchar                 **out_without_token,
+	GctlHttpPage           *page,
 	gboolean               *out_after_write,
 	GError                **error
 ){
@@ -1039,6 +1071,8 @@ send_following(
 			if (!keeps)
 				*out_without_token =
 					gctl_http_uri_origin(current);
+			if (page != NULL)
+				read_page_headers(msg, page);
 			return (GBytes *)g_steal_pointer(&response);
 		}
 
@@ -1356,12 +1390,21 @@ gctl_http_client_send(
 		self, request, forge_type, NULL, error);
 }
 
-GctlCommandResult *
-gctl_http_client_send_for_answer(
+/*
+ * send_request:
+ * @answer: (out) (optional): more about the answer; a redirect is an error
+ *     then
+ * @page: (out) (optional): what the answer says about other pages
+ *
+ * Does the work of gctl_http_client_send() and its variants.
+ */
+static GctlCommandResult *
+send_request(
 	GctlHttpClient         *self,
 	const GctlHttpRequest  *request,
 	GctlForgeType           forge_type,
 	GctlHttpAnswer         *answer,
+	GctlHttpPage           *page,
 	GError                **error
 ){
 	g_autoptr(GBytes) response = NULL;
@@ -1383,6 +1426,10 @@ gctl_http_client_send_for_answer(
 
 	if (answer != NULL)
 		memset(answer, 0, sizeof *answer);
+	if (page != NULL) {
+		memset(page, 0, sizeof *page);
+		page->total = -1;
+	}
 
 	g_return_val_if_fail(GCTL_IS_HTTP_CLIENT(self), NULL);
 	g_return_val_if_fail(request != NULL, NULL);
@@ -1436,7 +1483,8 @@ gctl_http_client_send_for_answer(
 	status = SOUP_STATUS_NONE;
 	timer = g_timer_new();
 	response = send_following(self, request, forge_type, choice.token,
-		answer == NULL, &status, &without_token, &after_write, error);
+		answer == NULL, &status, &without_token, page, &after_write,
+		error);
 	g_timer_stop(timer);
 	if (answer != NULL) {
 		answer->status = status;
@@ -1456,8 +1504,14 @@ gctl_http_client_send_for_answer(
 		? g_utf8_make_valid((const gchar *)data, (gssize)len)
 		: g_strdup("");
 	/* made for an error only: every branch that prints it is one */
-	if (status >= 400)
+	if (status >= 400) {
 		shown_answer = gctl_text_for_message(stdout_text, TRUE);
+		if (shown_answer[strspn(shown_answer, " \t\r\n")] == '\0') {
+			g_free(shown_answer);
+			shown_answer = g_strdup_printf("HTTP %u %s", status,
+				soup_status_get_phrase(status));
+		}
+	}
 
 	if (without_token != NULL &&
 	    (status == SOUP_STATUS_UNAUTHORIZED ||
@@ -1526,10 +1580,33 @@ gctl_http_client_send_for_answer(
 			stderr_text,
 			(const gchar * const *)argv,
 			g_timer_elapsed(timer, NULL));
+		gctl_command_result_set_stdout_bytes(result, response);
 		g_free(stdout_text);
 		g_free(stderr_text);
 		return result;
 	}
+}
+
+GctlCommandResult *
+gctl_http_client_send_for_answer(
+	GctlHttpClient         *self,
+	const GctlHttpRequest  *request,
+	GctlForgeType           forge_type,
+	GctlHttpAnswer         *answer,
+	GError                **error
+){
+	return send_request(self, request, forge_type, answer, NULL, error);
+}
+
+GctlCommandResult *
+gctl_http_client_send_for_page(
+	GctlHttpClient         *self,
+	const GctlHttpRequest  *request,
+	GctlForgeType           forge_type,
+	GctlHttpPage           *page,
+	GError                **error
+){
+	return send_request(self, request, forge_type, NULL, page, error);
 }
 
 void

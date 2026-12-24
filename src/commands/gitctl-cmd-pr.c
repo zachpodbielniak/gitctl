@@ -82,13 +82,13 @@ cmd_pr_list(
 
 	GOptionEntry entries[] = {
 		{ "state", 's', 0, G_OPTION_ARG_STRING, &state,
-		  "Filter by state (open/closed/all)", "STATE" },
+		  "Filter by state (open/closed/merged/all)", "STATE" },
 		{ "limit", 'l', 0, G_OPTION_ARG_INT, &limit,
 		  "Maximum number of results (default: 30)", "N" },
 		{ "author", 'a', 0, G_OPTION_ARG_STRING, &author,
 		  "Filter by author", "USER" },
 		{ "label", 'L', 0, G_OPTION_ARG_STRING, &label,
-		  "Filter by label", "LABEL" },
+		  "Only with all of these labels (comma-separated)", "LABEL" },
 		{ "assignee", 'A', 0, G_OPTION_ARG_STRING, &assignee,
 		  "Filter by assignee", "USER" },
 		{ "pager", 0, 0, G_OPTION_ARG_NONE, &use_pager,
@@ -236,6 +236,12 @@ cmd_pr_create(
 		return 1;
 	}
 
+	if (title == NULL || title[0] == '\0')
+	{
+		g_printerr("error: --title is required\n");
+		return 1;
+	}
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	if (title != NULL)
@@ -298,9 +304,9 @@ cmd_pr_edit(
 		{ "body", 'b', 0, G_OPTION_ARG_STRING, &body,
 		  "New body", "BODY" },
 		{ "assignee", 'a', 0, G_OPTION_ARG_STRING, &assignee,
-		  "Set assignee", "USER" },
+		  "Set the assignees, separated by commas; '' for none", "USERS" },
 		{ "label", 'l', 0, G_OPTION_ARG_STRING, &label,
-		  "Set label", "LABEL" },
+		  "Set the labels, separated by commas; '' for none", "LABELS" },
 		{ NULL }
 	};
 
@@ -314,6 +320,13 @@ cmd_pr_edit(
 	{
 		g_printerr("error: pull request number required\n");
 		g_printerr("Usage: gitctl pr edit <number> [options]\n");
+		return 1;
+	}
+
+	if (title == NULL && body == NULL && assignee == NULL && label == NULL)
+	{
+		g_printerr("error: nothing to change was given; no request was "
+		           "sent\n");
 		return 1;
 	}
 
@@ -452,7 +465,7 @@ cmd_pr_merge(
 
 	GOptionEntry entries[] = {
 		{ "method", 'm', 0, G_OPTION_ARG_STRING, &method,
-		  "Merge method (merge/rebase/squash)", "METHOD" },
+		  "Merge method (merge/squash/rebase; default: merge)", "METHOD" },
 		{ NULL }
 	};
 
@@ -567,6 +580,12 @@ cmd_pr_comment(
 		return 1;
 	}
 
+	if (body == NULL || body[0] == '\0')
+	{
+		g_printerr("error: --body is required\n");
+		return 1;
+	}
+
 	pr_number = argv[1];
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
@@ -632,6 +651,19 @@ cmd_pr_review(
 		g_printerr("error: pull request number required\n");
 		g_printerr("Usage: gitctl pr review <number> "
 		           "[--approve|--request-changes|--comment] [--body TEXT]\n");
+		return 1;
+	}
+
+	/* one of them must not win over the other without a word */
+	if (approve + request_changes + comment_only > 1)
+	{
+		g_printerr("error: --approve, --request-changes and --comment "
+		           "exclude each other; no request was sent\n");
+		return 1;
+	}
+	if (!approve && (body == NULL || body[0] == '\0'))
+	{
+		g_printerr("error: a review needs --approve or a --body\n");
 		return 1;
 	}
 

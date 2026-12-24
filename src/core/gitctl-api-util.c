@@ -672,6 +672,76 @@ gctl_api_rename_params(
 }
 
 /**
+ * gctl_api_json_add_list:
+ * @object: (transfer full) (nullable): a JSON object, or %NULL for none
+ * @key: the member to add
+ * @csv: (nullable): the elements, separated by commas; "" is an empty
+ *     list, %NULL adds nothing
+ * @as_numbers: write an element as a number if it is one
+ *
+ * Adds an array to an object that was built as text.
+ *
+ * Returns: (transfer full) (nullable): the object with the member
+ */
+gchar *
+gctl_api_json_add_list(
+	gchar        *object,
+	const gchar  *key,
+	const gchar  *csv,
+	gboolean      as_numbers
+){
+	g_autofree gchar *old = object;
+	g_autofree gchar *list = NULL;
+	gsize len;
+
+	if (csv == NULL)
+		return (gchar *)g_steal_pointer(&old);
+
+	if (as_numbers && strspn(csv, G_CSET_DIGITS ",") == strlen(csv))
+		list = g_strdup_printf("[%s]", csv);
+	else
+		list = gctl_api_json_csv_array(csv);
+
+	len = old != NULL ? strlen(old) : 0;
+	if (len < 3)
+		return g_strdup_printf("{\"%s\":%s}", key, list);
+	return g_strdup_printf("%.*s,\"%s\":%s}", (gint)(len - 1), old, key,
+	                       list);
+}
+
+/**
+ * gctl_api_check_merge_method:
+ * @forge_name: the forge's display name
+ * @method: (nullable): what the user asked for
+ * @methods: (array zero-terminated=1): what the forge has
+ * @error: (nullable): return location for a #GError
+ *
+ * A method the forge does not have must not become its default: a merge
+ * cannot be taken back (VENTURE #1006).
+ *
+ * Returns: %FALSE with @error set if the forge does not have @method
+ */
+gboolean
+gctl_api_check_merge_method(
+	const gchar         *forge_name,
+	const gchar         *method,
+	const gchar * const *methods,
+	GError             **error
+){
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *known = NULL;
+
+	if (method == NULL || g_strv_contains(methods, method))
+		return TRUE;
+	shown = gctl_arg_for_message(method);
+	known = g_strjoinv(", ", (gchar **)methods);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		"unknown merge method '%s' (valid on %s: %s); nothing was "
+		"merged", shown, forge_name, known);
+	return FALSE;
+}
+
+/**
  * gctl_api_gitea_repo_edit_json:
  * @params: (nullable): the repo edit params: `description`,
  *     `default_branch`, `visibility` ("public" or "private"),
@@ -1053,6 +1123,284 @@ first_string(
 	return NULL;
 }
 
+/*
+ * id_text:
+ * @obj: a JSON object
+ *
+ * Returns: (transfer full) (nullable): its "id"; GitHub writes that of a
+ *     notification as a string
+ */
+static gchar *
+id_text(JsonObject *obj)
+{
+	const gchar *text;
+
+	text = json_string_member(obj, "id");
+	if (text != NULL)
+		return g_strdup(text);
+	if (!json_member_is_set(obj, "id"))
+		return NULL;
+	return g_strdup_printf("%" G_GINT64_FORMAT, json_int_member(obj, "id"));
+}
+
+/*
+ * parse_people_and_state:
+ * @res: the resource
+ * @obj: the JSON object it comes from
+ *
+ * Sets the author and the state, which most kinds have.
+ */
+static void
+parse_people_and_state(
+	GctlResource *res,
+	JsonObject   *obj
+){
+	static const gchar * const states[] = {
+		"state", "status", "visibility", NULL
+	};
+	static const gchar * const people[] = {
+		"user", "author", "actor", "trigger_user", NULL
+	};
+	const gchar *val;
+	guint i;
+
+	val = first_string(obj, states);
+	if (val != NULL)
+		gctl_resource_set_state(res, val);
+
+	val = NULL;
+	for (i = 0; val == NULL && people[i] != NULL; i++) {
+		val = nested_string(obj, people[i], "login");
+		if (val == NULL)
+			val = nested_string(obj, people[i], "username");
+	}
+	if (val != NULL)
+		gctl_resource_set_author(res, val);
+}
+
+/*
+ * parse_ci:
+ * @res: the resource
+ * @obj: a workflow run or a pipeline
+ *
+ * The state is how the run ended, once it has: GitHub and Gitea say only
+ * "completed" in "status".
+ */
+static void
+parse_ci(
+	GctlResource *res,
+	JsonObject   *obj
+){
+	static const gchar * const titles[] = {
+		"display_title", "title", "name", "source", NULL
+	};
+	static const gchar * const branches[] = {
+		"head_branch", "prettyref", "ref", NULL
+	};
+	static const gchar * const numbers[] = {
+		"run_number", "index_in_repo", "iid", NULL
+	};
+	const gchar *val;
+	guint i;
+
+	val = first_string(obj, titles);
+	if (val != NULL)
+		gctl_resource_set_title(res, val);
+	val = json_string_member(obj, "conclusion");
+	if (val != NULL && val[0] != '\0')
+		gctl_resource_set_state(res, val);
+	val = first_string(obj, branches);
+	if (val != NULL)
+		gctl_resource_set_extra(res, "branch", val);
+	val = json_string_member(obj, "event");
+	if (val != NULL)
+		gctl_resource_set_extra(res, "event", val);
+
+	/* the number on the page of the run, which is not the id */
+	for (i = 0; numbers[i] != NULL; i++) {
+		g_autofree gchar *number = NULL;
+
+		if (!json_member_is_set(obj, numbers[i]))
+			continue;
+		number = g_strdup_printf("%" G_GINT64_FORMAT,
+			json_int_member(obj, numbers[i]));
+		gctl_resource_set_extra(res, "run_number", number);
+		break;
+	}
+
+	/* Forgejo's names */
+	val = json_string_member(obj, "created");
+	if (val != NULL && gctl_resource_get_created_at(res) == NULL)
+		gctl_resource_set_created_at(res, val);
+	val = json_string_member(obj, "updated");
+	if (val != NULL && gctl_resource_get_updated_at(res) == NULL)
+		gctl_resource_set_updated_at(res, val);
+}
+
+/*
+ * parse_notification:
+ * @res: the resource
+ * @obj: a notification, or a to-do item of GitLab
+ */
+static void
+parse_notification(
+	GctlResource *res,
+	JsonObject   *obj
+){
+	const gchar *type;
+	const gchar *val;
+
+	val = nested_string(obj, "subject", "title");
+	if (val == NULL)
+		val = nested_string(obj, "target", "title");
+	if (val != NULL)
+		gctl_resource_set_title(res, val);
+	type = nested_string(obj, "subject", "type");
+	if (type == NULL)
+		type = json_string_member(obj, "target_type");
+	if (type != NULL)
+		gctl_resource_set_extra(res, "subject_type", type);
+	val = nested_string(obj, "repository", "full_name");
+	if (val == NULL)
+		val = nested_string(obj, "project", "path_with_namespace");
+	if (val != NULL)
+		gctl_resource_set_extra(res, "repo", val);
+
+	val = nested_string(obj, "subject", "html_url");
+	if (val == NULL || val[0] == '\0')
+		val = json_string_member(obj, "target_url");
+	if (val != NULL) {
+		gctl_resource_set_url(res, val);
+		return;
+	}
+
+	/* GitHub gives the address in the API only, which ends in a number */
+	val = nested_string(obj, "repository", "html_url");
+	if (val != NULL) {
+		g_autofree gchar *page = NULL;
+		const gchar *api;
+		const gchar *number;
+
+		api = nested_string(obj, "subject", "url");
+		number = api != NULL ? strrchr(api, '/') : NULL;
+		if (number != NULL && g_ascii_isdigit(number[1]) &&
+		    (g_strcmp0(type, "PullRequest") == 0 ||
+		     g_strcmp0(type, "Issue") == 0))
+			page = g_strconcat(val, type[0] == 'P'
+				? "/pull" : "/issues", number, NULL);
+		gctl_resource_set_url(res, page != NULL ? page : val);
+	}
+}
+
+/*
+ * parse_webhook:
+ * @res: the resource
+ * @obj: a webhook
+ */
+static void
+parse_webhook(
+	GctlResource *res,
+	JsonObject   *obj
+){
+	g_autoptr(GString) events = NULL;
+	JsonNode *node;
+	const gchar *val;
+	gboolean flag;
+
+	val = nested_string(obj, "config", "url");
+	if (val == NULL)
+		val = json_string_member(obj, "url");
+	if (val != NULL)
+		gctl_resource_set_url(res, val);
+
+	events = g_string_new(NULL);
+	node = json_object_get_member(obj, "events");
+	if (node != NULL && JSON_NODE_HOLDS_ARRAY(node)) {
+		JsonArray *list;
+		guint i;
+
+		list = json_node_get_array(node);
+		for (i = 0; i < json_array_get_length(list); i++) {
+			JsonNode *item;
+
+			item = json_array_get_element(list, i);
+			if (JSON_NODE_HOLDS_VALUE(item) &&
+			    json_node_get_value_type(item) == G_TYPE_STRING)
+				g_string_append_printf(events, "%s%s",
+					events->len > 0 ? "," : "",
+					json_node_get_string(item));
+		}
+	} else {
+		JsonObjectIter iter;
+
+		/* GitLab has a flag for each: "push_events": true */
+		json_object_iter_init(&iter, obj);
+		while (json_object_iter_next(&iter, &val, &node)) {
+			if (g_str_has_suffix(val, "_events") &&
+			    json_bool_member(obj, val, &flag) && flag)
+				g_string_append_printf(events, "%s%.*s",
+					events->len > 0 ? "," : "",
+					(gint)(strlen(val) - strlen("_events")),
+					val);
+		}
+		/* it turns a hook off that fails too often */
+		val = json_string_member(obj, "alert_status");
+		if (val != NULL)
+			gctl_resource_set_extra(res, "active",
+				strcmp(val, "executable") == 0
+					? "true" : "false");
+	}
+	gctl_resource_set_extra(res, "events", events->str);
+	if (json_bool_member(obj, "active", &flag))
+		gctl_resource_set_extra(res, "active", flag ? "true" : "false");
+}
+
+/*
+ * parse_key:
+ * @res: the resource
+ * @obj: an SSH key
+ *
+ * GitHub and GitLab do not give the fingerprint.  It is computed as
+ * `ssh-keygen -l` does.
+ */
+static void
+parse_key(
+	GctlResource *res,
+	JsonObject   *obj
+){
+	g_auto(GStrv) parts = NULL;
+	g_autofree guchar *blob = NULL;
+	g_autofree gchar *digest_text = NULL;
+	g_autofree gchar *shown = NULL;
+	g_autoptr(GChecksum) sum = NULL;
+	guint8 digest[32];
+	const gchar *val;
+	gsize len;
+
+	val = json_string_member(obj, "fingerprint");
+	if (val != NULL && val[0] != '\0') {
+		gctl_resource_set_extra(res, "fingerprint", val);
+		return;
+	}
+
+	/* "ssh-ed25519 AAAAC3... comment" */
+	val = json_string_member(obj, "key");
+	parts = g_strsplit(val != NULL ? val : "", " ", 3);
+	if (g_strv_length(parts) < 2)
+		return;
+	blob = g_base64_decode(parts[1], &len);
+	if (blob == NULL || len == 0)
+		return;
+	sum = g_checksum_new(G_CHECKSUM_SHA256);
+	g_checksum_update(sum, blob, (gssize)len);
+	len = sizeof digest;
+	g_checksum_get_digest(sum, digest, &len);
+	digest_text = g_base64_encode(digest, len);
+	digest_text[strcspn(digest_text, "=")] = '\0';
+	shown = g_strconcat("SHA256:", digest_text, NULL);
+	gctl_resource_set_extra(res, "fingerprint", shown);
+}
+
 /**
  * parse_resource:
  * @obj: JSON object from a REST response
@@ -1061,6 +1409,9 @@ first_string(
  *
  * Maps REST JSON onto #GctlResource, accepting both snake_case REST
  * names and camelCase leftovers from older CLI parsers.
+ *
+ * The number is the one that the other verbs take: that in the
+ * repository for a pull request or an issue, else the id.
  *
  * Returns: (transfer full): a resource
  */
@@ -1071,43 +1422,40 @@ parse_resource(
 	GctlApiDialect     dialect
 ){
 	GctlResource *res;
+	g_autofree gchar *id = NULL;
 	const gchar *val;
 	gboolean flag;
 	static const gchar *title_keys[] = { "title", "name", "tag_name", "tagName", NULL };
-	static const gchar *url_keys[] = { "html_url", "web_url", "url", NULL };
+	/* never "url", which is an address in the API */
+	static const gchar *url_keys[] = { "html_url", "web_url", NULL };
 	static const gchar *created_keys[] = { "created_at", "createdAt", "published_at", "publishedAt", NULL };
 	static const gchar *updated_keys[] = { "updated_at", "updatedAt", NULL };
 	static const gchar *body_keys[] = { "body", "description", NULL };
-	static const gchar *state_keys[] = { "state", "status", "visibility", NULL };
 
 	res = gctl_resource_new(kind);
 
-	if (dialect == GCTL_API_DIALECT_GITLAB)
-		res->number = (gint)json_int_member(obj, "iid");
-	if (res->number == 0)
-		res->number = (gint)json_int_member(obj, "number");
-	if (res->number == 0)
-		res->number = (gint)json_int_member(obj, "id");
+	id = id_text(obj);
+	if (kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE)
+		res->number = json_int_member(obj,
+			dialect == GCTL_API_DIALECT_GITLAB ? "iid" : "number");
+	if (res->number == 0 && id != NULL)
+		res->number = g_ascii_strtoll(id, NULL, 10);
 
 	val = first_string(obj, title_keys);
 	if (val != NULL)
 		gctl_resource_set_title(res, val);
 
-	val = first_string(obj, state_keys);
-	if (val != NULL)
-		gctl_resource_set_state(res, val);
+	parse_people_and_state(res, obj);
 
-	val = nested_string(obj, "user", "login");
-	if (val == NULL)
-		val = nested_string(obj, "author", "username");
-	if (val == NULL)
-		val = nested_string(obj, "author", "login");
-	if (val == NULL)
-		val = nested_string(obj, "actor", "login");
-	if (val != NULL)
-		gctl_resource_set_author(res, val);
+	/* only GitLab says "merged" in the state */
+	if (kind == GCTL_RESOURCE_KIND_PR &&
+	    (json_member_is_set(obj, "merged_at") ||
+	     (json_bool_member(obj, "merged", &flag) && flag)))
+		gctl_resource_set_state(res, "merged");
 
 	val = first_string(obj, url_keys);
+	if (val == NULL && kind == GCTL_RESOURCE_KIND_RELEASE)
+		val = nested_string(obj, "_links", "self");
 	if (val != NULL)
 		gctl_resource_set_url(res, val);
 
@@ -1129,11 +1477,35 @@ parse_resource(
 	if (val != NULL)
 		gctl_resource_set_extra(res, "tag", val);
 
-	val = json_string_member(obj, "head_branch");
+	val = nested_string(obj, "head", "ref");
 	if (val == NULL)
-		val = nested_string(obj, "head", "ref");
+		val = json_string_member(obj, "source_branch");
 	if (val != NULL)
 		gctl_resource_set_extra(res, "branch", val);
+
+	switch (kind) {
+	case GCTL_RESOURCE_KIND_CI:
+		parse_ci(res, obj);
+		break;
+	case GCTL_RESOURCE_KIND_NOTIFICATION:
+		parse_notification(res, obj);
+		break;
+	case GCTL_RESOURCE_KIND_WEBHOOK:
+		parse_webhook(res, obj);
+		break;
+	case GCTL_RESOURCE_KIND_KEY:
+		parse_key(res, obj);
+		break;
+	case GCTL_RESOURCE_KIND_LABEL:
+		/* GitLab has a '#' before it, the others do not */
+		val = json_string_member(obj, "color");
+		if (val != NULL)
+			gctl_resource_set_extra(res, "color",
+				val[0] == '#' ? val + 1 : val);
+		break;
+	default:
+		break;
+	}
 
 	val = json_string_member(obj, "interval");
 	if (val != NULL)
@@ -1146,7 +1518,7 @@ parse_resource(
 		gctl_resource_set_extra(res, "branch_filter", val);
 
 	val = json_string_member(obj, "remote_address");
-	if (val == NULL)
+	if (val == NULL && kind == GCTL_RESOURCE_KIND_MIRROR)
 		val = json_string_member(obj, "url");
 	if (val != NULL)
 		gctl_resource_set_url(res, val);
@@ -1158,14 +1530,10 @@ parse_resource(
 		gctl_resource_set_extra(res, "mirror_id", val);
 	}
 
-	if (json_member_is_set(obj, "id")) {
-		g_autofree gchar *id_str = NULL;
-
-		id_str = g_strdup_printf("%" G_GINT64_FORMAT,
-			json_int_member(obj, "id"));
-		gctl_resource_set_extra(res, "id", id_str);
+	if (id != NULL) {
+		gctl_resource_set_extra(res, "id", id);
 		if (gctl_resource_get_extra(res, "mirror_id") == NULL)
-			gctl_resource_set_extra(res, "mirror_id", id_str);
+			gctl_resource_set_extra(res, "mirror_id", id);
 	}
 
 	if (kind == GCTL_RESOURCE_KIND_MIRROR) {
@@ -1240,12 +1608,25 @@ parse_resource(
 	if (json_bool_member(obj, "private", &flag) &&
 	    gctl_resource_get_state(res) == NULL)
 		gctl_resource_set_state(res, flag ? "private" : "public");
+	/* Forgejo and Gitea: for everybody with an account */
+	if (kind == GCTL_RESOURCE_KIND_REPO &&
+	    json_bool_member(obj, "internal", &flag) && flag &&
+	    g_strcmp0(gctl_resource_get_state(res), "public") == 0)
+		gctl_resource_set_state(res, "internal");
 
 	return res;
 }
 
-static JsonArray *
-unwrap_array(JsonNode *root)
+/**
+ * gctl_api_find_list: (skip)
+ * @root: the root of an answer
+ *
+ * A list is an array, or an object with one, such as "workflow_runs".
+ *
+ * Returns: (transfer none) (nullable): the list, or %NULL if @root is none
+ */
+JsonArray *
+gctl_api_find_list(JsonNode *root)
 {
 	JsonObject *obj;
 	const gchar *wrappers[] = {
@@ -1295,8 +1676,8 @@ is_pr_issue(JsonObject *obj)
  * @raw_output: REST response body
  * @error: (nullable): error location
  *
- * Parses a JSON array or a wrapped object into resources.  Empty or
- * non-JSON output yields an empty array.  The GitHub, Forgejo and
+ * Parses a JSON array or a wrapped object into resources.  Empty output
+ * yields an empty array, and anything that is no list is an error.  The GitHub, Forgejo and
  * Gitea issues endpoints also return pull requests; entries with a
  * non-null "pull_request" are dropped when @kind is
  * %GCTL_RESOURCE_KIND_ISSUE.
@@ -1327,7 +1708,7 @@ gctl_api_parse_list(
 	p = raw_output;
 	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
 		p++;
-	if (*p != '[' && *p != '{')
+	if (*p == '\0')
 		return results;
 
 	parser = json_parser_new();
@@ -1337,18 +1718,9 @@ gctl_api_parse_list(
 	}
 
 	root = json_parser_get_root(parser);
-	array = unwrap_array(root);
+	array = gctl_api_find_list(root);
 
 	if (array == NULL) {
-		if (JSON_NODE_HOLDS_OBJECT(root)) {
-			GctlResource *res;
-
-			res = parse_resource(
-				json_node_get_object(root), kind, dialect);
-			g_ptr_array_add(results, res);
-			return results;
-		}
-
 		g_set_error_literal(
 			error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
 			"Expected a JSON array in list output");
@@ -1429,6 +1801,28 @@ gctl_api_make_request(
 	return request;
 }
 
+/*
+ * is_resource:
+ * @obj: the answer to a request for one thing
+ *
+ * Returns: whether @obj has any of what names a thing on a forge
+ */
+static gboolean
+is_resource(JsonObject *obj)
+{
+	static const gchar * const names[] = {
+		"id", "number", "iid", "name", "title", "tag_name",
+		"remote_name", "sha"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		if (json_object_has_member(obj, names[i]))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /**
  * gctl_api_parse_get:
  * @dialect: JSON dialect
@@ -1473,11 +1867,13 @@ gctl_api_parse_get(
 		return NULL;
 
 	root = json_parser_get_root(parser);
-	if (JSON_NODE_HOLDS_OBJECT(root))
+	if (JSON_NODE_HOLDS_OBJECT(root) &&
+	    is_resource(json_node_get_object(root)))
 		return parse_resource(json_node_get_object(root), kind, dialect);
 
 	if (JSON_NODE_HOLDS_ARRAY(root)) {
 		JsonArray *array;
+		JsonNode *first;
 
 		array = json_node_get_array(root);
 		if (json_array_get_length(array) == 0) {
@@ -1487,12 +1883,16 @@ gctl_api_parse_get(
 			return NULL;
 		}
 
-		return parse_resource(
-			json_array_get_object_element(array, 0), kind, dialect);
+		first = json_array_get_element(array, 0);
+		if (JSON_NODE_HOLDS_OBJECT(first) &&
+		    is_resource(json_node_get_object(first)))
+			return parse_resource(json_node_get_object(first),
+			                      kind, dialect);
 	}
 
 	g_set_error_literal(
 		error, GCTL_ERROR, GCTL_ERROR_PARSE_OUTPUT,
-		"Expected a JSON object in get output");
+		"the answer does not describe what was asked for, so it may "
+		"not come from the API of the forge");
 	return NULL;
 }

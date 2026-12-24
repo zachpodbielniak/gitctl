@@ -115,6 +115,138 @@ gctl_cmd_apply_verb_globals(
 	return verb_globals_apply(verb_globals_data, error);
 }
 
+gboolean
+gctl_cmd_check_positionals(
+	gint         *argc,
+	gchar       **argv,
+	const gchar  *usage
+){
+	g_auto(GStrv) words = NULL;
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *name = NULL;
+	gint n_named;
+	gint i;
+
+	/* GOption keeps the "--" if a later argument begins with '-' */
+	for (i = 1; i < *argc; i++) {
+		if (g_strcmp0(argv[i], "--") != 0)
+			continue;
+		for (; i < *argc; i++)
+			argv[i] = argv[i + 1];
+		(*argc)--;
+	}
+
+	/* "<source-url> --to <forge> - text": an option is not counted */
+	n_named = 0;
+	words = g_strsplit(usage, " ", -1);
+	for (i = 0; words[i] != NULL && g_strcmp0(words[i], "-") != 0; i++) {
+		if (g_str_has_prefix(words[i], "--")) {
+			if (words[i + 1] != NULL)
+				i++;
+			continue;
+		}
+		n_named++;
+		g_free(name);
+		/* "[owner/repo]" and "[owner/]<name>" are repositories */
+		name = strchr(words[i], '/') != NULL
+			? g_strdup("repository")
+			: g_strdelimit(g_strndup(words[i] + 1,
+				strlen(words[i]) - 2), "-", ' ');
+	}
+
+	if (*argc - 1 <= n_named)
+		return TRUE;
+
+	shown = gctl_arg_for_message(argv[n_named + 1]);
+	if (n_named == 0)
+		g_printerr("error: unexpected argument '%s'\n", shown);
+	else if (n_named == 1)
+		g_printerr("error: only one %s may be given, but found extra "
+		           "argument '%s'\n", name, shown);
+	else
+		g_printerr("error: only %d arguments may be given, but found "
+		           "extra argument '%s'\n", n_named, shown);
+	return FALSE;
+}
+
+/*
+ * check_path_value:
+ * @what: what @value is, for the message
+ * @value: (nullable): an identifier that becomes a part of the path
+ * @error: return location for a #GError
+ *
+ * An empty identifier, "." and ".." make the path another one: DELETE
+ * .../hooks/.. is a DELETE of the repository (VENTURE #1004).  "%2e" is
+ * encoded again and means itself.
+ *
+ * Returns: %FALSE with @error set if @value cannot be sent
+ */
+static gboolean
+check_path_value(
+	const gchar  *what,
+	const gchar  *value,
+	GError      **error
+){
+	if (value == NULL)
+		return TRUE;
+	if (value[0] != '\0' && g_strcmp0(value, ".") != 0 &&
+	    g_strcmp0(value, "..") != 0)
+		return TRUE;
+
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		"'%s' is not %s; no request was sent", value, what);
+	return FALSE;
+}
+
+/*
+ * gctl_cmd_check_target:
+ * @context: the forge context
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): request parameters
+ * @error: return location for a #GError
+ *
+ * Whether every part of the path of a request is known.  All but a few
+ * requests are about one repository.
+ *
+ * Returns: %FALSE with @error set if one is missing or is no name
+ */
+gboolean
+gctl_cmd_check_target(
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GError           **error
+){
+	gboolean of_repo;
+
+	if (!check_path_value("a number or an id",
+	        gctl_api_param(params, "number"), error) ||
+	    !check_path_value("a tag", gctl_api_param(params, "tag"),
+	        error) ||
+	    !check_path_value("a mirror id",
+	        gctl_api_param(params, "mirror_id"), error))
+		return FALSE;
+
+	of_repo = kind != GCTL_RESOURCE_KIND_NOTIFICATION &&
+	          kind != GCTL_RESOURCE_KIND_KEY &&
+	          !(kind == GCTL_RESOURCE_KIND_REPO &&
+	            (verb == GCTL_VERB_LIST || verb == GCTL_VERB_CREATE ||
+	             verb == GCTL_VERB_MIGRATE));
+	if (!of_repo || (gctl_forge_context_get_owner(context) != NULL &&
+	                 gctl_forge_context_get_repo_name(context) != NULL))
+		return TRUE;
+
+	g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		kind == GCTL_RESOURCE_KIND_REPO
+			? "no repository given and not inside a checkout of "
+			  "one; name it as owner/repo"
+			: "no repository given and not inside a checkout of "
+			  "one; name it with --repo owner/repo");
+	return FALSE;
+}
+
 GctlCommandResult *
 gctl_cmd_forge_call_for_answer(
 	GctlApp           *app,
@@ -127,7 +259,9 @@ gctl_cmd_forge_call_for_answer(
 	GError           **error
 ){
 	g_autoptr(GctlHttpRequest) req = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
 	GctlHttpClient *http;
+	gboolean labels_apart;
 
 	/* the request may fail before it reaches the client */
 	if (answer != NULL)
@@ -140,18 +274,47 @@ gctl_cmd_forge_call_for_answer(
 		return NULL;
 	}
 
+	if (!gctl_cmd_check_target(context, kind, verb, params, error))
+		return NULL;
+
 	/* every repo create passes here; GitLab needs a lookup first */
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE &&
 	    !gctl_cmd_add_namespace_id(app, forge, context, params, error))
 		return NULL;
+
+	if (!gctl_cmd_prepare_params(app, forge, context, kind, verb, params,
+	                             error))
+		return NULL;
+
+	/* Forgejo and Gitea change the labels of an issue by another request */
+	labels_apart = gctl_cmd_sets_labels_apart(forge, kind, verb, params);
+	if (labels_apart && gctl_api_param(params, "title") == NULL &&
+	    gctl_api_param(params, "body") == NULL &&
+	    gctl_api_param(params, "assignee") == NULL)
+		return gctl_cmd_set_issue_labels(app, forge, context, params,
+		                                 error);
 
 	req = gctl_forge_build_request(
 		forge, kind, verb, context, params, error);
 	if (req == NULL)
 		return NULL;
 
-	return gctl_http_client_send_for_answer(
+	result = gctl_http_client_send_for_answer(
 		http, req, gctl_forge_get_forge_type(forge), answer, error);
+	if (labels_apart && result != NULL &&
+	    gctl_command_result_get_exit_code(result) == 0) {
+		g_autoptr(GctlCommandResult) labels = NULL;
+
+		labels = gctl_cmd_set_issue_labels(app, forge, context, params,
+		                                   error);
+		if (labels == NULL ||
+		    gctl_command_result_get_exit_code(labels) != 0) {
+			g_printerr("note: the issue was changed, but not its "
+			           "labels\n");
+			return (GctlCommandResult *)g_steal_pointer(&labels);
+		}
+	}
+	return (GctlCommandResult *)g_steal_pointer(&result);
 }
 
 GctlForgeContext *
@@ -866,10 +1029,12 @@ gctl_cmd_prepare_mirror_destination(
 	const gchar *forge_name;
 	gboolean want_private;
 	gboolean names_owner;
+	gboolean is_new;
 
 	forge_type = gctl_forge_get_forge_type(forge);
 	forge_name = gctl_forge_type_to_string(forge_type);
-	want_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+	want_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE ||
+		visibility == GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW;
 
 	/* another server's repository of that name is not to be touched */
 	if (!gctl_cmd_host_has_address(
@@ -908,7 +1073,7 @@ gctl_cmd_prepare_mirror_destination(
 	if (want_private)
 		g_hash_table_insert(params, g_strdup("private"),
 			g_strdup("true"));
-	else if (visibility != GCTL_DEST_VISIBILITY_ANY)
+	else
 		g_hash_table_insert(params, g_strdup("public"),
 			g_strdup("true"));
 
@@ -942,10 +1107,28 @@ gctl_cmd_prepare_mirror_destination(
 		return FALSE;
 	}
 
-	if (visibility == GCTL_DEST_VISIBILITY_ANY)
-		return TRUE;
-
 	/* only a 201 says that the repository was not there before */
+	is_new = gctl_app_get_dry_run(app) || (answer.status == 201 &&
+		!names_other_repo(gctl_command_result_get_stdout(result),
+		                  context));
+	if (visibility == GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW && !is_new) {
+		GctlRepoVisibility found;
+
+		/* to make it private could cost it its stars and forks */
+		found = gctl_cmd_get_repo_visibility(
+			app, forge, context, &reason);
+		if (found == GCTL_REPO_VISIBILITY_PRIVATE)
+			return TRUE;
+		if (reason == NULL)
+			reason = g_strdup_printf("the forge says that it is %s",
+				visibility_name(found));
+		g_printerr("error: %s/%s on %s is not confirmed private: %s. "
+		           "The source is not known to be public, so no "
+		           "mirror to it was added. --private changes the "
+		           "repository to private first, --public mirrors to "
+		           "a public one\n", owner, repo, host, reason);
+		return FALSE;
+	}
 	if (visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW) {
 		if (answer.status != 201)
 			return TRUE;
@@ -978,7 +1161,9 @@ gctl_cmd_prepare_mirror_destination(
  * @app: application
  * @argv: git argv
  *
- * Runs a local git subprocess through #GctlExecutor.
+ * Runs a local git subprocess through #GctlExecutor, for as long as it
+ * takes: a large repository needs more than the usual time to clone, and
+ * git killed halfway leaves a broken directory.
  *
  * Returns: 0 on success
  */
@@ -990,9 +1175,13 @@ run_git(
 	GctlExecutor *executor;
 	g_autoptr(GctlCommandResult) result = NULL;
 	g_autoptr(GError) error = NULL;
+	gint timeout;
 
 	executor = gctl_app_get_executor(app);
+	timeout = gctl_executor_get_timeout(executor);
+	gctl_executor_set_timeout(executor, 0);
 	result = gctl_executor_run(executor, argv, &error);
+	gctl_executor_set_timeout(executor, timeout);
 	if (result == NULL) {
 		g_printerr("error: %s\n",
 			error != NULL ? error->message : "git failed");
@@ -1150,6 +1339,21 @@ say_token_used(
 }
 
 gboolean
+gctl_cmd_url_has_password(const gchar *url)
+{
+	const gchar *start;
+	const gchar *at;
+
+	/* git uses no password over SSH */
+	start = strstr(url, "://");
+	if (start == NULL || g_ascii_strncasecmp(url, "http", 4) != 0)
+		return FALSE;
+	start += strlen("://");
+	at = g_strrstr_len(start, (gssize)strcspn(start, "/?#"), "@");
+	return at != NULL && memchr(start, ':', (gsize)(at - start)) != NULL;
+}
+
+gboolean
 gctl_cmd_check_mirror_password(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
@@ -1161,7 +1365,8 @@ gctl_cmd_check_mirror_password(
 	g_autofree gchar *token = NULL;
 	const gchar *env_name;
 
-	if (choose_host_token(app, forge_type, host, &token, &env_name,
+	if (gctl_cmd_url_has_password(url) ||
+	    choose_host_token(app, forge_type, host, &token, &env_name,
 	                      &error))
 		return TRUE;
 
@@ -1190,6 +1395,9 @@ gctl_cmd_choose_mirror_password(
 	const gchar *env_name;
 
 	*out_token = NULL;
+	/* a login in the URL may be a limited one, given on purpose */
+	if (gctl_cmd_url_has_password(url))
+		return TRUE;
 	choose_host_token(app, forge_type, host, &token, &env_name, &error);
 	/* there is no token, and nothing to say about it */
 	if (token == NULL && env_name == NULL && error == NULL)
@@ -1219,6 +1427,214 @@ gctl_cmd_choose_mirror_password(
 		           host, env_name, forge_name, forge_name, host);
 	}
 	*out_token = (gchar *)g_steal_pointer(&token);
+	return TRUE;
+}
+
+/*
+ * add_url_login:
+ * @url: the URL of a mirror
+ * @username: (nullable): the user name
+ * @token: (nullable): the password
+ *
+ * Writes the credentials into an http or https URL, in place of any that
+ * are there.  Without a password @url is returned as it is, and so is an
+ * SSH address, where git uses no password.
+ *
+ * Returns: (transfer full): the URL, which is a secret with @token
+ */
+static gchar *
+add_url_login(
+	const gchar *url,
+	const gchar *username,
+	const gchar *token
+){
+	g_autofree gchar *user = NULL;
+	g_autofree gchar *password = NULL;
+	const gchar *start;
+	const gchar *host;
+	const gchar *at;
+
+	start = strstr(url, "://");
+	if (token == NULL || start == NULL ||
+	    g_ascii_strncasecmp(url, "http", 4) != 0)
+		return g_strdup(url);
+	start += strlen("://");
+	host = start;
+	at = g_strrstr_len(start, (gssize)strcspn(start, "/?#"), "@");
+	if (at != NULL)
+		host = at + 1;
+
+	/* a forge that has tokens takes any user name, but not none */
+	user = g_uri_escape_string(username != NULL && username[0] != '\0'
+		? username : "oauth2", NULL, FALSE);
+	password = g_uri_escape_string(token, NULL, FALSE);
+	return g_strdup_printf("%.*s%s:%s@%s", (gint)(start - url), url,
+		user, password, host);
+}
+
+gchar *
+gctl_cmd_build_push_mirror_body(
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *username,
+	const gchar   *token,
+	const gchar   *interval,
+	gboolean       sync_on_commit,
+	const gchar   *branch_filter,
+	gboolean       mask_token
+){
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autofree gchar *full_url = NULL;
+	gchar *json_str;
+
+	/* a user name alone would take the place of the URL's whole login */
+	if (token == NULL && gctl_cmd_url_has_password(url))
+		username = NULL;
+
+	builder = json_builder_new();
+
+	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
+	    forge_type == GCTL_FORGE_TYPE_GITEA)
+	{
+		json_builder_begin_object(builder);
+
+		json_builder_set_member_name(builder, "remote_address");
+		json_builder_add_string_value(builder, url);
+
+		if (username != NULL)
+		{
+			json_builder_set_member_name(builder, "remote_username");
+			json_builder_add_string_value(builder, username);
+		}
+
+		if (token != NULL)
+		{
+			json_builder_set_member_name(builder, "remote_password");
+			json_builder_add_string_value(builder,
+			                              mask_token ? "***" : token);
+		}
+
+		json_builder_set_member_name(builder, "interval");
+		json_builder_add_string_value(builder, interval);
+
+		json_builder_set_member_name(builder, "sync_on_commit");
+		json_builder_add_boolean_value(builder, sync_on_commit);
+
+		/*
+		 * Forgejo stores the branch filter verbatim; omitting it
+		 * leaves the mirror pushing every branch.
+		 */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			json_builder_set_member_name(builder, "branch_filter");
+			json_builder_add_string_value(builder, branch_filter);
+		}
+
+		json_builder_end_object(builder);
+	}
+	else if (forge_type == GCTL_FORGE_TYPE_GITLAB)
+	{
+		json_builder_begin_object(builder);
+
+		/* GitLab takes the credentials in the URL only */
+		full_url = add_url_login(url, username,
+		                         mask_token && token != NULL
+		                             ? "***" : token);
+		json_builder_set_member_name(builder, "url");
+		json_builder_add_string_value(builder, full_url);
+
+		json_builder_set_member_name(builder, "enabled");
+		json_builder_add_boolean_value(builder, TRUE);
+
+		/* GitLab filters branches by regex rather than by glob */
+		if (branch_filter != NULL && *branch_filter != '\0')
+		{
+			g_autofree gchar *regex = NULL;
+
+			regex = gctl_cmd_branch_filter_to_regex(branch_filter);
+			if (regex != NULL)
+			{
+				json_builder_set_member_name(
+					builder, "mirror_branch_regex");
+				json_builder_add_string_value(builder, regex);
+			}
+		}
+
+		json_builder_end_object(builder);
+	}
+	else
+	{
+		/* GitHub does not support push mirrors via API */
+		return NULL;
+	}
+
+	root = json_builder_get_root(builder);
+	gen = json_generator_new();
+	json_generator_set_root(gen, root);
+
+	json_str = json_generator_to_data(gen, NULL);
+	return json_str;
+}
+
+gboolean
+gctl_cmd_check_mirror_branches(
+	GctlForgeType            forge_type,
+	GHashTable              *params,
+	const GctlCommandResult *result
+){
+	g_autoptr(JsonParser) parser = NULL;
+	const gchar *body;
+	const gchar *text;
+	JsonNode *root;
+
+	body = gctl_api_param(params, "body");
+	text = gctl_command_result_get_stdout(result);
+	if (forge_type != GCTL_FORGE_TYPE_GITLAB || body == NULL ||
+	    strstr(body, "\"mirror_branch_regex\"") == NULL ||
+	    text == NULL || text[0] == '\0')
+		return TRUE;
+
+	parser = json_parser_new();
+	root = json_parser_load_from_data(parser, text, -1, NULL)
+		? json_parser_get_root(parser) : NULL;
+	if (root != NULL && JSON_NODE_HOLDS_OBJECT(root) &&
+	    json_text(json_node_get_object(root),
+	              "mirror_branch_regex") != NULL)
+		return TRUE;
+
+	g_printerr("error: the mirror WAS added, but GitLab did not confirm "
+	           "the branches, so it may push every branch. The filter "
+	           "needs GitLab Premium. 'mirror list' shows the mirror, and "
+	           "'mirror remove' removes it\n");
+	return FALSE;
+}
+
+gboolean
+gctl_cmd_check_push_mirrors(
+	GctlForgeType  forge_type,
+	gchar        **branches,
+	const gchar   *option
+){
+	g_autofree gchar *filter = NULL;
+
+	if (forge_type == GCTL_FORGE_TYPE_GITHUB) {
+		g_printerr("error: push mirrors not supported on github: its "
+		           "API has none, so no request was sent\n");
+		return FALSE;
+	}
+
+	filter = gctl_cmd_normalize_branch_filter(branches);
+	if (branches != NULL && branches[0] != NULL && filter == NULL) {
+		g_printerr("error: %s names no branch; leave it out to mirror "
+		           "all of them\n", option);
+		return FALSE;
+	}
+	/* Gitea's push mirror API has no branch_filter field */
+	if (filter != NULL && forge_type == GCTL_FORGE_TYPE_GITEA)
+		g_printerr("warning: Gitea's push mirror API has no branch "
+		           "filter; %s will be ignored\n", option);
 	return TRUE;
 }
 
@@ -1292,7 +1708,7 @@ remote_is_ssh(const gchar *remote_url)
 }
 
 /*
- * remote_is_context_repo:
+ * gctl_cmd_remote_is_context_repo:
  * @config: the configuration, for the forge's host names
  * @context: the context, with any -R repository already applied
  *
@@ -1302,8 +1718,8 @@ remote_is_ssh(const gchar *remote_url)
  *
  * Returns: %TRUE if both are the same repository on the same host
  */
-static gboolean
-remote_is_context_repo(
+gboolean
+gctl_cmd_remote_is_context_repo(
 	GctlConfig       *config,
 	GctlForgeContext *context
 ){
@@ -1358,7 +1774,7 @@ checkout_fetch_source(
 	config = gctl_app_get_config(app);
 	if (!gctl_context_resolver_get_forced_repo(
 	        gctl_app_get_resolver(app), NULL, NULL) ||
-	    remote_is_context_repo(config, context))
+	    gctl_cmd_remote_is_context_repo(config, context))
 		return g_strdup(gctl_config_get_default_remote(config));
 
 	host = gctl_forge_context_get_host(context);
@@ -1370,6 +1786,85 @@ checkout_fetch_source(
 		gctl_forge_context_get_owner(context),
 		gctl_forge_context_get_repo_name(context),
 		remote_is_ssh(gctl_forge_context_get_remote_url(context)));
+}
+
+/*
+ * open_page:
+ * @app: the #GctlApp instance
+ * @url: an https or http address
+ *
+ * Opens @url in the browser, or prints it if there is none.
+ *
+ * Returns: 0
+ */
+static gint
+open_page(
+	GctlApp     *app,
+	const gchar *url
+){
+	g_autofree gchar *shown = NULL;
+	g_autoptr(GError) error = NULL;
+
+	/* the number may be any word, and the host one of the config */
+	shown = gctl_arg_for_message(url);
+	if (gctl_app_get_dry_run(app)) {
+		g_printerr("[dry-run] open %s\n", shown);
+		return 0;
+	}
+
+	if (!g_app_info_launch_default_for_uri(url, NULL, &error)) {
+		g_print("%s\n", shown);
+		if (error != NULL)
+			g_printerr("note: could not open browser: %s\n",
+				error->message);
+	}
+	return 0;
+}
+
+/*
+ * browse_run:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the repository
+ * @id: the id of a CI run
+ *
+ * The address of a run has its number in the repository on some forges
+ * and its id on others, so the forge is asked for it.
+ *
+ * Returns: 0 on success, 1 on error
+ */
+static gint
+browse_run(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	const gchar      *id
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GctlResource) run = NULL;
+	const gchar *url;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("number"), g_strdup(id));
+	result = gctl_cmd_send_verb(app, forge, context,
+		GCTL_RESOURCE_KIND_CI, GCTL_VERB_GET, params);
+	if (result == NULL)
+		return 1;
+	if (gctl_app_get_dry_run(app))
+		return 0;
+
+	/* the opener would take any address, also one of a local file */
+	run = gctl_forge_parse_get_output(forge, GCTL_RESOURCE_KIND_CI,
+		gctl_command_result_get_stdout(result), NULL);
+	url = run != NULL ? gctl_resource_get_url(run) : NULL;
+	if (url == NULL || (!g_str_has_prefix(url, "https://") &&
+	                    !g_str_has_prefix(url, "http://"))) {
+		g_printerr("error: the forge does not say where the page of "
+		           "this run is\n");
+		return 1;
+	}
+	return open_page(app, url);
 }
 
 /**
@@ -1404,8 +1899,6 @@ handle_local_verb(
 
 	if (verb == GCTL_VERB_BROWSE) {
 		g_autofree gchar *url = NULL;
-		g_autofree gchar *shown = NULL;
-		g_autoptr(GError) error = NULL;
 
 		if (host == NULL || owner == NULL || repo == NULL) {
 			g_printerr("error: cannot build browse URL without host/owner/repo\n");
@@ -1429,25 +1922,16 @@ handle_local_verb(
 			else
 				url = g_strdup_printf("https://%s/%s/%s/issues/%s",
 					host, owner, repo, id);
+		} else if (kind == GCTL_RESOURCE_KIND_CI) {
+			url = g_strdup_printf("https://%s/%s/%s/%s",
+				host, owner, repo,
+				ft == GCTL_FORGE_TYPE_GITLAB
+					? "-/pipelines" : "actions");
 		} else {
 			url = g_strdup_printf("https://%s/%s/%s", host, owner, repo);
 		}
 
-		/* the number may be any word, and the host one of the config */
-		shown = gctl_arg_for_message(url);
-		if (gctl_app_get_dry_run(app)) {
-			g_printerr("[dry-run] open %s\n", shown);
-			return 0;
-		}
-
-		if (!g_app_info_launch_default_for_uri(url, NULL, &error)) {
-			g_print("%s\n", shown);
-			if (error != NULL)
-				g_printerr("note: could not open browser: %s\n",
-					error->message);
-		}
-
-		return 0;
+		return open_page(app, url);
 	}
 
 	if (verb == GCTL_VERB_CLONE) {
@@ -1682,6 +2166,24 @@ gctl_cmd_resolve_context(
 	return (GctlForgeContext *)g_steal_pointer(&context);
 }
 
+gboolean
+gctl_cmd_check_change_answer(const GctlCommandResult *result)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	const gchar *text;
+
+	text = gctl_command_result_get_stdout(result);
+	if (text == NULL || text[strspn(text, " \t\r\n")] == '\0')
+		return TRUE;
+	parser = json_parser_new();
+	if (json_parser_load_from_data(parser, text, -1, NULL))
+		return TRUE;
+	g_printerr("error: the answer is not JSON, so it may not come from the "
+	           "API of the forge (a sign-in page, or a wrong api_url); "
+	           "check whether the change was made\n");
+	return FALSE;
+}
+
 GctlCommandResult *
 gctl_cmd_send_verb(
 	GctlApp          *app,
@@ -1746,36 +2248,40 @@ gctl_cmd_execute_verb(
 	gint local_ret;
 
 	if (params != NULL && g_hash_table_lookup(params, "pager") != NULL)
-		gctl_cmd_setup_pager();
+		gctl_output_use_pager();
 
 	context = gctl_cmd_resolve_context(app, &forge);
 	if (context == NULL)
 		return 1;
 	formatter = gctl_app_get_formatter(app);
 
+	if (kind == GCTL_RESOURCE_KIND_CI && verb == GCTL_VERB_BROWSE &&
+	    id != NULL)
+		return browse_run(app, forge, context, id);
+
 	local_ret = handle_local_verb(app, kind, verb, context, id);
 	if (local_ret >= 0)
 		return local_ret;
-
-	/*
-	 * Outside a checkout the resolver falls back to the default forge
-	 * with no owner or repository.  A repo verb must then stop: its
-	 * path would expand to "/repos//".
-	 */
-	if (kind == GCTL_RESOURCE_KIND_REPO &&
-	    verb != GCTL_VERB_LIST && verb != GCTL_VERB_CREATE &&
-	    (gctl_forge_context_get_owner(context) == NULL ||
-	     gctl_forge_context_get_repo_name(context) == NULL))
-	{
-		g_printerr("error: no repository given and not inside a "
-		           "checkout of one; name it as owner/repo\n");
-		return 1;
-	}
 
 	if (id != NULL && params != NULL) {
 		g_hash_table_insert(params, g_strdup("number"), g_strdup(id));
 		if (g_hash_table_lookup(params, "tag") == NULL)
 			g_hash_table_insert(params, g_strdup("tag"), g_strdup(id));
+	}
+
+	if (verb == GCTL_VERB_LIST) {
+		g_autoptr(GPtrArray) resources = NULL;
+
+		resources = gctl_cmd_fetch_list(app, forge, context, kind,
+		                                params, &error);
+		if (resources == NULL) {
+			g_printerr("error: %s\n", error->message);
+			return 1;
+		}
+		if (!gctl_app_get_dry_run(app))
+			gctl_output_formatter_print_list(
+				formatter, kind, resources);
+		return 0;
 	}
 
 	result = gctl_cmd_send_verb(app, forge, context, kind, verb, params);
@@ -1785,18 +2291,7 @@ gctl_cmd_execute_verb(
 	if (gctl_http_client_get_dry_run(gctl_app_get_http_client(app)))
 		return 0;
 
-	if (verb == GCTL_VERB_LIST) {
-		g_autoptr(GPtrArray) resources = NULL;
-
-		resources = gctl_forge_parse_list_output(
-			forge, kind, gctl_command_result_get_stdout(result), &error);
-		if (resources == NULL) {
-			g_printerr("error: failed to parse output: %s\n",
-				error ? error->message : "unknown error");
-			return 1;
-		}
-		gctl_output_formatter_print_resources(formatter, resources);
-	} else if (verb == GCTL_VERB_GET) {
+	if (verb == GCTL_VERB_GET) {
 		g_autoptr(GctlResource) resource = NULL;
 
 		resource = gctl_forge_parse_get_output(
@@ -1808,11 +2303,17 @@ gctl_cmd_execute_verb(
 		}
 		gctl_output_formatter_print_resource(formatter, resource);
 	} else {
-		const gchar *stdout_text;
-
-		stdout_text = gctl_command_result_get_stdout(result);
-		if (stdout_text != NULL && stdout_text[0] != '\0')
-			g_print("%s", stdout_text);
+		if (verb != GCTL_VERB_DIFF && verb != GCTL_VERB_LOG &&
+		    !gctl_cmd_check_change_answer(result))
+			return 1;
+		if (kind == GCTL_RESOURCE_KIND_MIRROR &&
+		    verb == GCTL_VERB_CREATE &&
+		    !gctl_cmd_check_mirror_branches(
+		        gctl_forge_get_forge_type(forge), params, result))
+			return 1;
+		gctl_output_write_answer(
+			gctl_command_result_get_stdout_bytes(result),
+			gctl_command_result_get_stdout(result));
 	}
 
 	return 0;

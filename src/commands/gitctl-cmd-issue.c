@@ -82,7 +82,7 @@ cmd_issue_list(
 		{ "author", 'a', 0, G_OPTION_ARG_STRING, &author,
 		  "Filter by author", "USER" },
 		{ "label", 'L', 0, G_OPTION_ARG_STRING, &label,
-		  "Filter by label", "LABEL" },
+		  "Only with all of these labels (comma-separated)", "LABEL" },
 		{ "assignee", 'A', 0, G_OPTION_ARG_STRING, &assignee,
 		  "Filter by assignee", "USER" },
 		{ "pager", 0, 0, G_OPTION_ARG_NONE, &use_pager,
@@ -211,15 +211,21 @@ cmd_issue_create(
 		{ "body", 'b', 0, G_OPTION_ARG_STRING, &body,
 		  "Issue body", "BODY" },
 		{ "assignee", 'a', 0, G_OPTION_ARG_STRING, &assignee,
-		  "Assign to user", "USER" },
+		  "Assign to users, separated by commas", "USERS" },
 		{ "label", 'l', 0, G_OPTION_ARG_STRING, &label,
-		  "Add label", "LABEL" },
+		  "Add labels, separated by commas", "LABELS" },
 		{ NULL }
 	};
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "- create an issue", entries))
 	{
+		return 1;
+	}
+
+	if (title == NULL || title[0] == '\0')
+	{
+		g_printerr("error: --title is required\n");
 		return 1;
 	}
 
@@ -282,9 +288,9 @@ cmd_issue_edit(
 		{ "body", 'b', 0, G_OPTION_ARG_STRING, &body,
 		  "New body", "BODY" },
 		{ "assignee", 'a', 0, G_OPTION_ARG_STRING, &assignee,
-		  "Set assignee", "USER" },
+		  "Set the assignees, separated by commas; '' for none", "USERS" },
 		{ "label", 'l', 0, G_OPTION_ARG_STRING, &label,
-		  "Set label", "LABEL" },
+		  "Set the labels, separated by commas; '' for none", "LABELS" },
 		{ NULL }
 	};
 
@@ -298,6 +304,13 @@ cmd_issue_edit(
 	{
 		g_printerr("error: issue number required\n");
 		g_printerr("Usage: gitctl issue edit <number> [options]\n");
+		return 1;
+	}
+
+	if (title == NULL && body == NULL && assignee == NULL && label == NULL)
+	{
+		g_printerr("error: nothing to change was given; no request was "
+		           "sent\n");
 		return 1;
 	}
 
@@ -449,6 +462,12 @@ cmd_issue_comment(
 	{
 		g_printerr("error: issue number required\n");
 		g_printerr("Usage: gitctl issue comment <number> --body TEXT\n");
+		return 1;
+	}
+
+	if (body == NULL || body[0] == '\0')
+	{
+		g_printerr("error: --body is required\n");
 		return 1;
 	}
 

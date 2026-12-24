@@ -50,129 +50,6 @@ print_usage(void)
 	gctl_cmd_print_verb_table("mirror", mirror_verbs, N_MIRROR_VERBS);
 }
 
-/* ── JSON body builder ───────────────────────────────────────────────── */
-
-/**
- * build_push_mirror_body:
- * @forge_type: the destination forge type
- * @url: the remote mirror URL
- * @username: (nullable): authentication username
- * @token: (nullable): authentication token / password
- * @interval: the sync interval string (e.g. "8h0m0s")
- * @sync_on_commit: whether to sync on every push
- * @branch_filter: (nullable): comma-separated branch filter, e.g.
- *     "master,hotfix*"; %NULL mirrors every branch
- * @mask_token: if %TRUE, replaces the token with "***" (for dry-run)
- *
- * Builds a JSON request body for creating a push mirror.  The body
- * format depends on the forge type:
- *
- * - Forgejo/Gitea: uses remote_address, remote_username, remote_password,
- *   interval, sync_on_commit, branch_filter keys
- * - GitLab: uses url and enabled keys, plus mirror_branch_regex when a
- *   branch filter is requested (GitLab matches by regex, not by glob)
- * - GitHub: returns %NULL (push mirrors not supported via API)
- *
- * Returns: (transfer full) (nullable): a JSON string, or %NULL if the
- *     forge type does not support push mirrors
- */
-static gchar *
-build_push_mirror_body(
-	GctlForgeType  forge_type,
-	const gchar   *url,
-	const gchar   *username,
-	const gchar   *token,
-	const gchar   *interval,
-	gboolean       sync_on_commit,
-	const gchar   *branch_filter,
-	gboolean       mask_token
-){
-	g_autoptr(JsonBuilder) builder = NULL;
-	g_autoptr(JsonGenerator) gen = NULL;
-	g_autoptr(JsonNode) root = NULL;
-	gchar *json_str;
-
-	builder = json_builder_new();
-
-	if (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
-	    forge_type == GCTL_FORGE_TYPE_GITEA)
-	{
-		json_builder_begin_object(builder);
-
-		json_builder_set_member_name(builder, "remote_address");
-		json_builder_add_string_value(builder, url);
-
-		if (username != NULL)
-		{
-			json_builder_set_member_name(builder, "remote_username");
-			json_builder_add_string_value(builder, username);
-		}
-
-		if (token != NULL)
-		{
-			json_builder_set_member_name(builder, "remote_password");
-			json_builder_add_string_value(builder,
-			                              mask_token ? "***" : token);
-		}
-
-		json_builder_set_member_name(builder, "interval");
-		json_builder_add_string_value(builder, interval);
-
-		json_builder_set_member_name(builder, "sync_on_commit");
-		json_builder_add_boolean_value(builder, sync_on_commit);
-
-		/*
-		 * Forgejo stores the branch filter verbatim; omitting it
-		 * leaves the mirror pushing every branch.
-		 */
-		if (branch_filter != NULL && *branch_filter != '\0')
-		{
-			json_builder_set_member_name(builder, "branch_filter");
-			json_builder_add_string_value(builder, branch_filter);
-		}
-
-		json_builder_end_object(builder);
-	}
-	else if (forge_type == GCTL_FORGE_TYPE_GITLAB)
-	{
-		json_builder_begin_object(builder);
-
-		json_builder_set_member_name(builder, "url");
-		json_builder_add_string_value(builder, url);
-
-		json_builder_set_member_name(builder, "enabled");
-		json_builder_add_boolean_value(builder, TRUE);
-
-		/* GitLab filters branches by regex rather than by glob */
-		if (branch_filter != NULL && *branch_filter != '\0')
-		{
-			g_autofree gchar *regex = NULL;
-
-			regex = gctl_cmd_branch_filter_to_regex(branch_filter);
-			if (regex != NULL)
-			{
-				json_builder_set_member_name(
-					builder, "mirror_branch_regex");
-				json_builder_add_string_value(builder, regex);
-			}
-		}
-
-		json_builder_end_object(builder);
-	}
-	else
-	{
-		/* GitHub does not support push mirrors via API */
-		return NULL;
-	}
-
-	root = json_builder_get_root(builder);
-	gen = json_generator_new();
-	json_generator_set_root(gen, root);
-
-	json_str = json_generator_to_data(gen, NULL);
-	return json_str;
-}
-
 /* ── mirror list ─────────────────────────────────────────────────────── */
 
 /**
@@ -250,7 +127,8 @@ prepare_destination(
 	GctlForge *forge;
 	gboolean needs_private;
 
-	needs_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE;
+	needs_private = visibility == GCTL_DEST_VISIBILITY_PRIVATE ||
+		visibility == GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW;
 	if (host == NULL)
 	{
 		g_autofree gchar *shown_url = NULL;
@@ -348,6 +226,7 @@ cmd_mirror_add(
 	gboolean opt_private = FALSE;
 	gboolean opt_public = FALSE;
 	gboolean is_dry_run;
+	gboolean is_interval_given;
 	GctlDestVisibility visibility;
 	gint ret;
 	gint url_idx;
@@ -356,7 +235,7 @@ cmd_mirror_add(
 		{ "url", 'u', 0, G_OPTION_ARG_STRING_ARRAY, &mirror_urls,
 		  "Remote repository URL (repeatable)", "URL" },
 		{ "direction", 'd', 0, G_OPTION_ARG_STRING, &direction,
-		  "Mirror direction: push or pull (default: push)", "DIR" },
+		  "Mirror direction: only push (default)", "DIR" },
 		{ "interval", 'i', 0, G_OPTION_ARG_STRING, &interval,
 		  "Sync interval (default: 8h0m0s)", "INTERVAL" },
 		{ "sync-on-commit", 0, 0, G_OPTION_ARG_NONE, &sync_on_commit,
@@ -394,9 +273,21 @@ cmd_mirror_add(
 		goto out;
 	}
 
+	/* No forge here has a request that adds a pull mirror to a repository */
+	if (direction != NULL && strcmp(direction, "push") != 0)
+	{
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(direction);
+		g_printerr("error: --direction '%s' is not possible: only push "
+		           "mirrors can be added. 'repo migrate --mirror' makes "
+		           "a new repository that pulls\n", shown);
+		ret = 1;
+		goto out;
+	}
+
 	/* Apply defaults */
-	if (direction == NULL)
-		direction = g_strdup("push");
+	is_interval_given = interval != NULL;
 	if (interval == NULL)
 		interval = g_strdup("8h0m0s");
 
@@ -424,6 +315,24 @@ cmd_mirror_add(
 	}
 
 	source_forge_type = gctl_forge_context_get_forge_type(context);
+	if (!gctl_cmd_check_push_mirrors(source_forge_type, opt_branches,
+	                                 "--branches"))
+	{
+		ret = 1;
+		goto out;
+	}
+	if (gctl_forge_context_get_owner(context) == NULL ||
+	    gctl_forge_context_get_repo_name(context) == NULL)
+	{
+		g_printerr("error: no repository given to mirror from: name it "
+		           "with --repo OWNER/REPO, or run gitctl in its "
+		           "checkout\n");
+		ret = 1;
+		goto out;
+	}
+	if (is_interval_given && source_forge_type == GCTL_FORGE_TYPE_GITLAB)
+		g_printerr("warning: GitLab mirrors after a push and has no "
+		           "interval; --interval will be ignored\n");
 
 	/*
 	 * A token that cannot be used stops the command before its first
@@ -444,6 +353,15 @@ cmd_mirror_add(
 		g_autofree gchar *repo = NULL;
 		GctlForgeType host_forge;
 
+		if (opt_username != NULL && opt_token == NULL &&
+		    gctl_cmd_url_has_password(mirror_urls[url_idx]))
+		{
+			g_printerr("error: --username would replace the login "
+			           "in the --url; give --token with it, or "
+			           "leave it out\n");
+			ret = 1;
+			goto out;
+		}
 		if (!gctl_cmd_parse_mirror_url(mirror_urls[url_idx],
 		                               &host, &owner, &repo))
 			continue;
@@ -462,18 +380,6 @@ cmd_mirror_add(
 
 	is_dry_run = gctl_executor_get_dry_run(executor);
 
-	/*
-	 * Branch filters are a Forgejo feature.  Gitea's push mirror API
-	 * has no branch_filter field, so warn rather than let the user
-	 * believe the filter took effect.
-	 */
-	if (branch_filter != NULL &&
-	    source_forge_type == GCTL_FORGE_TYPE_GITEA)
-	{
-		g_printerr("warning: Gitea's push mirror API has no branch "
-		           "filter; --branches will be ignored\n");
-	}
-
 	/* Nothing below looks at a destination that is not created */
 	if (skip_create_repo && opt_private)
 		g_printerr("warning: with --no-create-repo gitctl does not "
@@ -483,10 +389,11 @@ cmd_mirror_add(
 	/*
 	 * What the destination has to be, unless --no-create-repo leaves it
 	 * alone: private with --private (it wins over --public) and when the
-	 * source is not known to be public, else public.  Only --public may
-	 * change a repository that exists.
+	 * source is not known to be public, else public.  Only the options
+	 * may change a repository that exists.
 	 */
-	visibility = GCTL_DEST_VISIBILITY_PRIVATE;
+	visibility = opt_private ? GCTL_DEST_VISIBILITY_PRIVATE
+		: GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW;
 	if (!skip_create_repo && !opt_private && opt_public)
 	{
 		visibility = GCTL_DEST_VISIBILITY_PUBLIC;
@@ -511,7 +418,7 @@ cmd_mirror_add(
 		else if (gctl_app_get_verbose(app))
 			g_printerr("note: source repo is %s, mirrored repos "
 			           "will match\n",
-			           visibility != GCTL_DEST_VISIBILITY_PRIVATE
+			           visibility == GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW
 			               ? "public" : "not public");
 	}
 
@@ -573,7 +480,7 @@ cmd_mirror_add(
 		}
 
 		/* Build the push mirror JSON body */
-		body = build_push_mirror_body(source_forge_type, cur_url,
+		body = gctl_cmd_build_push_mirror_body(source_forge_type, cur_url,
 		                              use_username, use_token,
 		                              interval, sync_on_commit,
 		                              branch_filter, is_dry_run);
@@ -589,34 +496,6 @@ cmd_mirror_add(
 		params = g_hash_table_new_full(g_str_hash, g_str_equal,
 		                               g_free, g_free);
 		g_hash_table_insert(params, g_strdup("body"), g_strdup(body));
-
-		/*
-		 * Forges reached through the API fallback consume "body";
-		 * those with a native mirror CLI (GitLab) need the pieces
-		 * separately.  "branch_regex" carries the GitLab-flavoured
-		 * translation of the filter so the module does not have to
-		 * know about glob syntax.
-		 */
-		g_hash_table_insert(params, g_strdup("url"),
-		                    g_strdup(cur_url));
-		g_hash_table_insert(params, g_strdup("direction"),
-		                    g_strdup(direction));
-
-		if (branch_filter != NULL)
-		{
-			g_autofree gchar *branch_regex = NULL;
-
-			branch_regex = gctl_cmd_branch_filter_to_regex(
-				branch_filter);
-
-			g_hash_table_insert(params, g_strdup("branch_filter"),
-			                    g_strdup(branch_filter));
-
-			if (branch_regex != NULL)
-				g_hash_table_insert(params,
-				                    g_strdup("branch_regex"),
-				                    g_strdup(branch_regex));
-		}
 
 		url_ret = gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_MIRROR,
 		                                GCTL_VERB_CREATE, NULL, params);
@@ -707,9 +586,9 @@ cmd_mirror_remove(
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl mirror sync [<mirror-id>]".  When a mirror-id is
- * provided, syncs that specific mirror; otherwise triggers a sync
- * for all mirrors.
+ * Handles "gitctl mirror sync [<mirror-id>]".  Forgejo and Gitea sync
+ * all mirrors in one request and cannot sync a single one; GitLab only
+ * has a request for a single one.  The wrong form is an error.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -720,7 +599,9 @@ cmd_mirror_sync(
 	gchar   **argv
 ){
 	g_autoptr(GHashTable) params = NULL;
-	const gchar *mirror_id;
+	g_autoptr(GctlForgeContext) context = NULL;
+	GctlForge *forge;
+	GctlForgeType forge_type;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "[mirror-id] - sync mirrors", NULL))
@@ -728,14 +609,30 @@ cmd_mirror_sync(
 		return 1;
 	}
 
+	context = gctl_cmd_resolve_context(app, &forge);
+	if (context == NULL)
+		return 1;
+	forge_type = gctl_forge_context_get_forge_type(context);
+	if (argc < 2 && forge_type == GCTL_FORGE_TYPE_GITLAB)
+	{
+		g_printerr("error: GitLab syncs one mirror at a time: give the "
+		           "id that 'gitctl mirror list' shows\n");
+		return 1;
+	}
+	if (argc >= 2 && (forge_type == GCTL_FORGE_TYPE_FORGEJO ||
+	                  forge_type == GCTL_FORGE_TYPE_GITEA))
+	{
+		g_printerr("error: %s can only sync all mirrors of a "
+		           "repository at once: leave the id out\n",
+		           gctl_forge_type_to_string(forge_type));
+		return 1;
+	}
+
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
 	if (argc >= 2)
-	{
-		mirror_id = argv[1];
 		g_hash_table_insert(params, g_strdup("mirror_id"),
-		                    g_strdup(mirror_id));
-	}
+		                    g_strdup(argv[1]));
 
 	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_MIRROR,
 	                             GCTL_VERB_SYNC, NULL, params);

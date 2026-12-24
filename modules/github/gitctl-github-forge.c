@@ -80,6 +80,14 @@ req(
 		GCTL_FORGE_TYPE_GITHUB, context, method, path, params, body);
 }
 
+/*
+ * list_req:
+ * @context: the forge context
+ * @path: the list, which may have a query already
+ * @params: the request parameters
+ *
+ * Returns: (transfer full): the request for one page of a list
+ */
 static GctlHttpRequest *
 list_req(
 	GctlForgeContext *context,
@@ -90,14 +98,90 @@ list_req(
 	GctlHttpRequest *request;
 
 	built = g_string_new(path);
-	gctl_api_append_query(built, "state", gctl_api_param(params, "state"));
 	gctl_api_append_query(built, "per_page", gctl_api_param(params, "limit"));
-	gctl_api_append_query(built, "author", gctl_api_param(params, "author"));
-	gctl_api_append_query(built, "labels", gctl_api_param(params, "label"));
-	gctl_api_append_query(built, "assignee", gctl_api_param(params, "assignee"));
+	gctl_api_append_query(built, "page", gctl_api_param(params, "page"));
 	request = req(context, "GET", built->str, params, NULL);
 	g_string_free(built, TRUE);
 	return request;
+}
+
+/*
+ * filtered_req:
+ * @context: the forge context
+ * @path: the list, which may have a query already
+ * @params: the request parameters
+ * @filters: (array zero-terminated=1): pairs of the name of a parameter
+ *     and that of the forge for it
+ *
+ * Returns: (transfer full): the request for one page of a list with
+ *     filters
+ */
+static GctlHttpRequest *
+filtered_req(
+	GctlForgeContext     *context,
+	const gchar          *path,
+	GHashTable           *params,
+	const gchar * const  *filters
+){
+	GString *built;
+	GctlHttpRequest *request;
+	guint i;
+
+	built = g_string_new(path);
+	for (i = 0; filters[i] != NULL; i += 2)
+		gctl_api_append_query(built, filters[i + 1],
+			gctl_api_param(params, filters[i]));
+	request = list_req(context, built->str, params);
+	g_string_free(built, TRUE);
+	return request;
+}
+
+/*
+ * list_state:
+ * @params: the request parameters
+ *
+ * Returns: (transfer none) (nullable): the state for a list of pull
+ *     requests; a merged one is a closed one there, and the caller has to
+ *     tell them apart
+ */
+static const gchar *
+list_state(GHashTable *params)
+{
+	const gchar *state;
+
+	state = gctl_api_param(params, "state");
+	return g_strcmp0(state, "merged") == 0 ? "closed" : state;
+}
+
+/*
+ * run_status:
+ * @params: the request parameters
+ *
+ * Returns: (transfer none) (nullable): the status for a list of runs, in
+ *     the words of this forge; %NULL for all of them
+ */
+static const gchar *
+run_status(GHashTable *params)
+{
+	static const struct {
+		const gchar *given;
+		const gchar *name;
+	} names[] = {
+		{ "failed", "failure" },
+		{ "canceled", "cancelled" },
+		{ "running", "in_progress" }
+	};
+	const gchar *state;
+	guint i;
+
+	state = gctl_api_param(params, "state");
+	if (g_strcmp0(state, "all") == 0)
+		return NULL;
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		if (g_strcmp0(state, names[i].given) == 0)
+			return names[i].name;
+	}
+	return state;
 }
 
 static gchar *
@@ -108,6 +192,22 @@ json_keys(
 	return gctl_api_json_object_from_params(params, keys);
 }
 
+/*
+ * edits_as_issue:
+ * @params: (nullable): the parameters of a pull request edit
+ *
+ * A pull request is an issue on GitHub, and only the request for the
+ * issue takes assignees and labels.
+ *
+ * Returns: whether the edit has to go there
+ */
+static gboolean
+edits_as_issue(GHashTable *params)
+{
+	return gctl_api_param(params, "assignee") != NULL ||
+	       gctl_api_param(params, "label") != NULL;
+}
+
 static gchar *
 github_build_body(
 	GctlResourceKind  kind,
@@ -116,8 +216,7 @@ github_build_body(
 ){
 	static const gchar *pr_create[] = { "title", "body", "head", "base", "draft", NULL };
 	static const gchar *pr_edit[] = { "title", "body", "base", NULL };
-	static const gchar *issue_create[] = { "title", "body", NULL };
-	static const gchar *issue_edit[] = { "title", "body", NULL };
+	static const gchar *issue_text[] = { "title", "body", NULL };
 	static const gchar *repo_create[] = { "name", "description", "private", "homepage", NULL };
 	static const gchar *release_create[] = { "tag_name", "name", "body", "draft", "prerelease", NULL };
 	static const gchar *label_create[] = { "name", "color", "description", NULL };
@@ -178,12 +277,19 @@ github_build_body(
 
 	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_CREATE)
 		return json_keys(params, pr_create);
-	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT)
+	if (verb == GCTL_VERB_EDIT &&
+	    kind == GCTL_RESOURCE_KIND_PR && !edits_as_issue(params))
 		return json_keys(params, pr_edit);
-	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_CREATE)
-		return json_keys(params, issue_create);
-	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_EDIT)
-		return json_keys(params, issue_edit);
+	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
+	    (verb == GCTL_VERB_EDIT || verb == GCTL_VERB_CREATE)) {
+		gchar *json;
+
+		json = json_keys(params, issue_text);
+		json = gctl_api_json_add_list(json, "assignees",
+			gctl_api_param(params, "assignee"), FALSE);
+		return gctl_api_json_add_list(json, "labels",
+			gctl_api_param(params, "label"), FALSE);
+	}
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE)
 		return json_keys(params, repo_create);
 	if (kind == GCTL_RESOURCE_KIND_RELEASE && verb == GCTL_VERB_CREATE) {
@@ -303,6 +409,9 @@ github_forge_build_request(
 	GHashTable         *params,
 	GError            **error
 ){
+	static const gchar * const merge_methods[] = {
+		"merge", "squash", "rebase", NULL
+	};
 	g_autofree gchar *body = NULL;
 	const gchar *path;
 
@@ -311,17 +420,30 @@ github_forge_build_request(
 	switch (resource) {
 	case GCTL_RESOURCE_KIND_PR:
 		switch (verb) {
-		case GCTL_VERB_LIST:
-			return list_req(context, "/repos/{owner}/{repo}/pulls", params);
+		case GCTL_VERB_LIST: {
+			g_autoptr(GString) built = NULL;
+
+			/* it has no filter by people or labels: the caller has */
+			built = g_string_new("/repos/{owner}/{repo}/pulls");
+			gctl_api_append_query(built, "state", list_state(params));
+			return list_req(context, built->str, params);
+		}
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/repos/{owner}/{repo}/pulls/{number}", params, NULL);
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/repos/{owner}/{repo}/pulls", params, body);
 		case GCTL_VERB_EDIT:
+			if (edits_as_issue(params))
+				return req(context, "PATCH", "/repos/{owner}/{repo}/issues/{number}", params, body);
+			return req(context, "PATCH", "/repos/{owner}/{repo}/pulls/{number}", params, body);
 		case GCTL_VERB_CLOSE:
 		case GCTL_VERB_REOPEN:
 			return req(context, "PATCH", "/repos/{owner}/{repo}/pulls/{number}", params, body);
 		case GCTL_VERB_MERGE:
+			if (!gctl_api_check_merge_method("GitHub",
+			        gctl_api_param(params, "strategy"),
+			        merge_methods, error))
+				return NULL;
 			return req(context, "PUT", "/repos/{owner}/{repo}/pulls/{number}/merge", params, body);
 		case GCTL_VERB_COMMENT:
 			return req(context, "POST", "/repos/{owner}/{repo}/issues/{number}/comments", params, body);
@@ -336,8 +458,18 @@ github_forge_build_request(
 
 	case GCTL_RESOURCE_KIND_ISSUE:
 		switch (verb) {
-		case GCTL_VERB_LIST:
-			return list_req(context, "/repos/{owner}/{repo}/issues", params);
+		case GCTL_VERB_LIST: {
+			static const gchar * const filters[] = {
+				"author", "creator",
+				"assignee", "assignee",
+				"label", "labels", NULL
+			};
+			g_autoptr(GString) built = NULL;
+
+			built = g_string_new("/repos/{owner}/{repo}/issues");
+			gctl_api_append_query(built, "state", list_state(params));
+			return filtered_req(context, built->str, params, filters);
+		}
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/repos/{owner}/{repo}/issues/{number}", params, NULL);
 		case GCTL_VERB_CREATE:
@@ -357,6 +489,7 @@ github_forge_build_request(
 		switch (verb) {
 		case GCTL_VERB_LIST: {
 			const gchar *owner;
+			const gchar *wanted;
 			GString *path_buf;
 			GctlHttpRequest *request;
 
@@ -372,10 +505,22 @@ github_forge_build_request(
 			}
 			else
 				g_string_append(path_buf, "/user/repos");
-			gctl_api_append_query(path_buf, "per_page", gctl_api_param(params, "limit"));
-			gctl_api_append_query(path_buf, "page", gctl_api_param(params, "page"));
-			gctl_api_append_query(path_buf, "type", gctl_api_param(params, "visibility"));
-			request = req(context, "GET", path_buf->str, params, NULL);
+			/* only the list of the own ones takes it, and no "internal" */
+			wanted = gctl_api_param(params, "visibility");
+			if (owner == NULL && (g_strcmp0(wanted, "public") == 0 ||
+			                      g_strcmp0(wanted, "private") == 0))
+				gctl_api_append_query(path_buf, "visibility", wanted);
+			/* it cannot sort by stars */
+			wanted = gctl_api_param(params, "sort");
+			if (g_strcmp0(wanted, "name") == 0) {
+				gctl_api_append_query(path_buf, "sort", "full_name");
+				gctl_api_append_query(path_buf, "direction", "asc");
+			} else if (g_strcmp0(wanted, "created") == 0 ||
+			           g_strcmp0(wanted, "updated") == 0) {
+				gctl_api_append_query(path_buf, "sort", wanted);
+				gctl_api_append_query(path_buf, "direction", "desc");
+			}
+			request = list_req(context, path_buf->str, params);
 			g_string_free(path_buf, TRUE);
 			return request;
 		}
@@ -425,6 +570,13 @@ github_forge_build_request(
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/repos/{owner}/{repo}/releases", params, body);
 		case GCTL_VERB_DELETE:
+			/* {number} would stand for the tag, which is no id */
+			if (gctl_api_param(params, "number") == NULL) {
+				g_set_error_literal(error, GCTL_ERROR,
+					GCTL_ERROR_INVALID_ARGS,
+					"deleting a release on GitHub needs its id");
+				return NULL;
+			}
 			return req(context, "DELETE", "/repos/{owner}/{repo}/releases/{number}", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
@@ -437,12 +589,18 @@ github_forge_build_request(
 
 	case GCTL_RESOURCE_KIND_CI:
 		switch (verb) {
-		case GCTL_VERB_LIST:
-			return list_req(context, "/repos/{owner}/{repo}/actions/runs", params);
+		case GCTL_VERB_LIST: {
+			g_autoptr(GString) built = NULL;
+
+			built = g_string_new("/repos/{owner}/{repo}/actions/runs");
+			gctl_api_append_query(built, "status", run_status(params));
+			return list_req(context, built->str, params);
+		}
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/repos/{owner}/{repo}/actions/runs/{number}", params, NULL);
 		case GCTL_VERB_LOG:
-			return req(context, "GET", "/repos/{owner}/{repo}/actions/runs/{number}/logs", params, NULL);
+			/* of a job: that of a run is a ZIP archive */
+			return req(context, "GET", "/repos/{owner}/{repo}/actions/jobs/{number}/logs", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
 			return NULL;
@@ -464,8 +622,10 @@ github_forge_build_request(
 	case GCTL_RESOURCE_KIND_NOTIFICATION:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/notifications", params, NULL);
+			return list_req(context, "/notifications", params);
 		case GCTL_VERB_READ:
+			if (gctl_api_param(params, "number") != NULL)
+				return req(context, "PATCH", "/notifications/threads/{number}", params, NULL);
 			return req(context, "PUT", "/notifications", params, "{}");
 		default:
 			set_unsupported(error, resource, verb);
@@ -475,7 +635,7 @@ github_forge_build_request(
 	case GCTL_RESOURCE_KIND_KEY:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/user/keys", params, NULL);
+			return list_req(context, "/user/keys", params);
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/user/keys", params, body);
 		case GCTL_VERB_DELETE:
@@ -488,7 +648,7 @@ github_forge_build_request(
 	case GCTL_RESOURCE_KIND_WEBHOOK:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/repos/{owner}/{repo}/hooks", params, NULL);
+			return list_req(context, "/repos/{owner}/{repo}/hooks", params);
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/repos/{owner}/{repo}/hooks/{number}", params, NULL);
 		case GCTL_VERB_CREATE:

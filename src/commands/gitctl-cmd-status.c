@@ -21,6 +21,9 @@
 #include "commands/gitctl-cmd-common-private.h"
 #include "commands/gitctl-cmd-status.h"
 
+/* The number of commits under "Recent Activity" */
+#define RECENT_COMMITS (5)
+
 /* ── Usage printer ───────────────────────────────────────────────────── */
 
 /**
@@ -38,6 +41,7 @@ print_usage(void)
 	g_printerr("  - Open pull request count\n");
 	g_printerr("  - Open issue count\n");
 	g_printerr("  - Recent activity summary\n");
+	g_printerr("\nWith -o json, yaml or csv the same as data.\n");
 }
 
 /* ── Count helper ────────────────────────────────────────────────────── */
@@ -49,8 +53,7 @@ print_usage(void)
  * @forge: the #GctlForge module
  * @context: the resolved #GctlForgeContext
  *
- * Runs a list command for @kind with state=open and limit=100,
- * then counts the lines in the output as a rough resource count.
+ * Reads the whole list, as not every forge says how long it is.
  *
  * Returns: the number of open resources, or -1 on error
  */
@@ -62,92 +65,308 @@ count_open_resources(
 	GctlForgeContext *context
 ){
 	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GPtrArray) resources = NULL;
 	g_autoptr(GError) error = NULL;
-	g_autoptr(GctlCommandResult) result = NULL;
-	const gchar *stdout_text;
-	gchar **lines;
-	gint count;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("state"), g_strdup("open"));
-	g_hash_table_insert(params, g_strdup("limit"), g_strdup("100"));
 
-	result = gctl_cmd_forge_call(
-		app, forge, context, kind, GCTL_VERB_LIST, params, &error);
-
-	if (result == NULL ||
-	    gctl_command_result_get_exit_code(result) != 0)
-		return -1;
-
-	stdout_text = gctl_command_result_get_stdout(result);
-	if (stdout_text == NULL || stdout_text[0] == '\0')
-		return 0;
-
-	/*
-	 * Parse the output through the forge's list parser to get an
-	 * accurate count of resources returned.
-	 */
-	{
-		g_autoptr(GPtrArray) resources = NULL;
-
-		resources = gctl_forge_parse_list_output(
-		    forge, kind, stdout_text, &error);
-
-		if (resources != NULL)
-			return (gint)resources->len;
-	}
-
-	/* Fallback: count non-empty lines */
-	lines = g_strsplit(stdout_text, "\n", -1);
-	count = 0;
-	if (lines != NULL)
-	{
-		gint i;
-		for (i = 0; lines[i] != NULL; i++)
-		{
-			if (lines[i][0] != '\0')
-				count++;
-		}
-		g_strfreev(lines);
-	}
-
-	return count;
+	resources = gctl_cmd_fetch_list(app, forge, context, kind, params,
+	                                &error);
+	if (resources == NULL)
+		g_printerr("error: could not count the open %ss: %s\n",
+			kind == GCTL_RESOURCE_KIND_PR ? "pull request" : "issue",
+			error != NULL ? error->message : "unknown error");
+	return resources != NULL ? (gint)resources->len : -1;
 }
 
-/* ── Recent activity helper ──────────────────────────────────────────── */
-
-/**
- * print_recent_activity:
- * @app: the #GctlApp instance
+/*
+ * is_checkout:
+ * @context: the context, whose repository is one from --repo
  *
- * Runs "git log --oneline -5" to show recent commit activity.
+ * Returns: whether that is the repository of the checkout's remote
+ */
+static gboolean
+is_checkout(GctlForgeContext *context)
+{
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	const gchar *url;
+
+	url = gctl_forge_context_get_remote_url(context);
+	return url != NULL &&
+	       gctl_cmd_parse_mirror_url(url, &host, &owner, &repo) &&
+	       g_ascii_strcasecmp(owner,
+	           gctl_forge_context_get_owner(context)) == 0 &&
+	       g_ascii_strcasecmp(repo,
+	           gctl_forge_context_get_repo_name(context)) == 0;
+}
+
+/* ── Output ──────────────────────────────────────────────────────────── */
+
+/*
+ * StatusReport:
+ * @forge: the type of the forge
+ * @host: its host
+ * @repository: OWNER/REPO
+ * @have_module: whether the forge could be asked
+ * @open_prs: the number of open pull requests, or -1 if not known
+ * @open_issues: the number of open issues, or -1 if not known
+ * @commits: (nullable) (element-type GctlResource): the last commits, or
+ *     %NULL if they cannot be read
+ *
+ * What the command found out, for every output format.
+ */
+typedef struct {
+	const gchar *forge;
+	const gchar *host;
+	const gchar *repository;
+	gboolean     have_module;
+	gint         open_prs;
+	gint         open_issues;
+	GPtrArray   *commits;
+} StatusReport;
+
+/*
+ * print_count:
+ * @label: the label, padded
+ * @report: the report
+ * @count: the count, or -1
+ * @dry_run: whether nothing was asked
  */
 static void
-print_recent_activity(GctlApp *app)
+print_count(
+	const gchar        *label,
+	const StatusReport *report,
+	gint                count,
+	gboolean            dry_run
+){
+	if (!report->have_module)
+		g_print("  %s (forge CLI not available)\n", label);
+	else if (dry_run)
+		/* nothing was asked, so 0 would be made up */
+		g_print("  %s (dry run)\n", label);
+	else if (count >= 0)
+		g_print("  %s %d\n", label, count);
+	else
+		g_print("  %s (unavailable)\n", label);
+}
+
+/*
+ * print_recent_activity:
+ * @report: the report
+ *
+ * Prints one line for each of the last commits.
+ */
+static void
+print_recent_activity(const StatusReport *report)
 {
-	GctlExecutor *executor;
-	g_autoptr(GError) error = NULL;
-	g_autoptr(GctlCommandResult) result = NULL;
-	const gchar *argv[] = {
-		"git", "log", "--oneline", "-5", "--format=%h %s (%ar)", NULL
-	};
-	const gchar *stdout_text;
+	guint i;
 
-	executor = gctl_app_get_executor(app);
-
-	result = gctl_executor_run(executor, argv, &error);
-	if (result == NULL ||
-	    gctl_command_result_get_exit_code(result) != 0)
-	{
+	if (report->commits == NULL) {
 		g_print("  (unable to retrieve recent commits)\n");
 		return;
 	}
-
-	stdout_text = gctl_command_result_get_stdout(result);
-	if (stdout_text != NULL && stdout_text[0] != '\0')
-		g_print("%s", stdout_text);
-	else if (!gctl_app_get_dry_run(app))
+	if (report->commits->len == 0)
 		g_print("  (no commits)\n");
+
+	for (i = 0; i < report->commits->len; i++) {
+		GctlResource *commit;
+		g_autofree gchar *subject = NULL;
+
+		commit = (GctlResource *)g_ptr_array_index(report->commits, i);
+		subject = gctl_text_for_terminal(
+			gctl_resource_get_title(commit), FALSE);
+		g_print("%s %s (%s)\n",
+		        gctl_resource_get_extra(commit, "sha"), subject,
+		        gctl_resource_get_created_at(commit));
+	}
+}
+
+/*
+ * add_count:
+ * @builder: a builder inside of an object
+ * @key: the member
+ * @count: the count; -1 is written as null
+ */
+static void
+add_count(
+	JsonBuilder *builder,
+	const gchar *key,
+	gint         count
+){
+	json_builder_set_member_name(builder, key);
+	if (count >= 0)
+		json_builder_add_int_value(builder, count);
+	else
+		json_builder_add_null_value(builder);
+}
+
+/*
+ * add_string:
+ * @builder: a builder inside of an object
+ * @key: the member
+ * @value: (nullable): its value
+ */
+static void
+add_string(
+	JsonBuilder *builder,
+	const gchar *key,
+	const gchar *value
+){
+	json_builder_set_member_name(builder, key);
+	json_builder_add_string_value(builder, value != NULL ? value : "");
+}
+
+/*
+ * print_json:
+ * @report: the report
+ *
+ * Prints one object.  All keys are always there; what is not known is
+ * null.
+ */
+static void
+print_json(const StatusReport *report)
+{
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autofree gchar *text = NULL;
+	guint i;
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	add_string(builder, "forge", report->forge);
+	add_string(builder, "host", report->host);
+	add_string(builder, "repository", report->repository);
+	add_count(builder, "open_prs", report->open_prs);
+	add_count(builder, "open_issues", report->open_issues);
+
+	json_builder_set_member_name(builder, "recent_commits");
+	if (report->commits == NULL) {
+		json_builder_add_null_value(builder);
+	} else {
+		json_builder_begin_array(builder);
+		for (i = 0; i < report->commits->len; i++) {
+			GctlResource *commit;
+
+			commit = (GctlResource *)g_ptr_array_index(
+				report->commits, i);
+			json_builder_begin_object(builder);
+			add_string(builder, "sha",
+				gctl_resource_get_extra(commit, "sha"));
+			add_string(builder, "title",
+				gctl_resource_get_title(commit));
+			add_string(builder, "author",
+				gctl_resource_get_author(commit));
+			add_string(builder, "created_at",
+				gctl_resource_get_created_at(commit));
+			json_builder_end_object(builder);
+		}
+		json_builder_end_array(builder);
+	}
+	json_builder_end_object(builder);
+
+	root = json_builder_get_root(builder);
+	gen = json_generator_new();
+	json_generator_set_pretty(gen, TRUE);
+	json_generator_set_indent(gen, 2);
+	json_generator_set_root(gen, root);
+	text = json_generator_to_data(gen, NULL);
+	g_print("%s\n", text);
+}
+
+/*
+ * print_yaml_field:
+ * @prefix: what stands before the key
+ * @key: the key
+ * @value: (nullable): its value
+ */
+static void
+print_yaml_field(
+	const gchar *prefix,
+	const gchar *key,
+	const gchar *value
+){
+	g_autofree gchar *scalar = NULL;
+
+	scalar = gctl_yaml_scalar(value);
+	g_print("%s%s: %s\n", prefix, key, scalar);
+}
+
+/*
+ * print_yaml:
+ * @report: the report
+ *
+ * Prints the mapping of print_json().
+ */
+static void
+print_yaml(const StatusReport *report)
+{
+	guint i;
+
+	print_yaml_field("", "forge", report->forge);
+	print_yaml_field("", "host", report->host);
+	print_yaml_field("", "repository", report->repository);
+	if (report->open_prs >= 0)
+		g_print("open_prs: %d\n", report->open_prs);
+	else
+		g_print("open_prs: null\n");
+	if (report->open_issues >= 0)
+		g_print("open_issues: %d\n", report->open_issues);
+	else
+		g_print("open_issues: null\n");
+
+	if (report->commits == NULL) {
+		g_print("recent_commits: null\n");
+		return;
+	}
+	if (report->commits->len == 0) {
+		g_print("recent_commits: []\n");
+		return;
+	}
+	g_print("recent_commits:\n");
+	for (i = 0; i < report->commits->len; i++) {
+		GctlResource *commit;
+
+		commit = (GctlResource *)g_ptr_array_index(report->commits, i);
+		print_yaml_field("  - ", "sha",
+			gctl_resource_get_extra(commit, "sha"));
+		print_yaml_field("    ", "title",
+			gctl_resource_get_title(commit));
+		print_yaml_field("    ", "author",
+			gctl_resource_get_author(commit));
+		print_yaml_field("    ", "created_at",
+			gctl_resource_get_created_at(commit));
+	}
+}
+
+/*
+ * print_csv:
+ * @report: the report
+ *
+ * Prints a header and one row.  The commits do not fit in a row and are
+ * left out; a count that is not known is empty.
+ */
+static void
+print_csv(const StatusReport *report)
+{
+	g_autofree gchar *host = NULL;
+	g_autofree gchar *repository = NULL;
+	g_autofree gchar *prs = NULL;
+	g_autofree gchar *issues = NULL;
+
+	host = gctl_csv_quote(report->host);
+	repository = gctl_csv_quote(report->repository);
+	if (report->open_prs >= 0)
+		prs = g_strdup_printf("%d", report->open_prs);
+	if (report->open_issues >= 0)
+		issues = g_strdup_printf("%d", report->open_issues);
+
+	g_print("FORGE,HOST,REPOSITORY,OPEN_PRS,OPEN_ISSUES\n");
+	g_print("%s,%s,%s,%s,%s\n", report->forge, host, repository,
+	        prs != NULL ? prs : "", issues != NULL ? issues : "");
 }
 
 /* ── Main entry point ────────────────────────────────────────────────── */
@@ -181,8 +400,10 @@ gctl_cmd_status(
 	g_autofree gchar *shown_repo = NULL;
 	g_autofree gchar **words = NULL;
 	gint n_words;
-	gint pr_count;
-	gint issue_count;
+	g_autoptr(GPtrArray) commits = NULL;
+	StatusReport report;
+	GctlOutputFormat format;
+	gboolean dry_run;
 
 	/* Handle --help / -h */
 	if (argc >= 1 &&
@@ -241,52 +462,75 @@ gctl_cmd_status(
 	forge = gctl_module_manager_find_forge(module_manager,
 	                                       gctl_forge_context_get_forge_type(context));
 
-	/* Print header */
 	owner_repo = gctl_forge_context_get_owner_repo(context);
 	shown_host = gctl_arg_for_message(
 		gctl_forge_context_get_host(context));
 	shown_repo = gctl_arg_for_message(owner_repo);
 
-	g_print("Repository Status\n");
-	g_print("─────────────────────────────────────\n");
-	g_print("  Forge:      %s\n",
-	        gctl_forge_type_to_string(
-	            gctl_forge_context_get_forge_type(context)));
-	g_print("  Host:       %s\n", shown_host);
-	g_print("  Repository: %s\n", shown_repo);
+	report.forge = gctl_forge_type_to_string(
+		gctl_forge_context_get_forge_type(context));
+	report.host = shown_host;
+	report.repository = shown_repo;
+	report.have_module = forge != NULL;
+	report.open_prs = -1;
+	report.open_issues = -1;
+
+	format = gctl_app_get_output_format(app);
+	dry_run = gctl_app_get_dry_run(app);
+
+	/* The text comes piece by piece, as the forge may need its time */
+	if (format == GCTL_OUTPUT_FORMAT_TABLE) {
+		g_print("Repository Status\n");
+		g_print("─────────────────────────────────────\n");
+		g_print("  Forge:      %s\n", report.forge);
+		g_print("  Host:       %s\n", report.host);
+		g_print("  Repository: %s\n", report.repository);
+	}
 
 	/* Gather counts when the forge's module is loaded */
-	if (forge != NULL)
-	{
-		pr_count = count_open_resources(
-		    app, GCTL_RESOURCE_KIND_PR, forge, context);
-		issue_count = count_open_resources(
-		    app, GCTL_RESOURCE_KIND_ISSUE, forge, context);
-
-		/* nothing was asked, so 0 would be made up */
-		if (gctl_app_get_dry_run(app))
-			g_print("  Open PRs:   (dry run)\n");
-		else if (pr_count >= 0)
-			g_print("  Open PRs:   %d\n", pr_count);
-		else
-			g_print("  Open PRs:   (unavailable)\n");
-
-		if (gctl_app_get_dry_run(app))
-			g_print("  Open Issues: (dry run)\n");
-		else if (issue_count >= 0)
-			g_print("  Open Issues: %d\n", issue_count);
-		else
-			g_print("  Open Issues: (unavailable)\n");
-	}
-	else
-	{
-		g_print("  Open PRs:   (forge CLI not available)\n");
-		g_print("  Open Issues: (forge CLI not available)\n");
+	if (forge != NULL) {
+		report.open_prs = count_open_resources(
+			app, GCTL_RESOURCE_KIND_PR, forge, context);
+		report.open_issues = count_open_resources(
+			app, GCTL_RESOURCE_KIND_ISSUE, forge, context);
 	}
 
-	g_print("\nRecent Activity\n");
-	g_print("─────────────────────────────────────\n");
-	print_recent_activity(app);
+	if (format == GCTL_OUTPUT_FORMAT_TABLE) {
+		print_count("Open PRs:  ", &report, report.open_prs, dry_run);
+		print_count("Open Issues:", &report, report.open_issues,
+		            dry_run);
+		g_print("\nRecent Activity\n");
+		g_print("─────────────────────────────────────\n");
+	}
 
-	return 0;
+	/* git has the commits of the checkout only */
+	if (!gctl_context_resolver_get_forced_repo(resolver, NULL, NULL) ||
+	    is_checkout(context))
+		commits = gctl_cmd_load_commits(app, RECENT_COMMITS, NULL,
+		                                NULL);
+	report.commits = commits;
+
+	/* A dry run has shown its requests and has no data */
+	if (dry_run)
+		return 0;
+
+	switch (format) {
+	case GCTL_OUTPUT_FORMAT_JSON:
+		print_json(&report);
+		break;
+	case GCTL_OUTPUT_FORMAT_YAML:
+		print_yaml(&report);
+		break;
+	case GCTL_OUTPUT_FORMAT_CSV:
+		print_csv(&report);
+		break;
+	case GCTL_OUTPUT_FORMAT_TABLE:
+	default:
+		print_recent_activity(&report);
+		break;
+	}
+
+	/* the reason is on stderr */
+	return forge != NULL && report.open_prs >= 0 && report.open_issues >= 0
+		? 0 : 1;
 }

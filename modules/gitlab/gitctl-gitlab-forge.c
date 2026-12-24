@@ -78,6 +78,14 @@ req(
 		GCTL_FORGE_TYPE_GITLAB, context, method, path, params, body);
 }
 
+/*
+ * list_req:
+ * @context: the forge context
+ * @path: the list, which may have a query already
+ * @params: the request parameters
+ *
+ * Returns: (transfer full): the request for one page of a list
+ */
 static GctlHttpRequest *
 list_req(
 	GctlForgeContext *context,
@@ -88,14 +96,91 @@ list_req(
 	GctlHttpRequest *request;
 
 	built = g_string_new(path);
-	gctl_api_append_query(built, "state", gctl_api_param(params, "state"));
 	gctl_api_append_query(built, "per_page", gctl_api_param(params, "limit"));
-	gctl_api_append_query(built, "author_username", gctl_api_param(params, "author"));
-	gctl_api_append_query(built, "labels", gctl_api_param(params, "label"));
-	gctl_api_append_query(built, "assignee_username", gctl_api_param(params, "assignee"));
+	gctl_api_append_query(built, "page", gctl_api_param(params, "page"));
 	request = req(context, "GET", built->str, params, NULL);
 	g_string_free(built, TRUE);
 	return request;
+}
+
+/*
+ * filtered_req:
+ * @context: the forge context
+ * @path: the list, which may have a query already
+ * @params: the request parameters
+ * @filters: (array zero-terminated=1): pairs of the name of a parameter
+ *     and that of the forge for it
+ *
+ * Returns: (transfer full): the request for one page of a list with
+ *     filters
+ */
+static GctlHttpRequest *
+filtered_req(
+	GctlForgeContext     *context,
+	const gchar          *path,
+	GHashTable           *params,
+	const gchar * const  *filters
+){
+	GString *built;
+	GctlHttpRequest *request;
+	guint i;
+
+	built = g_string_new(path);
+	for (i = 0; filters[i] != NULL; i += 2)
+		gctl_api_append_query(built, filters[i + 1],
+			gctl_api_param(params, filters[i]));
+	request = list_req(context, built->str, params);
+	g_string_free(built, TRUE);
+	return request;
+}
+
+/*
+ * list_state:
+ * @params: the request parameters
+ *
+ * Returns: (transfer none) (nullable): the state for a list of merge
+ *     requests or issues, in GitLab's words
+ */
+static const gchar *
+list_state(GHashTable *params)
+{
+	const gchar *state;
+
+	state = gctl_api_param(params, "state");
+	return g_strcmp0(state, "open") == 0 ? "opened" : state;
+}
+
+/*
+ * run_status:
+ * @params: the request parameters
+ *
+ * Returns: (transfer none) (nullable): the status for a list of runs, in
+ *     the words of this forge; %NULL for all of them
+ */
+static const gchar *
+run_status(GHashTable *params)
+{
+	static const struct {
+		const gchar *given;
+		const gchar *name;
+	} names[] = {
+		{ "failure", "failed" },
+		{ "cancelled", "canceled" },
+		{ "in_progress", "running" },
+		{ "queued", "pending" },
+		{ "waiting", "pending" }
+	};
+	const gchar *state;
+	guint i;
+
+	state = gctl_api_param(params, "state");
+	if (g_strcmp0(state, "all") == 0)
+		return NULL;
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		if (g_strcmp0(state, names[i].given) == 0)
+			return names[i].name;
+	}
+	return state;
 }
 
 /*
@@ -251,6 +336,7 @@ gitlab_build_body(
 		{ "enable_wiki",   "wiki_access_level" }
 	};
 	const gchar *val;
+	gchar *json;
 	GString *out;
 	gboolean first;
 	guint i;
@@ -269,8 +355,14 @@ gitlab_build_body(
 		return g_strdup("{\"state_event\":\"close\"}");
 	if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_REOPEN)
 		return g_strdup("{\"state_event\":\"reopen\"}");
-	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_MERGE)
-		return g_strdup("{}");
+	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_MERGE) {
+		/* without "squash" the merge request's own setting holds */
+		val = gctl_api_param(params, "strategy");
+		if (val == NULL)
+			return g_strdup("{}");
+		return g_strdup_printf("{\"squash\":%s}",
+			strcmp(val, "squash") == 0 ? "true" : "false");
+	}
 	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
 	    verb == GCTL_VERB_COMMENT)
 	{
@@ -302,12 +394,15 @@ gitlab_build_body(
 	} else if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT) {
 		ADD_STR("title", "title");
 		ADD_STR("description", "body");
+		ADD_STR("labels", "label");
 	} else if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_CREATE) {
 		ADD_STR("title", "title");
 		ADD_STR("description", "body");
+		ADD_STR("labels", "label");
 	} else if (kind == GCTL_RESOURCE_KIND_ISSUE && verb == GCTL_VERB_EDIT) {
 		ADD_STR("title", "title");
 		ADD_STR("description", "body");
+		ADD_STR("labels", "label");
 	} else if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE) {
 		ADD_STR("name", "name");
 		/*
@@ -329,6 +424,15 @@ gitlab_build_body(
 				ADD_STR("namespace_id", "namespace_id");
 			}
 		}
+		/*
+		 * Without a path GitLab makes one from the name, and a dot
+		 * in it becomes a dash.  A name that is no path is left to
+		 * GitLab.
+		 */
+		val = gctl_api_param(params, "name");
+		if (val != NULL && val[strspn(val, G_CSET_a_2_z G_CSET_A_2_Z
+		        G_CSET_DIGITS "_.-")] == '\0')
+			ADD_STR("path", "name");
 		ADD_STR("description", "description");
 		val = gctl_api_param(params, "private");
 		if (val != NULL && g_strcmp0(val, "true") == 0) {
@@ -399,13 +503,18 @@ gitlab_build_body(
 
 #undef ADD_STR
 
-	if (first) {
-		g_string_free(out, TRUE);
-		return NULL;
-	}
-
-	g_string_append_c(out, '}');
-	return g_string_free(out, FALSE);
+	if (first)
+		g_string_truncate(out, 0);
+	else
+		g_string_append_c(out, '}');
+	json = g_string_free(out, FALSE);
+	if (first)
+		g_clear_pointer(&json, g_free);
+	if ((kind == GCTL_RESOURCE_KIND_PR || kind == GCTL_RESOURCE_KIND_ISSUE) &&
+	    (verb == GCTL_VERB_CREATE || verb == GCTL_VERB_EDIT))
+		json = gctl_api_json_add_list(json, "assignee_ids",
+			gctl_api_param(params, "assignee_ids"), TRUE);
+	return json;
 }
 
 /*
@@ -499,6 +608,9 @@ gitlab_forge_build_request(
 	GHashTable         *params,
 	GError            **error
 ){
+	static const gchar * const merge_methods[] = {
+		"merge", "squash", NULL
+	};
 	g_autofree gchar *body = NULL;
 
 	/* refuse an event GitLab cannot subscribe to */
@@ -511,8 +623,18 @@ gitlab_forge_build_request(
 	switch (resource) {
 	case GCTL_RESOURCE_KIND_PR:
 		switch (verb) {
-		case GCTL_VERB_LIST:
-			return list_req(context, "/projects/{project}/merge_requests", params);
+		case GCTL_VERB_LIST: {
+			static const gchar * const filters[] = {
+				"author", "author_username",
+				"assignee", "assignee_username",
+				"label", "labels", NULL
+			};
+			g_autoptr(GString) built = NULL;
+
+			built = g_string_new("/projects/{project}/merge_requests");
+			gctl_api_append_query(built, "state", list_state(params));
+			return filtered_req(context, built->str, params, filters);
+		}
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/merge_requests/{number}", params, NULL);
 		case GCTL_VERB_CREATE:
@@ -522,11 +644,16 @@ gitlab_forge_build_request(
 		case GCTL_VERB_REOPEN:
 			return req(context, "PUT", "/projects/{project}/merge_requests/{number}", params, body);
 		case GCTL_VERB_MERGE:
+			/* a rebase is another request there, and no merge */
+			if (!gctl_api_check_merge_method("GitLab",
+			        gctl_api_param(params, "strategy"),
+			        merge_methods, error))
+				return NULL;
 			return req(context, "PUT", "/projects/{project}/merge_requests/{number}/merge", params, body);
 		case GCTL_VERB_COMMENT:
 			return req(context, "POST", "/projects/{project}/merge_requests/{number}/notes", params, body);
 		case GCTL_VERB_DIFF:
-			return req(context, "GET", "/projects/{project}/merge_requests/{number}/diffs", params, NULL);
+			return req(context, "GET", "/projects/{project}/merge_requests/{number}/raw_diffs", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
 			return NULL;
@@ -534,8 +661,18 @@ gitlab_forge_build_request(
 
 	case GCTL_RESOURCE_KIND_ISSUE:
 		switch (verb) {
-		case GCTL_VERB_LIST:
-			return list_req(context, "/projects/{project}/issues", params);
+		case GCTL_VERB_LIST: {
+			static const gchar * const filters[] = {
+				"author", "author_username",
+				"assignee", "assignee_username",
+				"label", "labels", NULL
+			};
+			g_autoptr(GString) built = NULL;
+
+			built = g_string_new("/projects/{project}/issues");
+			gctl_api_append_query(built, "state", list_state(params));
+			return filtered_req(context, built->str, params, filters);
+		}
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/issues/{number}", params, NULL);
 		case GCTL_VERB_CREATE:
@@ -555,6 +692,7 @@ gitlab_forge_build_request(
 		switch (verb) {
 		case GCTL_VERB_LIST: {
 			const gchar *owner;
+			const gchar *wanted;
 			GString *path;
 			GctlHttpRequest *request;
 
@@ -573,10 +711,27 @@ gitlab_forge_build_request(
 					group);
 			}
 			else
-				g_string_append(path, "/projects");
-			gctl_api_append_query(path, "per_page", gctl_api_param(params, "limit"));
-			gctl_api_append_query(path, "page", gctl_api_param(params, "page"));
-			request = req(context, "GET", path->str, params, NULL);
+				/* without it, all that anybody can see */
+				g_string_append(path, "/projects?membership=true");
+			wanted = gctl_api_param(params, "visibility");
+			if (g_strcmp0(wanted, "all") != 0)
+				gctl_api_append_query(path, "visibility", wanted);
+			gctl_api_append_query(path, "topic",
+				gctl_api_param(params, "topic"));
+			gctl_api_append_query(path, "with_programming_language",
+				gctl_api_param(params, "language"));
+			wanted = gctl_api_param(params, "sort");
+			if (g_strcmp0(wanted, "name") == 0) {
+				gctl_api_append_query(path, "order_by", "name");
+				gctl_api_append_query(path, "sort", "asc");
+			} else if (wanted != NULL) {
+				gctl_api_append_query(path, "order_by",
+					g_strcmp0(wanted, "created") == 0 ? "created_at"
+					: g_strcmp0(wanted, "stars") == 0 ? "star_count"
+					: "updated_at");
+				gctl_api_append_query(path, "sort", "desc");
+			}
+			request = list_req(context, path->str, params);
 			g_string_free(path, TRUE);
 			return request;
 		}
@@ -623,6 +778,15 @@ gitlab_forge_build_request(
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/releases/{tag}", params, NULL);
 		case GCTL_VERB_CREATE:
+			/* a release that was to be a draft must not go public */
+			if (gctl_api_param(params, "draft") != NULL ||
+			    gctl_api_param(params, "prerelease") != NULL) {
+				g_set_error_literal(error, GCTL_ERROR,
+					GCTL_ERROR_FORGE_UNSUPPORTED,
+					"GitLab has no draft or pre-release: "
+					"the release would be public at once");
+				return NULL;
+			}
 			return req(context, "POST", "/projects/{project}/releases", params, body);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/projects/{project}/releases/{tag}", params, NULL);
@@ -633,8 +797,13 @@ gitlab_forge_build_request(
 
 	case GCTL_RESOURCE_KIND_CI:
 		switch (verb) {
-		case GCTL_VERB_LIST:
-			return list_req(context, "/projects/{project}/pipelines", params);
+		case GCTL_VERB_LIST: {
+			g_autoptr(GString) built = NULL;
+
+			built = g_string_new("/projects/{project}/pipelines");
+			gctl_api_append_query(built, "status", run_status(params));
+			return list_req(context, built->str, params);
+		}
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/pipelines/{number}", params, NULL);
 		case GCTL_VERB_LOG:
@@ -660,8 +829,10 @@ gitlab_forge_build_request(
 	case GCTL_RESOURCE_KIND_NOTIFICATION:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/todos", params, NULL);
+			return list_req(context, "/todos", params);
 		case GCTL_VERB_READ:
+			if (gctl_api_param(params, "number") != NULL)
+				return req(context, "POST", "/todos/{number}/mark_as_done", params, NULL);
 			return req(context, "POST", "/todos/mark_as_done", params, NULL);
 		default:
 			set_unsupported(error, resource, verb);
@@ -671,7 +842,7 @@ gitlab_forge_build_request(
 	case GCTL_RESOURCE_KIND_KEY:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/user/keys", params, NULL);
+			return list_req(context, "/user/keys", params);
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/user/keys", params, body);
 		case GCTL_VERB_DELETE:
@@ -684,10 +855,18 @@ gitlab_forge_build_request(
 	case GCTL_RESOURCE_KIND_WEBHOOK:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/projects/{project}/hooks", params, NULL);
+			return list_req(context, "/projects/{project}/hooks", params);
 		case GCTL_VERB_GET:
 			return req(context, "GET", "/projects/{project}/hooks/{number}", params, NULL);
 		case GCTL_VERB_CREATE:
+			if (gctl_api_param(params, "content_type") != NULL &&
+			    strcmp(gctl_api_param(params, "content_type"),
+			           "json") != 0) {
+				g_set_error_literal(error, GCTL_ERROR,
+					GCTL_ERROR_FORGE_UNSUPPORTED,
+					"GitLab sends webhooks as JSON only");
+				return NULL;
+			}
 			return req(context, "POST", "/projects/{project}/hooks", params, body);
 		case GCTL_VERB_DELETE:
 			return req(context, "DELETE", "/projects/{project}/hooks/{number}", params, NULL);
@@ -699,7 +878,7 @@ gitlab_forge_build_request(
 	case GCTL_RESOURCE_KIND_MIRROR:
 		switch (verb) {
 		case GCTL_VERB_LIST:
-			return req(context, "GET", "/projects/{project}/remote_mirrors", params, NULL);
+			return list_req(context, "/projects/{project}/remote_mirrors", params);
 		case GCTL_VERB_CREATE:
 			return req(context, "POST", "/projects/{project}/remote_mirrors", params, body);
 		case GCTL_VERB_GET:

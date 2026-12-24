@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.4.0
+#+version: 0.5.0
 
 * Overview
 gitctl is a kubectl-like CLI tool and GObject library for managing git repositories across multiple forges (GitHub, GitLab, Forgejo, Gitea). It provides a unified noun-verb command interface that talks to each forge's REST API over libsoup. Local git is still used for clone, checkout, and commit.
@@ -108,7 +108,14 @@ Parsed output is normalized into =GctlResource=, which carries a small set of co
 - =table= and =csv= render a fixed column list per resource kind, pulling each cell from either a common field or a named extra
 - =json= and =yaml= emit the common fields at the top level and nest the extras under =extra=, sorted by key so output is stable
 
+=gctl_output_formatter_format_list()= is told the kind, so that =csv= has a header for an empty list too.  Cells of a table go through =gctl_text_for_terminal()=; a command that prints a text of a forge or of git by itself has to call it as well.  =gctl_yaml_scalar()= and =gctl_csv_quote()= are there for output that is not a list of resources, such as =status=.  All of them are in =core/gitctl-output-private.h=.
+
 A forge backend that adds a new field should therefore put it in the extras table; it shows up in =json=/=yaml= immediately, and in =table= once a column is added for it.
+
+* Output and Pager
+=main()= installs a handler for =g_print()= that writes through =gctl_output_write()=, because =g_print()= itself does not report an error.  The first error is remembered, and =gctl_output_finish()=, the last call of =main()=, turns it into a message and exit status 1.  It is also registered with =atexit()=, since GOption calls =exit()= after the help of a verb.  =EPIPE= is not an error.  =SIGPIPE= is ignored, so a reader that goes away does not end a command between two requests.
+
+With =--pager= the output is kept in memory, and =gctl_output_finish()= starts =$PAGER= through =/bin/sh=, writes the output to it and waits for its end.  Exit status 126 or 127 means that the shell could not run it; the output then goes to stdout.  Code that writes to stdout without =g_print()= is not seen by the pager, but its errors are found through =ferror()=.
 
 * Module System
 Modules are loaded in three phases:
@@ -193,26 +200,36 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - =--dry-run= prints =[dry-run] METHOD URL= to stderr and does not send the request. Tokens are never printed.
 - =--verbose= prints =[http] METHOD URL=.
 - Both print the URL through =gctl_request_url_for_message()=: with its query, but without user info and fragment, and with =***= for a parameter whose name is that of a secret, such as =private_token=.
-- The error text of a result (=gctl_command_result_get_stderr()=) is the forge's answer without the user info, query and fragment of a URL in it.  The result's =stdout= is the answer as it came.
+- The error text of a result (=gctl_command_result_get_stderr()=) is the forge's answer without the user info, query and fragment of a URL in it.  The result's =stdout= has all of the answer.
 - Redirects are followed one by one, up to 20, and the token is chosen again for each; see "Redirects" under "API credentials".
+- =gctl_http_client_send_for_page()= also returns what the =Link=, =X-Total-Count= and =X-Total= headers say; =gctl_cmd_fetch_list()= and =gctl_cmd_fetch_endpoint()= read lists with it, page by page.
+- An error answer without a body has =HTTP 502 Bad Gateway= or the like as its text.
+- =gctl_command_result_get_stdout_bytes()= has the answer as it came, the text is made valid UTF-8.
 - A final 3xx is a =GError=, not a result, except a 304 to a write.
 - HTTP statuses >= 400 are returned as a result with a non-zero exit code, matching the old subprocess contract.
 
 * Executor
 =GctlExecutor= still runs local git (clone, checkout, commit).
 
-- Default timeout is 30 seconds. =0= disables the timeout. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=. The kill closes the child's pipes, so =g_subprocess_communicate()= returns on its own; it is cancelled only if it has not returned two seconds later (a grandchild still holding the pipes). Cancelling first left GLib's pipe reads pending and leaked their buffers.
+- Default timeout is 30 seconds. =0= disables the timeout, as for =git clone=, =git fetch= and =git checkout=, which take as long as they need. On expiry the child is killed and the error is =GCTL_ERROR_EXECUTOR_TIMEOUT=. The kill closes the child's pipes, so =g_subprocess_communicate()= returns on its own; it is cancelled only if it has not returned two seconds later (a grandchild still holding the pipes). Cancelling first left GLib's pipe reads pending and leaked their buffers.
 - =--verbose= / =gctl_app_set_verbose()= is forwarded to the executor so it prints =[exec]= lines before spawning. A URL among the arguments is printed without user info, query and fragment, and so is one in what the command wrote to stderr.
 - =--output= / =gctl_app_set_output_format()= is forwarded to the formatter even after =gctl_app_initialize()=.
+- SIGINT and SIGTERM are not caught: gitctl ends at once, and sends no request that was still to come. git gets a Ctrl-C from the terminal too and removes an unfinished clone. Only while a pager runs, Ctrl-C is left to the pager.
 - Subprocess output that is not valid UTF-8 is replaced rather than failing the call.
+
+* Shell Completion
+=gitctl completion bash= has no list of verbs and options of its own. It calls each noun with =--help= and each verb with =VERB --help= while a capture is active; =gctl_cmd_print_verb_table()= and =gctl_cmd_parse_verb_options()= then hand over their tables (=gctl_cmd_completion_take_verbs()=, =gctl_cmd_completion_take_options()=) and the verb returns. So a verb must parse its options with that function before it does anything else, and a new option is offered without further work. Only the values of options are a table in =gitctl-cmd-completion.c=. The test =/cli-config/completion-is-help= compares what is offered for every verb with its =--help-all= and names each difference.
 
 * Configuration System
 Configuration is loaded from YAML with the following precedence:
 
 1. Command-line flags (highest priority)
-2. The file of =--config= or =GITCTL_CONFIG=
-3. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
-4. Built-in defaults (lowest priority)
+2. =GITCTL_*= environment variables
+3. The file of =--config= or =GITCTL_CONFIG=
+4. =$XDG_CONFIG_HOME/gitctl/config.yaml= (or =~/.config/gitctl/config.yaml=)
+5. Built-in defaults (lowest priority)
+
+A file can be loaded after options were applied (=--config= behind the verb), so =main.c= keeps the output format and the remote that an option or a variable chose, and applies them again after each file. =gctl_app_initialize()= takes the format of the default file unless =gctl_app_set_output_format()= was called before it.
 
 =gctl_config_load()= puts a file on top of what the =GctlConfig= has. A forge's section that names a server replaces what earlier files said about that forge, tokens included; see "Configuration Files" in [[file:commands.org][commands.org]]. Everything that can fail is checked first, so a file that is refused changes nothing. Refused are two sections for one forge, a section that takes the server of an earlier file away and names none, and a =hosts= that is not a list in a section without =default_host=. In each of these a token could go to a server that nobody named for it. For the same reason =apply_global_options()= in =main.c= makes any failed load of a =--config= or =GITCTL_CONFIG= file an error with exit status 1, before a command runs. That includes =GCTL_ERROR_CONFIG_NOT_FOUND=, a file that does not exist; only the default file may be missing. =gctl_config_load()= takes that from the error of reading the file, not from a separate check.
 
@@ -224,7 +241,9 @@ The configuration controls:
 - Forge-to-host mappings (e.g. =github.com= -> GitHub)
 - Optional REST API origin override per host or per forge (=api_url=, see below)
 - Optional API token or =token_file= per host or per forge (see "API credentials")
-- Command aliases (e.g. =prl= -> =pr list=)
+- Command aliases (e.g. =prl= -> =pr list=), split by =gctl_config_split_alias()=
+
+=gitctl config set= does not write the file from what was parsed, which would lose comments. libyaml tells where the value of the top-level key stands (=edit_text()= in =gitctl-cmd-config.c=), and only those characters are replaced. =check_edit()= then parses the old and the new text and compares every other key; the file is written only if they are equal.
 
 ** REST API origin
 Without any =api_url= the origin is derived from the remote host
@@ -241,7 +260,9 @@ stay.  The origin for a remote is chosen in this order:
 1. The =api_url= of the remote host's own =hosts= entry.
 2. The forge-level =forges.<name>.api_url=, but only when the remote
    host belongs to that forge in the config (listed in =hosts=, or its
-   =default_host= / =ssh_host=), or there is no remote.
+   =default_host= / =ssh_host=), or there is no remote: outside of a
+   repository, or in one without any remote.  A remote that git cannot
+   read is an error and does not count as none.
 3. The origin derived from the remote host.
 
 So a remote on a host the config does not list (used with =--forge=)

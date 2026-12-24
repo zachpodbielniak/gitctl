@@ -34,7 +34,7 @@ G_BEGIN_DECLS
 struct _GctlResource
 {
 	GctlResourceKind  kind;
-	gint              number;
+	gint64            number;
 	gchar            *title;
 	gchar            *state;
 	gchar            *author;
@@ -114,7 +114,7 @@ gctl_resource_get_kind(const GctlResource *self);
 void
 gctl_resource_set_number(
 	GctlResource  *self,
-	gint           number
+	gint64         number
 );
 
 /**
@@ -125,7 +125,7 @@ gctl_resource_set_number(
  *
  * Returns: the number
  */
-gint
+gint64
 gctl_resource_get_number(const GctlResource *self);
 
 /* ── Title ─────────────────────────────────────────────────────────── */

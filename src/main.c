@@ -12,6 +12,7 @@
 
 #define GCTL_COMPILATION
 
+#include <fcntl.h>
 #include <glib.h>
 #include <glib-object.h>
 #include <locale.h>
@@ -19,13 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "gitctl-types.h"
 #include "gitctl-enums.h"
 #include "gitctl-error.h"
 #include "gitctl-version.h"
 #include "core/gitctl-app.h"
+#include "core/gitctl-output-private.h"
 #include "core/gitctl-config.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-context-resolver.h"
 #include "core/gitctl-remote-url-private.h"
 #include "commands/gitctl-cmd-common-private.h"
@@ -64,17 +68,6 @@ static const gchar *license_text =
 	"You should have received a copy of the GNU Affero General Public License\n"
 	"along with this program.  If not, see <https://www.gnu.org/licenses/>.\n";
 
-/* ===== Signal handling ===== */
-
-static volatile sig_atomic_t g_interrupted = 0;
-
-static void
-signal_handler(int signum)
-{
-	(void)signum;
-	g_interrupted = 1;
-}
-
 /* ===== Global options ===== */
 
 static gboolean opt_version = FALSE;
@@ -102,6 +95,13 @@ static gint parse_output_format(const gchar *name);
 
 static GctlGlobalOptions early_opts;
 static GctlGlobalOptions late_opts;
+
+/*
+ * What the command line or the environment chose so far.  A file that
+ * is loaded later must not replace it, wherever --config stands.
+ */
+static gboolean  output_chosen = FALSE;
+static gchar    *remote_chosen = NULL;
 
 /*
  * GLOBAL_ENTRIES:
@@ -273,6 +273,7 @@ apply_global_options(
 			return FALSE;
 		}
 		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
+		output_chosen = TRUE;
 	}
 
 	/*
@@ -312,11 +313,20 @@ apply_global_options(
 		}
 	}
 
-	/* --remote */
+	/* the file's "output", unless an option or a variable says more */
+	if (!output_chosen)
+		gctl_app_set_output_format(app,
+			gctl_config_get_default_output_format(
+				gctl_app_get_config(app)));
+
+	/* --remote, also one of an earlier parse: the file has its own */
 	if (opts->remote != NULL) {
-		gctl_config_set_default_remote(gctl_app_get_config(app),
-		                               opts->remote);
+		g_free(remote_chosen);
+		remote_chosen = g_strdup(opts->remote);
 	}
+	if (remote_chosen != NULL)
+		gctl_config_set_default_remote(gctl_app_get_config(app),
+		                               remote_chosen);
 
 	/* --forge forces the forge type on the resolver */
 	if (opts->forge != NULL) {
@@ -382,13 +392,94 @@ apply_late_global_options(
 	return ok;
 }
 
-/* ===== Command dispatch table ===== */
+/* ===== Aliases ===== */
 
-typedef struct {
-	const gchar *name;
-	const gchar *description;
-	gint (*handler)(GctlApp *app, gint argc, gchar **argv);
-} GctlCommand;
+/*
+ * expand_alias:
+ * @app: the initialized #GctlApp
+ * @name: the name of an alias
+ * @argc: how many arguments follow it on the command line
+ * @argv: (array length=argc): those arguments
+ * @error: (nullable): return location for a #GError
+ *
+ * Puts the words of an alias in the place of its name.  Global options
+ * at their start are applied, as they are before a noun.
+ *
+ * Returns: (transfer full) (nullable): the noun, the other words of the
+ *     alias and @argv, or %NULL with @error set
+ */
+static gchar **
+expand_alias(
+	GctlApp      *app,
+	const gchar  *name,
+	gint          argc,
+	gchar       **argv,
+	GError      **error
+){
+	g_autoptr(GOptionContext) context = NULL;
+	g_autoptr(GError) parse_error = NULL;
+	g_autoptr(GPtrArray) all = NULL;
+	g_autofree gchar *shown_name = NULL;
+	g_auto(GStrv) words = NULL;
+	gint i;
+
+	shown_name = gctl_arg_for_message(name);
+	if (!gctl_config_split_alias(gctl_app_get_config(app), name, &words,
+	                             error))
+		return NULL;
+
+	if (gctl_app_get_verbose(app)) {
+		g_autofree gchar *shown_value = NULL;
+
+		shown_value = gctl_words_for_message(gctl_config_get_alias(
+			gctl_app_get_config(app), name));
+		g_printerr("alias: %s -> %s\n", shown_name, shown_value);
+	}
+
+	/* the parser takes the first word for the name of the program */
+	all = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(all, g_strdup("gitctl"));
+	for (i = 0; words[i] != NULL; i++)
+		g_ptr_array_add(all, g_strdup(words[i]));
+	g_ptr_array_add(all, NULL);
+	g_strfreev(words);
+	words = (gchar **)g_ptr_array_free(
+		(GPtrArray *)g_steal_pointer(&all), FALSE);
+
+	context = g_option_context_new(NULL);
+	g_option_context_add_main_entries(context, verb_global_entries, NULL);
+	g_option_context_set_strict_posix(context, TRUE);
+	g_option_context_set_help_enabled(context, FALSE);
+	if (!g_option_context_parse_strv(context, &words, &parse_error)) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_option_error_for_message(parse_error->message,
+		                                      words);
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "alias '%s': %s", shown_name, shown);
+		return NULL;
+	}
+	if (!apply_late_global_options(app, error)) {
+		g_prefix_error(error, "alias '%s': ", shown_name);
+		return NULL;
+	}
+	if (words[1] == NULL) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		            "alias '%s' has no command", shown_name);
+		return NULL;
+	}
+
+	all = g_ptr_array_new_with_free_func(g_free);
+	for (i = 1; words[i] != NULL; i++)
+		g_ptr_array_add(all, g_strdup(words[i]));
+	for (i = 0; i < argc; i++)
+		g_ptr_array_add(all, g_strdup(argv[i]));
+	g_ptr_array_add(all, NULL);
+	return (gchar **)g_ptr_array_free(
+		(GPtrArray *)g_steal_pointer(&all), FALSE);
+}
+
+/* ===== Command dispatch table ===== */
 
 static const GctlCommand commands[] = {
 	{ "pr",      "Manage pull requests",       gctl_cmd_pr      },
@@ -440,7 +531,7 @@ print_usage(void)
 	g_print("  -c, --config PATH       Config file path\n");
 	g_print("  -R, --repo OWNER/REPO   Override repository (owner/repo)\n");
 	g_print("\n");
-	g_print("Environment variables (overridden by CLI flags):\n");
+	g_print("Environment variables (over the config, under CLI flags):\n");
 	g_print("  GITCTL_CONFIG               Configuration file path\n");
 	g_print("  GITCTL_FORGE                Force forge type\n");
 	g_print("  GITCTL_REMOTE               Git remote name\n");
@@ -580,35 +671,95 @@ print_error_text(const gchar *text)
 	const gchar *charset;
 
 	shown = gctl_text_for_message(text, FALSE);
+	/* an error answer of a server can have anything in it */
+	if (isatty(STDERR_FILENO)) {
+		gchar *safe;
+
+		safe = gctl_text_for_terminal(shown, TRUE);
+		g_free(shown);
+		shown = safe;
+	}
 	if (!g_get_console_charset(&charset))
 		converted = convert_for_console(shown, charset);
 	fputs(converted != NULL ? converted : shown, stderr);
 	fflush(stderr);
 }
 
-int
-main(
-	int     argc,
-	char  **argv
+/*
+ * print_output_text:
+ * @text: what g_print() was given
+ *
+ * g_print() does not tell of an error, so the output goes through
+ * gctl_output_write(), which remembers it.  As for g_printerr(), the
+ * handler has to convert to the locale's charset.
+ */
+static void
+print_output_text(const gchar *text)
+{
+	g_autofree gchar *converted = NULL;
+	const gchar *shown;
+	const gchar *charset;
+
+	if (!g_get_console_charset(&charset))
+		converted = convert_for_console(text, charset);
+	shown = converted != NULL ? converted : text;
+	gctl_output_write(shown, strlen(shown));
+}
+
+/*
+ * finish_at_exit:
+ *
+ * For the ways out that do not return to main(): GOption ends the
+ * program itself after the help of a verb.
+ */
+static void
+finish_at_exit(void)
+{
+	gint status;
+
+	status = gctl_output_finish(0);
+	if (status != 0)
+		_exit(status);
+}
+
+/*
+ * env_or_null:
+ * @name: an environment variable
+ *
+ * Returns: (transfer full) (nullable): its value; empty is unset
+ */
+static gchar *
+env_or_null(const gchar *name)
+{
+	const gchar *value;
+
+	value = g_getenv(name);
+	return value != NULL && value[0] != '\0' ? g_strdup(value) : NULL;
+}
+
+/*
+ * run_command_line:
+ * @argc: the argument count of main()
+ * @argv: the arguments of main()
+ *
+ * Returns: the exit status, without regard to whether the output could be
+ *     written
+ */
+static gint
+run_command_line(
+	gint    argc,
+	gchar **argv
 ){
 	g_autoptr(GOptionContext) context = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GctlApp) app = NULL;
+	g_auto(GStrv) expanded = NULL;
+	g_autofree gchar **expanded_argv = NULL;
 	const GctlCommand *cmd;
 	const gchar *command_name;
 	gint i;
 	gint sub_argc;
 	gchar **sub_argv;
-
-	/*
-	 * Take the character set from the user's locale before any
-	 * option is parsed.  GOption converts string values from the
-	 * locale charset to UTF-8; left at the "C" locale that charset
-	 * is ASCII and every multibyte character (an em dash in a
-	 * comment body) fails with "Invalid byte sequence".
-	 */
-	setlocale(LC_ALL, "");
-	g_set_printerr_handler(print_error_text);
 
 	/*
 	 * Parse the global options written before the noun.  Strict POSIX
@@ -646,13 +797,16 @@ main(
 		early_opts.config_from_env = TRUE;
 	}
 	if (early_opts.forge == NULL)
-		early_opts.forge = g_strdup(g_getenv("GITCTL_FORGE"));
+		early_opts.forge = env_or_null("GITCTL_FORGE");
 	if (early_opts.remote == NULL)
 		early_opts.remote = g_strdup(g_getenv("GITCTL_REMOTE"));
+	/* an empty variable is unset; `--remote ''` gets here too */
+	if (early_opts.remote != NULL && early_opts.remote[0] == '\0')
+		g_clear_pointer(&early_opts.remote, g_free);
 	if (early_opts.output == NULL)
-		early_opts.output = g_strdup(g_getenv("GITCTL_OUTPUT"));
+		early_opts.output = env_or_null("GITCTL_OUTPUT");
 	if (early_opts.repo == NULL) {
-		early_opts.repo = g_strdup(g_getenv("GITCTL_REPO"));
+		early_opts.repo = env_or_null("GITCTL_REPO");
 		early_opts.repo_from_env = TRUE;
 	}
 
@@ -709,133 +863,99 @@ main(
 	/* Every verb's parser also reads the global options */
 	gctl_cmd_set_verb_globals(verb_global_entries,
 	                          apply_late_global_options, app);
+	gctl_cmd_completion_set_program(commands, global_entries,
+	                                verb_global_entries);
 
-	/* Install signal handlers for graceful interruption */
-	{
-		struct sigaction sa;
-		memset(&sa, 0, sizeof(sa));
-		sa.sa_handler = signal_handler;
-		sigemptyset(&sa.sa_mask);
-		sa.sa_flags = 0;
-		sigaction(SIGINT, &sa, NULL);
-		sigaction(SIGTERM, &sa, NULL);
-	}
-
-	/* Compute sub_argv before alias expansion (may be rebuilt below) */
 	sub_argc = argc - 2;
 	sub_argv = argv + 2;
 
 	/*
-	 * Alias expansion — check if the command name is a user-defined alias.
-	 * The app must be initialized before this point so the config (which
-	 * contains alias definitions) is loaded.  The command lookup must
-	 * happen AFTER this so the expanded command name is used.
+	 * Alias expansion: the config with the aliases is loaded by now, and
+	 * the command is looked up after it.
 	 *
 	 * Example: alias "prl" = "pr list"
 	 * User runs:  gitctl prl --state closed
 	 * Expands to: gitctl pr list --state closed
 	 */
-	{
-		GctlConfig *alias_config;
-		const gchar *alias_value;
-		gchar *expanded_command_name = NULL;
-		gchar **expanded_sub_argv = NULL;
-
-		alias_config = gctl_app_get_config(app);
-		alias_value = NULL;
-
-		if (alias_config != NULL)
-			alias_value = gctl_config_get_alias(alias_config, command_name);
-
-		if (alias_value != NULL)
-		{
-			gchar **alias_parts;
-			gint n_parts;
-
-			alias_parts = g_strsplit(alias_value, " ", -1);
-			n_parts = (gint)g_strv_length(alias_parts);
-
-			if (n_parts >= 1)
-			{
-				/*
-				 * Replace command_name with the first word of the alias.
-				 * The remaining alias words become the new verb + args,
-				 * followed by any extra args the user passed after the alias.
-				 *
-				 * command_name becomes alias_parts[0] (e.g. "pr")
-				 * sub_argv becomes ["list", "--state", "closed"]
-				 */
-				gint alias_extra;
-				gint orig_sub_argc;
-				gint new_sub_argc;
-				gint j;
-
-				expanded_command_name = g_strdup(alias_parts[0]);
-				command_name = expanded_command_name;
-
-				alias_extra = n_parts - 1;
-				orig_sub_argc = sub_argc;
-				new_sub_argc = alias_extra + orig_sub_argc;
-
-				expanded_sub_argv = g_new0(gchar *, (gsize)(new_sub_argc + 1));
-
-				/* Copy alias extra words (strdup for ownership) */
-				for (j = 0; j < alias_extra; j++)
-					expanded_sub_argv[j] = g_strdup(alias_parts[1 + j]);
-
-				/* Copy original sub_argv entries (strdup for ownership) */
-				for (j = 0; j < orig_sub_argc; j++)
-					expanded_sub_argv[alias_extra + j] = g_strdup(sub_argv[j]);
-
-				sub_argc = new_sub_argc;
-				sub_argv = expanded_sub_argv;
-
-				if (gctl_app_get_verbose(app)) {
-					g_autofree gchar *shown_name = NULL;
-					g_autofree gchar *shown_value = NULL;
-
-					shown_name = gctl_arg_for_message(argv[1]);
-					shown_value = gctl_words_for_message(alias_value);
-					g_printerr("alias: %s -> %s\n",
-					           shown_name, shown_value);
-				}
-			}
-
-			g_strfreev(alias_parts);
-		}
-
-		/* Look up the command (after alias expansion) */
-		cmd = NULL;
-		for (i = 0; commands[i].name != NULL; i++) {
-			if (g_strcmp0(commands[i].name, command_name) == 0) {
-				cmd = &commands[i];
-				break;
-			}
-		}
-
-		if (cmd == NULL) {
-			g_autofree gchar *shown = NULL;
-
-			shown = gctl_arg_for_message(command_name);
-			g_printerr("Error: unknown command '%s'\n", shown);
-			g_printerr("Run 'gitctl --help' for a list of commands.\n");
-			g_free(expanded_command_name);
-			g_strfreev(expanded_sub_argv);
+	if (gctl_config_get_alias(gctl_app_get_config(app),
+	                          command_name) != NULL) {
+		expanded = expand_alias(app, command_name, sub_argc, sub_argv,
+		                        &error);
+		if (expanded == NULL) {
+			g_printerr("Error: %s\n", error->message);
 			return 1;
 		}
+		/* a handler may move its arguments, so it gets its own array */
+		expanded_argv = g_new0(gchar *, g_strv_length(expanded) + 1);
+		memcpy(expanded_argv, expanded,
+		       g_strv_length(expanded) * sizeof(gchar *));
+		command_name = expanded_argv[0];
+		sub_argc = (gint)g_strv_length(expanded) - 1;
+		sub_argv = expanded_argv + 1;
+	}
 
-		/* Dispatch to the command handler */
-		{
-			gint ret;
-
-			ret = cmd->handler(app, sub_argc, sub_argv);
-
-			g_free(expanded_command_name);
-			g_strfreev(expanded_sub_argv);
-
-			if (g_interrupted)
-				return 128 + SIGINT;
-			return ret;
+	/* Look up the command (after alias expansion) */
+	cmd = NULL;
+	for (i = 0; commands[i].name != NULL; i++) {
+		if (g_strcmp0(commands[i].name, command_name) == 0) {
+			cmd = &commands[i];
+			break;
 		}
 	}
+
+	if (cmd == NULL) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(command_name);
+		g_printerr("Error: unknown command '%s'\n", shown);
+		g_printerr("Run 'gitctl --help' for a list of commands.\n");
+		return 1;
+	}
+
+	/*
+	 * SIGINT and SIGTERM end the program at once, as they do by default:
+	 * a request that was not sent yet must not follow after a Ctrl-C.
+	 */
+	return cmd->handler(app, sub_argc, sub_argv);
+}
+
+int
+main(
+	int     argc,
+	char  **argv
+){
+	gint fd;
+
+	/*
+	 * Take the character set from the user's locale before any
+	 * option is parsed.  GOption converts string values from the
+	 * locale charset to UTF-8; left at the "C" locale that charset
+	 * is ASCII and every multibyte character (an em dash in a
+	 * comment body) fails with "Invalid byte sequence".
+	 */
+	setlocale(LC_ALL, "");
+
+	/*
+	 * The next file or socket must not get the number of a stream that
+	 * is closed, as the output would go there.  Reading only: writing
+	 * to it stays an error.
+	 */
+	do {
+		fd = open("/dev/null", O_RDONLY);
+	} while (fd >= 0 && fd <= STDERR_FILENO);
+	if (fd >= 0)
+		close(fd);
+
+	g_set_printerr_handler(print_error_text);
+	g_set_print_handler(print_output_text);
+
+	/*
+	 * A reader that goes away must not end gitctl in the middle of its
+	 * requests.  libsoup's sockets set this too, but only once there is
+	 * one.  GLib gives the programs it starts the default back.
+	 */
+	signal(SIGPIPE, SIG_IGN);
+	atexit(finish_at_exit);
+
+	return gctl_output_finish(run_command_line(argc, argv));
 }

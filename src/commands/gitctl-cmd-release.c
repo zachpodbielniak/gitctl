@@ -188,9 +188,24 @@ cmd_release_create(
 		return 1;
 	}
 
+	if (tag != NULL && argc >= 2 && strcmp(tag, argv[1]) != 0)
+	{
+		g_printerr("error: --tag and the argument name two tags\n");
+		g_free(tag);
+		g_free(title);
+		g_free(notes);
+		return 1;
+	}
+
 	/* the tag may also be given as the first argument */
 	if (tag == NULL && argc >= 2)
 		tag = g_strdup(argv[1]);
+	if (tag == NULL || tag[0] == '\0')
+	{
+		g_printerr("error: release tag required\n");
+		g_printerr("Usage: gitctl release create <tag> [options]\n");
+		return 1;
+	}
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 

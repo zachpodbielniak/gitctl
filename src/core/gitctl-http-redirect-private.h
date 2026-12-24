@@ -85,6 +85,39 @@ typedef struct {
 } GctlHttpAnswer;
 
 /*
+ * GctlHttpPage:
+ * @status: the HTTP status, or 0 if there was no answer
+ * @has_links: whether the answer has a Link header, which names the next
+ *     page if there is one
+ * @has_next: whether it does
+ * @total: how many entries the whole list has (X-Total-Count or X-Total),
+ *     or -1 if the answer does not say
+ *
+ * What the last answer says about a list that comes in pages.
+ */
+typedef struct {
+	guint    status;
+	gboolean has_links;
+	gboolean has_next;
+	gint64   total;
+} GctlHttpPage;
+
+/*
+ * gctl_http_client_send_for_page:
+ * @page: (out): what the answer says about other pages
+ *
+ * gctl_http_client_send() for one page of a list.
+ */
+GctlCommandResult *
+gctl_http_client_send_for_page(
+	GctlHttpClient         *self,
+	const GctlHttpRequest  *request,
+	GctlForgeType           forge_type,
+	GctlHttpPage           *page,
+	GError                **error
+);
+
+/*
  * gctl_http_client_send_for_answer:
  * @answer: (out caller-allocates) (nullable): what is known of the
  *     answer; it is set also if this fails, and all zero in a dry run

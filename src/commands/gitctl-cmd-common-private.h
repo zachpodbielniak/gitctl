@@ -39,6 +39,7 @@
 #include "core/gitctl-config.h"
 #include "core/gitctl-api-util.h"
 #include "core/gitctl-output-formatter.h"
+#include "core/gitctl-output-private.h"
 #include "boxed/gitctl-command-result.h"
 #include "boxed/gitctl-forge-context.h"
 #include "boxed/gitctl-resource.h"
@@ -107,6 +108,58 @@ gctl_cmd_find_verb(
 	return NULL;
 }
 
+/*
+ * GctlCommand:
+ * @name: the noun
+ * @description: a short description for the usage output
+ * @handler: runs the noun
+ *
+ * An entry of the program's table of nouns, which ends with a %NULL name.
+ */
+typedef struct
+{
+	const gchar *name;
+	const gchar *description;
+	gint       (*handler)(GctlApp *app, gint argc, gchar **argv);
+} GctlCommand;
+
+/*
+ * gctl_cmd_completion_set_program:
+ * @commands: the table of nouns
+ * @early: (array zero-terminated=1): the options read before the noun
+ * @globals: (array zero-terminated=1): the ones a verb also takes
+ *
+ * Tells "gitctl completion" what there is.  The arrays must last.
+ */
+void
+gctl_cmd_completion_set_program(
+	const GctlCommand  *commands,
+	const GOptionEntry *early,
+	const GOptionEntry *globals
+);
+
+/*
+ * gctl_cmd_completion_take_verbs:
+ * gctl_cmd_completion_take_options:
+ *
+ * "gitctl completion" calls each noun for its help and takes the tables
+ * here, so what it offers is what the noun and its verbs read.  A command
+ * must not do anything before it has parsed its options.
+ *
+ * Returns: %TRUE if the table was taken, and the command must return
+ *     without a word; %FALSE in a normal run
+ */
+gboolean
+gctl_cmd_completion_take_verbs(
+	const GctlVerbEntry *table,
+	gsize                n_entries
+);
+
+gboolean
+gctl_cmd_completion_take_options(
+	const GOptionEntry *entries
+);
+
 /**
  * gctl_cmd_print_verb_table:
  * @noun: the command noun (e.g. "pr", "issue")
@@ -122,6 +175,9 @@ gctl_cmd_print_verb_table(
 	gsize                n_entries
 ){
 	gsize i;
+
+	if (gctl_cmd_completion_take_verbs(table, n_entries))
+		return;
 
 	g_printerr("Usage: gitctl %s <verb> [options]\n\n", noun);
 	g_printerr("Available verbs:\n");
@@ -235,6 +291,26 @@ gctl_cmd_apply_verb_globals(
 	GError **error
 );
 
+/*
+ * gctl_cmd_check_positionals:
+ * @argc: (inout): the argument count a verb's parse left
+ * @argv: the arguments, with the verb first
+ * @usage: the verb's parameter string, such as "<number> - close it"
+ *
+ * Counts what @usage names before its " - ", and refuses an argument
+ * beyond that: a verb would ignore it, and `pr close 7 8` closed one of
+ * two (VENTURE #1004).  A "--" that GOption kept is removed: it is not an
+ * argument.
+ *
+ * Returns: %FALSE, after an error message, if there is one too many
+ */
+gboolean
+gctl_cmd_check_positionals(
+	gint         *argc,
+	gchar       **argv,
+	const gchar  *usage
+);
+
 static inline gboolean
 gctl_cmd_parse_verb_options(
 	gint          *argc,
@@ -246,6 +322,9 @@ gctl_cmd_parse_verb_options(
 	g_autoptr(GError) error = NULL;
 
 	GOptionGroup *globals;
+
+	if (gctl_cmd_completion_take_options(entries))
+		return FALSE;
 
 	context = g_option_context_new(parameter_string);
 	if (entries != NULL)
@@ -276,7 +355,7 @@ gctl_cmd_parse_verb_options(
 		return FALSE;
 	}
 
-	return TRUE;
+	return gctl_cmd_check_positionals(argc, *argv, parameter_string);
 }
 
 /**
@@ -621,55 +700,29 @@ gctl_cmd_expand_endpoint(
 	return result;
 }
 
-/**
- * gctl_cmd_setup_pager:
+/*
+ * gctl_cmd_load_commits:
+ * @app: the #GctlApp instance
+ * @limit: the most commits to read
+ * @branch: (nullable): the revision to start at, or %NULL for HEAD
+ * @error: return location for a #GError
  *
- * If stdout is a TTY, spawns the user's preferred pager (from the
- * $PAGER environment variable, defaulting to "less -FRSX") and
- * redirects our stdout into its stdin via dup2.  This mirrors the
- * approach used by git itself.
+ * Reads commits of the local repository with `git log`.  Each is a
+ * resource of kind %GCTL_RESOURCE_KIND_COMMIT.  For the table format its
+ * hash is short and its date relative ("2 days ago"); for the others the
+ * hash is complete and the date is ISO 8601.  In a dry run the command is
+ * printed and the list is empty.
  *
- * If stdout is not a TTY (e.g. piped to another process) or the
- * pager cannot be spawned, this function is a no-op.
+ * Returns: (transfer full) (nullable) (element-type GctlResource): the
+ *     commits, or %NULL on error
  */
-static inline void
-gctl_cmd_setup_pager(void)
-{
-	const gchar *pager;
-	gint pager_stdin;
-	GPid pager_pid;
-	gchar *pager_argv[4];
-	GError *err = NULL;
-
-	if (!isatty(STDOUT_FILENO))
-		return;
-
-	pager = g_getenv("PAGER");
-	if (pager == NULL || *pager == '\0')
-		pager = "less -FRSX";
-
-	pager_argv[0] = (gchar *)"/bin/sh";
-	pager_argv[1] = (gchar *)"-c";
-	pager_argv[2] = (gchar *)pager;
-	pager_argv[3] = NULL;
-
-	if (!g_spawn_async_with_pipes(
-	        NULL, pager_argv, NULL,
-	        G_SPAWN_DO_NOT_REAP_CHILD,
-	        NULL, NULL,
-	        &pager_pid,
-	        &pager_stdin, NULL, NULL,
-	        &err))
-	{
-		g_clear_error(&err);
-		return;
-	}
-
-	/* Redirect our stdout into the pager's stdin */
-	dup2(pager_stdin, STDOUT_FILENO);
-	close(pager_stdin);
-}
-
+GPtrArray *
+gctl_cmd_load_commits(
+	GctlApp      *app,
+	gint          limit,
+	const gchar  *branch,
+	GError      **error
+);
 
 static inline GctlCommandResult *
 gctl_cmd_api_call(
@@ -728,6 +781,154 @@ gctl_cmd_add_namespace_id(
 	GctlForgeContext  *context,
 	GHashTable        *params,
 	GError           **error
+);
+
+/*
+ * gctl_cmd_check_target:
+ *
+ * See gitctl-cmd-dispatch.c.
+ */
+gboolean
+gctl_cmd_check_target(
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GError           **error
+);
+
+/*
+ * gctl_cmd_fetch_list:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the forge context
+ * @kind: what to list
+ * @params: the filters, the order ("sort") and "limit"; without a limit
+ *     the list is complete.  "limit" and "page" are changed
+ * @error: return location for a #GError
+ *
+ * Reads as many pages as the list needs.  Filters and orders that the
+ * forge does not know are applied here, before the list is cut to the
+ * limit.  In a dry run the request for the first page is shown.
+ *
+ * Returns: (transfer full) (nullable) (element-type GctlResource): the
+ *     list, empty in a dry run, or %NULL with @error set: also if only a
+ *     later page failed, or if the answer is no list
+ */
+GPtrArray *
+gctl_cmd_fetch_list(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GHashTable        *params,
+	GError           **error
+);
+
+/*
+ * gctl_cmd_check_change_answer:
+ * @result: the answer to a request that changes something
+ *
+ * A forge answers it with JSON or with nothing.
+ *
+ * Returns: %FALSE after an error message if the answer is anything else
+ */
+gboolean
+gctl_cmd_check_change_answer(const GctlCommandResult *result);
+
+/*
+ * gctl_cmd_fetch_endpoint:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the forge context
+ * @endpoint: the path of a list, without a query
+ * @error: return location for a #GError
+ *
+ * Reads every page of a list that is no kind of its own.
+ *
+ * Returns: (transfer full) (nullable) (element-type JsonNode): the
+ *     entries, none in a dry run, or %NULL with @error set
+ */
+GPtrArray *
+gctl_cmd_fetch_endpoint(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	const gchar       *endpoint,
+	GError           **error
+);
+
+/*
+ * gctl_cmd_prepare_params:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the context the request will be sent with
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): the request parameters, which this completes
+ * @error: return location for a #GError
+ *
+ * Adds what the forge needs and the user did not give: the id of a
+ * release, label or user that was named ("number", "label_ids",
+ * "assignee_ids"), the colour of a label, the branches of a pull request.
+ * Most requests need nothing.  In a dry run an id is a placeholder, and
+ * a note says so.
+ *
+ * Returns: %FALSE with @error set if the request must not be sent
+ */
+gboolean
+gctl_cmd_prepare_params(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GError           **error
+);
+
+/*
+ * gctl_cmd_sets_labels_apart:
+ * @forge: the forge module
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): the prepared request parameters
+ *
+ * Returns: whether gctl_cmd_set_issue_labels() has to follow the request
+ */
+gboolean
+gctl_cmd_sets_labels_apart(
+	GctlForge        *forge,
+	GctlResourceKind  kind,
+	GctlVerb          verb,
+	GHashTable       *params
+);
+
+/*
+ * gctl_cmd_set_issue_labels:
+ * @app: the #GctlApp instance
+ * @forge: the module of Forgejo or Gitea
+ * @context: the repository
+ * @params: the prepared request parameters
+ * @error: return location for a #GError
+ *
+ * Replaces the labels of an issue.
+ *
+ * Returns: (transfer full) (nullable): the answer
+ */
+GctlCommandResult *
+gctl_cmd_set_issue_labels(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GHashTable        *params,
+	GError           **error
+);
+
+gboolean
+gctl_cmd_remote_is_context_repo(
+	GctlConfig       *config,
+	GctlForgeContext *context
 );
 
 /*
@@ -963,19 +1164,21 @@ gctl_cmd_ensure_repo_visibility(
 
 /*
  * GctlDestVisibility:
- * @GCTL_DEST_VISIBILITY_ANY: whatever the forge makes of it
  * @GCTL_DEST_VISIBILITY_PRIVATE: private, or there is no mirror
  * @GCTL_DEST_VISIBILITY_PUBLIC: public, also if the repository exists
  * @GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW: public if this creates it; a
  *     repository that exists, or may exist, is left alone
  *
+ * @GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW: private, or there is no mirror;
+ *     a repository that exists is only asked for, not changed
+ *
  * What the destination of a push mirror has to be.
  */
 typedef enum {
-	GCTL_DEST_VISIBILITY_ANY,
 	GCTL_DEST_VISIBILITY_PRIVATE,
 	GCTL_DEST_VISIBILITY_PUBLIC,
-	GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW
+	GCTL_DEST_VISIBILITY_PUBLIC_IF_NEW,
+	GCTL_DEST_VISIBILITY_PRIVATE_IF_NEW
 } GctlDestVisibility;
 
 /*
@@ -1009,6 +1212,60 @@ gctl_cmd_prepare_mirror_destination(
 );
 
 /**
+ * gctl_cmd_build_push_mirror_body:
+ * @forge_type: the forge that does the pushing
+ * @url: the remote mirror URL
+ * @username: (nullable): authentication username
+ * @token: (nullable): authentication token / password
+ * @interval: the sync interval string (e.g. "8h0m0s")
+ * @sync_on_commit: whether to sync on every push
+ * @branch_filter: (nullable): comma-separated branch filter, e.g.
+ *     "master,hotfix*"; %NULL mirrors every branch
+ * @mask_token: if %TRUE, replaces the token with "***" (for dry-run)
+ *
+ * Builds the JSON request body that creates a push mirror:
+ *
+ * - Forgejo/Gitea: remote_address, remote_username, remote_password,
+ *   interval, sync_on_commit and branch_filter
+ * - GitLab: url with the credentials in it, enabled, and
+ *   mirror_branch_regex for a branch filter, since GitLab matches by
+ *   regex and not by glob.  It has no interval and mirrors after a push.
+ *
+ * Returns: (transfer full) (nullable): a JSON string, or %NULL if the
+ *     forge type does not support push mirrors
+ */
+gchar *
+gctl_cmd_build_push_mirror_body(
+	GctlForgeType  forge_type,
+	const gchar   *url,
+	const gchar   *username,
+	const gchar   *token,
+	const gchar   *interval,
+	gboolean       sync_on_commit,
+	const gchar   *branch_filter,
+	gboolean       mask_token
+);
+
+/**
+ * gctl_cmd_check_push_mirrors:
+ * @forge_type: the forge that is to do the pushing
+ * @branches: (nullable) (array zero-terminated=1): the branch filter
+ * @option: the name of the option @branches came from
+ *
+ * To be asked before the first request of a command that adds push
+ * mirrors: nothing may be created or changed for a mirror that cannot
+ * be (VENTURE #1005).  Warns of a filter that the forge has no field for.
+ *
+ * Returns: %FALSE after printing the error if there can be no mirror
+ */
+gboolean
+gctl_cmd_check_push_mirrors(
+	GctlForgeType  forge_type,
+	gchar        **branches,
+	const gchar   *option
+);
+
+/**
  * gctl_cmd_check_host_token:
  * @app: the #GctlApp instance
  * @forge_type: forge of @host
@@ -1026,6 +1283,37 @@ gctl_cmd_check_host_token(
 	GctlApp        *app,
 	GctlForgeType   forge_type,
 	const gchar    *host
+);
+
+/**
+ * gctl_cmd_url_has_password:
+ * @url: the URL of a push mirror
+ *
+ * A login in an http or https URL is used as it is, instead of the token
+ * that the config or the environment has for the host.
+ *
+ * Returns: whether @url has a user name and a password
+ */
+gboolean
+gctl_cmd_url_has_password(const gchar *url);
+
+/**
+ * gctl_cmd_check_mirror_branches:
+ * @forge_type: the forge of the mirrored repository
+ * @params: the parameters of the request, with its "body"
+ * @result: the answer to it
+ *
+ * GitLab ignores the branch filter without Premium, and then pushes the
+ * branches that were to be left out.
+ *
+ * Returns: %FALSE after printing the error if the filter was sent and is
+ *     not in the answer
+ */
+gboolean
+gctl_cmd_check_mirror_branches(
+	GctlForgeType            forge_type,
+	GHashTable              *params,
+	const GctlCommandResult *result
 );
 
 /**

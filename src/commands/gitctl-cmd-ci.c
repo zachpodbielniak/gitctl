@@ -18,6 +18,8 @@
 #include <string.h>
 
 #include "commands/gitctl-cmd-common-private.h"
+
+#include <json-glib/json-glib.h>
 #include "commands/gitctl-cmd-ci.h"
 
 /* ── Verb dispatch table ─────────────────────────────────────────────── */
@@ -151,13 +153,183 @@ cmd_ci_get(
 
 /* ── ci log ──────────────────────────────────────────────────────────── */
 
+/*
+ * job_text:
+ * @job: a job
+ * @name: a member
+ *
+ * Returns: (transfer none) (nullable): its text, or %NULL
+ */
+static const gchar *
+job_text(
+	JsonObject  *job,
+	const gchar *name
+){
+	JsonNode *node;
+
+	node = json_object_get_member(job, name);
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING ||
+	    json_node_get_string(node)[0] == '\0')
+		return NULL;
+	return json_node_get_string(node);
+}
+
+/*
+ * compare_jobs:
+ * @a: a #JsonNode with a job
+ * @b: another
+ *
+ * A #GCompareFunc for the order in which they were made.
+ */
+static gint
+compare_jobs(
+	gconstpointer a,
+	gconstpointer b
+){
+	gint64 x;
+	gint64 y;
+
+	x = json_object_get_int_member_with_default(
+		json_node_get_object(*(JsonNode * const *)a), "id", 0);
+	y = json_object_get_int_member_with_default(
+		json_node_get_object(*(JsonNode * const *)b), "id", 0);
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * print_job_log:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the repository
+ * @job_id: the id of a job
+ * @end_line: whether to add a line break if the log does not end in one
+ *
+ * Returns: 0 on success, 1 on error
+ */
+static gint
+print_job_log(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	const gchar      *job_id,
+	gboolean          end_line
+){
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	const gchar *text;
+
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("number"), g_strdup(job_id));
+	result = gctl_cmd_send_verb(app, forge, context,
+		GCTL_RESOURCE_KIND_CI, GCTL_VERB_LOG, params);
+	if (result == NULL)
+		return 1;
+	gctl_output_write_answer(gctl_command_result_get_stdout_bytes(result),
+	                         gctl_command_result_get_stdout(result));
+	text = gctl_command_result_get_stdout(result);
+	if (end_line && text != NULL && text[0] != '\0' &&
+	    !g_str_has_suffix(text, "\n"))
+		g_print("\n");
+	return 0;
+}
+
+/*
+ * print_run_logs:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the repository
+ * @run_id: the id of a run
+ *
+ * The log of a whole run is a ZIP archive, or GitLab has none, so this
+ * prints the log of each of its jobs.
+ *
+ * Returns: 0 on success, 1 if a log could not be read
+ */
+static gint
+print_run_logs(
+	GctlApp          *app,
+	GctlForge        *forge,
+	GctlForgeContext *context,
+	const gchar      *run_id
+){
+	/* the states of a job that has not begun, or never will */
+	static const gchar * const without_log[] = {
+		"queued", "pending", "waiting", "blocked", "requested",
+		"skipped", "created", "manual", "scheduled", "preparing",
+		"waiting_for_resource", NULL
+	};
+	g_autoptr(GPtrArray) jobs = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *endpoint = NULL;
+	gint status;
+	guint i;
+
+	id = gctl_api_percent_encode(run_id);
+	endpoint = g_strdup_printf(
+		gctl_forge_get_forge_type(forge) == GCTL_FORGE_TYPE_GITLAB
+			? "/projects/{project}/pipelines/%s/jobs"
+			: "/repos/{owner}/{repo}/actions/runs/%s/jobs", id);
+	jobs = gctl_cmd_fetch_endpoint(app, forge, context, endpoint, &error);
+	if (jobs == NULL) {
+		g_printerr("error: could not list the jobs of the run: %s\n",
+		           error->message);
+		return 1;
+	}
+	if (gctl_app_get_dry_run(app)) {
+		g_printerr("note: a request for the log of each job follows\n");
+		return 0;
+	}
+
+	for (i = jobs->len; i > 0; i--) {
+		if (!JSON_NODE_HOLDS_OBJECT(
+		        (JsonNode *)g_ptr_array_index(jobs, i - 1)))
+			g_ptr_array_remove_index(jobs, i - 1);
+	}
+	g_ptr_array_sort(jobs, compare_jobs);
+	if (jobs->len == 0)
+		g_printerr("note: the run has no jobs\n");
+
+	status = 0;
+	for (i = 0; i < jobs->len; i++) {
+		g_autofree gchar *shown = NULL;
+		g_autofree gchar *job_id = NULL;
+		const gchar *name;
+		const gchar *state;
+		JsonObject *job;
+
+		job = json_node_get_object(
+			(JsonNode *)g_ptr_array_index(jobs, i));
+		name = job_text(job, "name");
+		shown = gctl_text_for_terminal(name != NULL ? name : "?", FALSE);
+		state = job_text(job, "conclusion");
+		if (state == NULL)
+			state = job_text(job, "status");
+		if (state != NULL && g_strv_contains(without_log, state)) {
+			g_printerr("note: no log of the job '%s': it is %s\n",
+			           shown, state);
+			continue;
+		}
+		if (jobs->len > 1)
+			g_print("==> %s <==\n", shown);
+		job_id = g_strdup_printf("%" G_GINT64_FORMAT,
+			json_object_get_int_member_with_default(job, "id", 0));
+		if (print_job_log(app, forge, context, job_id,
+		                  jobs->len > 1) != 0)
+			status = 1;
+	}
+	return status;
+}
+
 /**
  * cmd_ci_log:
  * @app: the #GctlApp instance
  * @argc: remaining argument count after verb
  * @argv: remaining argument vector after verb
  *
- * Handles "gitctl ci log <id>".  Views logs for a specific run.
+ * Handles "gitctl ci log <id>": prints the logs of the jobs of a run, or
+ * with --job that of one job.
  *
  * Returns: 0 on success, 1 on error
  */
@@ -167,27 +339,49 @@ cmd_ci_log(
 	gint      argc,
 	gchar   **argv
 ){
+	g_autoptr(GctlForgeContext) context = NULL;
 	g_autoptr(GHashTable) params = NULL;
-	const gchar *run_id;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *job_id = NULL;
+	GctlForge *forge;
+
+	GOptionEntry entries[] = {
+		{ "job", 'j', 0, G_OPTION_ARG_STRING, &job_id,
+		  "Only the log of the job with this id", "JOB_ID" },
+		{ NULL }
+	};
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
-	        "<id> - view the logs of a CI run", NULL))
+	        "<id> - view the logs of a CI run", entries))
 	{
 		return 1;
 	}
 
-	if (argc < 2)
+	if ((argc < 2) == (job_id == NULL))
 	{
-		g_printerr("error: run ID required\n");
-		g_printerr("Usage: gitctl ci log <id>\n");
+		g_printerr("error: %s\n", job_id == NULL
+			? "run ID required"
+			: "give the ID of a run or --job, not both");
+		g_printerr("Usage: gitctl ci log <id>\n"
+		           "       gitctl ci log --job <job id>\n");
 		return 1;
 	}
 
-	run_id = argv[1];
-	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	context = gctl_cmd_resolve_context(app, &forge);
+	if (context == NULL)
+		return 1;
+	params = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(params, (gpointer)"number",
+		job_id != NULL ? job_id : argv[1]);
+	if (!gctl_cmd_check_target(context, GCTL_RESOURCE_KIND_CI,
+	        GCTL_VERB_LOG, params, &error)) {
+		g_printerr("error: %s\n", error->message);
+		return 1;
+	}
 
-	return gctl_cmd_execute_verb(app, GCTL_RESOURCE_KIND_CI,
-	                             GCTL_VERB_LOG, run_id, params);
+	return job_id != NULL
+		? print_job_log(app, forge, context, job_id, FALSE)
+		: print_run_logs(app, forge, context, argv[1]);
 }
 
 /* ── ci browse ───────────────────────────────────────────────────────── */

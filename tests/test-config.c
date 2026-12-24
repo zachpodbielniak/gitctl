@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include <gitctl.h>
+#include "core/gitctl-config-private.h"
 
 #include <glib/gstdio.h>
 #include <stdio.h>
@@ -1258,6 +1259,105 @@ test_config_tilde_token_file(void)
 	g_rmdir(tmpdir);
 }
 
+/* ── Aliases and the output format (VENTURE #1011) ───────────────────── */
+
+/* the text of an alias is split as a shell does it */
+static void
+test_config_split_alias(void)
+{
+	static const struct {
+		const gchar *name;
+		const gchar *words;	/* each with a '|' behind it, or NULL */
+	} cases[] = {
+		{ "plain", "pr|list|" },
+		{ "spaces", "pr|list|" },
+		{ "quotes", "a|b  c|d e|f\"g|" },
+		{ "hash", "#1|a#b|# c|#|" },
+		{ "empty-word", "a||" },
+		{ "glob", "a|*|$HOME|" },
+		{ "open", NULL },
+		{ "blank", NULL }
+	};
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_auto(GStrv) names = NULL;
+	g_autofree gchar *all = NULL;
+	guint i;
+
+	config = config_from_yaml(
+		"aliases:\n"
+		"  plain: pr list\n"
+		"  spaces: \"  pr   list \"\n"
+		"  quotes: |-\n    a \"b  c\" 'd e' f\\\"g\n"
+		"  hash: \"#1 a#b '# c' #\"\n"
+		"  empty-word: \"a ''\"\n"
+		"  glob: \"a * $HOME\"\n"
+		"  open: \"a 'SECRET\"\n"
+		"  blank: \"  \"\n");
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_auto(GStrv) words = NULL;
+		g_autoptr(GString) seen = NULL;
+		gboolean ok;
+		guint n;
+
+		ok = gctl_config_split_alias(config, cases[i].name, &words,
+			&error);
+		if (cases[i].words == NULL) {
+			g_assert_false(ok);
+			g_assert_error(error, GCTL_ERROR,
+				GCTL_ERROR_CONFIG_PARSE);
+			g_assert_nonnull(strstr(error->message, cases[i].name));
+			g_assert_null(strstr(error->message, "SECRET"));
+			g_clear_error(&error);
+			continue;
+		}
+		g_assert_no_error(error);
+		g_assert_true(ok);
+		seen = g_string_new(NULL);
+		for (n = 0; words[n] != NULL; n++)
+			g_string_append_printf(seen, "%s|", words[n]);
+		g_assert_cmpstr(seen->str, ==, cases[i].words);
+	}
+
+	names = gctl_config_list_aliases(config);
+	all = g_strjoinv(" ", names);
+	g_assert_cmpstr(all, ==,
+		"blank empty-word glob hash open plain quotes spaces");
+}
+
+/* the default file's "output" is the app's, unless the caller chose */
+static void
+test_config_app_output(gconstpointer data)
+{
+	const gboolean chosen = GPOINTER_TO_INT(data);
+	g_autoptr(GctlApp) app = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autoptr(GError) error = NULL;
+
+	/* the modules can be loaded only once in a process */
+	if (!g_test_subprocess()) {
+		g_test_trap_subprocess(NULL, 0, G_TEST_SUBPROCESS_DEFAULT);
+		g_test_trap_assert_passed();
+		return;
+	}
+
+	/* G_TEST_OPTION_ISOLATE_DIRS gives this test a directory of its own */
+	dir = g_build_filename(g_get_user_config_dir(), "gitctl", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	path = g_build_filename(dir, "config.yaml", NULL);
+	g_file_set_contents(path, "output: json\n", -1, &error);
+	g_assert_no_error(error);
+
+	app = gctl_app_new();
+	if (chosen)
+		gctl_app_set_output_format(app, GCTL_OUTPUT_FORMAT_TABLE);
+	g_assert_true(gctl_app_initialize(app, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(gctl_app_get_output_format(app), ==,
+		chosen ? GCTL_OUTPUT_FORMAT_TABLE : GCTL_OUTPUT_FORMAT_JSON);
+}
+
 int
 main(
 	int     argc,
@@ -1305,6 +1405,12 @@ main(
 	g_test_add_func("/config/overlay/same-server",
 		test_config_overlay_same_server);
 	g_test_add_func("/config/forge-twice", test_config_forge_twice);
+
+	g_test_add_func("/config/split-alias", test_config_split_alias);
+	g_test_add_data_func("/config/app-output/of-file",
+		GINT_TO_POINTER(FALSE), test_config_app_output);
+	g_test_add_data_func("/config/app-output/chosen",
+		GINT_TO_POINTER(TRUE), test_config_app_output);
 
 	return g_test_run();
 }

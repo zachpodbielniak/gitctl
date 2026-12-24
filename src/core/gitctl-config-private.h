@@ -40,6 +40,39 @@ gctl_config_api_url_is_of_host(
 	const gchar   *host
 );
 
+/*
+ * gctl_config_list_aliases:
+ * @self: a #GctlConfig
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the names of all
+ *     aliases, sorted
+ */
+gchar **
+gctl_config_list_aliases(
+	GctlConfig *self
+);
+
+/*
+ * gctl_config_split_alias:
+ * @self: a #GctlConfig
+ * @alias: the name of an alias that @self has
+ * @words: (out) (transfer full) (array zero-terminated=1): its words
+ * @error: (nullable): return location for a #GError
+ *
+ * Splits the text of @alias as a shell does: quotes and backslashes keep
+ * a space in a word.  Nothing is expanded, and a '#' is no comment.
+ *
+ * Returns: %TRUE on success, %FALSE if @alias is empty or a quote is not
+ *     closed.  The message does not have the text of the alias.
+ */
+gboolean
+gctl_config_split_alias(
+	GctlConfig    *self,
+	const gchar   *alias,
+	gchar       ***words,
+	GError       **error
+);
+
 G_END_DECLS
 
 #endif /* GCTL_CONFIG_PRIVATE_H */

@@ -114,7 +114,7 @@ cmd_label_create(
 		{ "name", 'n', 0, G_OPTION_ARG_STRING, &name,
 		  "Label name", "NAME" },
 		{ "color", 'c', 0, G_OPTION_ARG_STRING, &color,
-		  "Label color (hex, e.g. ff0000)", "HEX" },
+		  "Label color (hex, e.g. ff0000; default: grey)", "HEX" },
 		{ "description", 'd', 0, G_OPTION_ARG_STRING, &description,
 		  "Label description", "DESC" },
 		{ NULL }
