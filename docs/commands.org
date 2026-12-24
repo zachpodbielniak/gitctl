@@ -26,6 +26,10 @@ Global options may come before the noun or after the verb: =gitctl -o json pr li
 
 No message has the user name and password of a URL in it, nor the query and fragment of a remote or of a URL you gave; =https://bob:PASSWORD@git.example.com/o/r?sig=X= is printed as =https://git.example.com/o/r=.  That holds for errors, =--verbose= and =--dry-run= alike.  The =[http]= line keeps the query of the request, with =***= for a parameter named like a secret (=private_token=), and the =body:= line has =***= for such a member.  What is sent does not change.  A token given as an option (=--token=) is never printed by gitctl, but your shell and =ps= show the command line.
 
+*Which server:* the git remote of the checkout decides, =origin= or the one that =--remote= names. Only outside of a git repository, and in one without any remote, does =default_forge= take its place. In a repository that has remotes but not the one gitctl looks for, and in one that git refuses to read ("dubious ownership"), gitctl stops with exit status 1, because the request would go to another server than that of the checkout. =--forge= says which server is meant and lifts that. An empty =GITCTL_REMOTE= counts as unset.
+
+*Which object:* an identifier (a number, id, tag or label) that is empty, =.= or =..= is refused before any request: in the path of a request =hooks/..= is the repository itself. An argument that a verb does not take is an error, also a second number: =pr close 7 8= closes nothing. An identifier that begins with a dash is given after =--=: =gitctl release delete --yes -- -v1=.
+
 =--repo= and =GITCTL_REPO= take =owner/repo= only. A URL, an scp-style remote (=git@host:a/b=), or a name with an empty, =.= or =..= component is refused with exit status 1 before any request is sent, and the message names the one that was wrong.
 
 Option values are read in the character set of the user's locale (=LANG= / =LC_ALL=), so a UTF-8 terminal can pass any text, em dashes and arrows included, in =--body=, =--title= and the rest. They reach the forge as UTF-8.
@@ -637,6 +641,8 @@ The =api= command does not use the verb dispatch pattern. Instead it sends a raw
 #+begin_example
 gitctl api <METHOD> <endpoint> [--body JSON]
 #+end_example
+
+={owner}=, ={repo}= and ={project}= (GitLab, encoded) are those of the checkout or of =--repo=; without a repository such an endpoint is refused, and so is a ={number}=, which has no value here. A =#= in the endpoint is refused too, because it would end the path: write it as =%23=. The body is given with =--body= only. The method may be in small letters and is sent in capitals.
 
 ** Examples
 #+begin_src bash

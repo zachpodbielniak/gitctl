@@ -235,6 +235,26 @@ gctl_cmd_apply_verb_globals(
 	GError **error
 );
 
+/*
+ * gctl_cmd_check_positionals:
+ * @argc: (inout): the argument count a verb's parse left
+ * @argv: the arguments, with the verb first
+ * @usage: the verb's parameter string, such as "<number> - close it"
+ *
+ * Counts what @usage names before its " - ", and refuses an argument
+ * beyond that: a verb would ignore it, and `pr close 7 8` closed one of
+ * two (VENTURE #1004).  A "--" that GOption kept is removed: it is not an
+ * argument.
+ *
+ * Returns: %FALSE, after an error message, if there is one too many
+ */
+gboolean
+gctl_cmd_check_positionals(
+	gint         *argc,
+	gchar       **argv,
+	const gchar  *usage
+);
+
 static inline gboolean
 gctl_cmd_parse_verb_options(
 	gint          *argc,
@@ -276,7 +296,7 @@ gctl_cmd_parse_verb_options(
 		return FALSE;
 	}
 
-	return TRUE;
+	return gctl_cmd_check_positionals(argc, *argv, parameter_string);
 }
 
 /**

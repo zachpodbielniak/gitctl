@@ -649,6 +649,9 @@ main(
 		early_opts.forge = g_strdup(g_getenv("GITCTL_FORGE"));
 	if (early_opts.remote == NULL)
 		early_opts.remote = g_strdup(g_getenv("GITCTL_REMOTE"));
+	/* an empty variable is unset; `--remote ''` gets here too */
+	if (early_opts.remote != NULL && early_opts.remote[0] == '\0')
+		g_clear_pointer(&early_opts.remote, g_free);
 	if (early_opts.output == NULL)
 		early_opts.output = g_strdup(g_getenv("GITCTL_OUTPUT"));
 	if (early_opts.repo == NULL) {

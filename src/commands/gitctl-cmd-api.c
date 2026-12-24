@@ -56,6 +56,59 @@ is_valid_method(const gchar *method)
 	return FALSE;
 }
 
+/*
+ * api_check_endpoint:
+ * @endpoint: the endpoint as it was typed
+ * @context: the forge context that fills in its placeholders
+ *
+ * Refuses an endpoint that would be sent as another one: a placeholder
+ * without a value is an empty part of the path, and a '#' ends the path
+ * (VENTURE #1004).
+ *
+ * Returns: %FALSE after an error message
+ */
+static gboolean
+api_check_endpoint(
+	const gchar      *endpoint,
+	GctlForgeContext *context
+){
+	static const gchar * const never[] = {
+		"{number}", "{tag}", "{mirror_id}"
+	};
+	gsize i;
+
+	if (strchr(endpoint, '#') != NULL)
+	{
+		g_printerr("error: a '#' ends the path of a URL, so the rest "
+		           "of the endpoint would not be sent; write it as "
+		           "%%23\n");
+		return FALSE;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(never); i++)
+	{
+		if (strstr(endpoint, never[i]) == NULL)
+			continue;
+		g_printerr("error: the api command has no value for %s; "
+		           "write it into the endpoint\n", never[i]);
+		return FALSE;
+	}
+
+	if ((strstr(endpoint, "{owner}") != NULL ||
+	     strstr(endpoint, "{repo}") != NULL ||
+	     strstr(endpoint, "{project}") != NULL) &&
+	    (gctl_forge_context_get_owner(context) == NULL ||
+	     gctl_forge_context_get_repo_name(context) == NULL))
+	{
+		g_printerr("error: the endpoint asks for a repository, but "
+		           "none was given and this is not a checkout of one; "
+		           "name it with --repo owner/repo\n");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 /* ── Usage printer ───────────────────────────────────────────────────── */
 
 /**
@@ -107,7 +160,7 @@ gctl_cmd_api(
 	g_autofree gchar **argv_with_program_name = NULL;
 	gint argc_with_program_name;
 	gchar *body = NULL;
-	const gchar *method;
+	g_autofree gchar *method = NULL;
 	const gchar *endpoint;
 	const gchar *default_remote;
 
@@ -147,7 +200,8 @@ gctl_cmd_api(
 		return 1;
 	}
 
-	method = argv_with_program_name[1];
+	/* HTTP methods are case-sensitive on the wire */
+	method = g_ascii_strup(argv_with_program_name[1], -1);
 	endpoint = argv_with_program_name[2];
 
 	/* Validate the HTTP method */
@@ -155,7 +209,7 @@ gctl_cmd_api(
 	{
 		g_autofree gchar *shown = NULL;
 
-		shown = gctl_arg_for_message(method);
+		shown = gctl_arg_for_message(argv_with_program_name[1]);
 		g_printerr("error: invalid HTTP method '%s'\n", shown);
 		g_printerr("Valid methods: GET, POST, PUT, PATCH, DELETE\n");
 		g_free(body);
@@ -197,6 +251,12 @@ gctl_cmd_api(
 		g_printerr("error: no forge module available for %s\n",
 		           gctl_forge_type_to_string(
 		               gctl_forge_context_get_forge_type(context)));
+		g_free(body);
+		return 1;
+	}
+
+	if (!api_check_endpoint(endpoint, context))
+	{
 		g_free(body);
 		return 1;
 	}

@@ -128,6 +128,103 @@ run_git_remote_get_url(
 }
 
 /*
+ * git_remote_names:
+ * @out_names: (out) (transfer full) (nullable): the names, one a line
+ * @error: return location for a #GError
+ *
+ * Runs `git remote`, which succeeds in every repository that git can
+ * read, with or without a remote.  The messages of git are asked for in
+ * English, since one of them has to be told from the others.
+ *
+ * Returns: %TRUE if there is no git or no repository here (@out_names is
+ *     then %NULL) or git named the remotes; %FALSE with @error set if git
+ *     refuses the repository
+ */
+static gboolean
+git_remote_names(
+	gchar  **out_names,
+	GError **error
+){
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GSubprocess) proc = NULL;
+	g_autofree gchar *names = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *shown = NULL;
+
+	*out_names = NULL;
+	launcher = g_subprocess_launcher_new(
+		G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+	/* without git there is no checkout to misread */
+	proc = g_subprocess_launcher_spawn(launcher, NULL, "git", "remote",
+	                                   NULL);
+	if (proc == NULL ||
+	    !g_subprocess_communicate_utf8(proc, NULL, NULL, &names, &said,
+	                                   NULL))
+		return TRUE;
+
+	if (g_subprocess_get_successful(proc)) {
+		*out_names = (gchar *)g_steal_pointer(&names);
+		return TRUE;
+	}
+	if (said != NULL && strstr(said, "not a git repository") != NULL)
+		return TRUE;
+
+	shown = gctl_text_for_message(
+		said != NULL ? g_strchomp(said) : "(no output)", TRUE);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_NO_REMOTE,
+	            "git cannot read this repository, so its forge is not "
+	            "known: %s", shown);
+	return FALSE;
+}
+
+/*
+ * check_no_remote:
+ * @remote_name: the remote that has no URL
+ * @forge_is_forced: whether the user named the forge
+ * @error: return location for a #GError
+ *
+ * Whether the default forge may stand in for the remote.  It may where
+ * there is none: outside a repository and in a new one.  In a repository
+ * with other remotes, or one that git refuses, the request would go to
+ * another server than that of the checkout (VENTURE #1004), so that is an
+ * error, unless --forge says which server is meant.
+ *
+ * Returns: %TRUE if it may, %FALSE with @error set
+ */
+static gboolean
+check_no_remote(
+	const gchar  *remote_name,
+	gboolean      forge_is_forced,
+	GError      **error
+){
+	g_autoptr(GError) refused = NULL;
+	g_autofree gchar *names = NULL;
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *list = NULL;
+	g_auto(GStrv) lines = NULL;
+
+	if (!git_remote_names(&names, &refused)) {
+		if (forge_is_forced)
+			return TRUE;
+		g_propagate_error(error, (GError *)g_steal_pointer(&refused));
+		return FALSE;
+	}
+
+	/* outside of a repository, and in a new one, there is no remote */
+	if (names == NULL || g_strstrip(names)[0] == '\0' || forge_is_forced)
+		return TRUE;
+
+	shown = gctl_arg_for_message(remote_name);
+	lines = g_strsplit(names, "\n", -1);
+	list = g_strjoinv(", ", lines);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_NO_REMOTE,
+	            "this repository has no remote '%s' (remotes: %s). Name "
+	            "one with --remote, or the forge with --forge", shown, list);
+	return FALSE;
+}
+
+/*
  * parse_https_url:
  * @url: an HTTPS git remote URL
  * @out_host: (out) (transfer full): the hostname
@@ -650,6 +747,17 @@ gctl_context_resolver_resolve(
 		/* Step 2: Parse host, owner, repo from the URL */
 		if (!gctl_parse_remote_url(url, &host, &owner, &repo, error))
 			return NULL;
+	} else {
+		g_autoptr(GError) reason = NULL;
+
+		/* the default forge must not replace a remote unasked */
+		if (!check_no_remote(remote_name,
+		        self->forced_forge != GCTL_FORGE_TYPE_UNKNOWN, &reason)) {
+			g_clear_error(error);
+			g_propagate_error(error,
+				(GError *)g_steal_pointer(&reason));
+			return NULL;
+		}
 	}
 
 	/* Step 2.5: Override owner/repo if --repo was specified */

@@ -12,6 +12,7 @@
 #include <libsoup/soup.h>
 #include <locale.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #define GITCTL_BINARY GCTL_DEV_MODULE_DIR "/../gitctl"
@@ -3783,24 +3784,24 @@ static const RedirectCase redirect_cases[] = {
 	  FROM_START(307, "/b/end"), STOPPED("GET", 307) },
 	{ "get-with-body-302-other-api-path", SEND_BODY("GET"),
 	  FROM_START(302, "/b/end"), STOPPED("GET", 302) },
-	/* `api` takes a method in small letters and sends it so */
+	/* `api` takes a method in small letters and sends it in capitals */
 	{ "get-small-letters", { "api", "get", "/start", NULL },
 	  FROM_START(302, "/api/v1/end"),
-	  "main get /api/v1/start TOKEN -\n"
-	  "main get /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
+	  "main GET /api/v1/start TOKEN -\n"
+	  "main GET /api/v1/end TOKEN -\n", 0, { NULL }, 0 },
 
 	{ "post-small-letters-301", SEND_BODY("post"),
-	  FROM_START(301, "/api/v1/end"), STOPPED("post", 301) },
+	  FROM_START(301, "/api/v1/end"), STOPPED("POST", 301) },
 	{ "post-small-letters-307", SEND_BODY("post"),
 	  FROM_START(307, "/api/v1/end"),
-	  SENT("post", "/api/v1/start", "TOKEN")
-	  SENT("post", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
+	  SENT("POST", "/api/v1/start", "TOKEN")
+	  SENT("POST", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
 	{ "delete-small-letters-301", SEND_BODY("delete"),
-	  FROM_START(301, "/api/v1/end"), STOPPED("delete", 301) },
+	  FROM_START(301, "/api/v1/end"), STOPPED("DELETE", 301) },
 	{ "delete-small-letters-307", SEND_BODY("delete"),
 	  FROM_START(307, "/api/v1/end"),
-	  SENT("delete", "/api/v1/start", "TOKEN")
-	  SENT("delete", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
+	  SENT("DELETE", "/api/v1/start", "TOKEN")
+	  SENT("DELETE", "/api/v1/end", "TOKEN"), 0, { NULL }, 0 },
 
 	/* a 303 to a login page is no answer to a write */
 	LOGIN_PAGE("POST"),
@@ -6319,7 +6320,7 @@ static const SecretCase secret_cases[] = {
 	  { NULL }, "/api/v1/x/***", NULL, NULL, 1 },
 	{ "at-fragment", NULL, { NULL }, NULL,
 	  { "api", "GET", "/x#token=http:/" HUSH "fragment@z", NULL },
-	  { NULL }, "/api/v1/x\n", NULL, NULL, 1 },
+	  { NULL }, "a '#' ends the path of a URL", NULL, NULL, 1 },
 
 	/* a refused URL says why (VENTURE #983) */
 	{ "why-mirror-to", NULL, { NULL }, NULL,
@@ -8394,7 +8395,7 @@ static const StatusCase status_cases[] = {
 	{ "unknown-option", { "status", "--nope", NULL }, 1, FALSE, NULL,
 	  "Unknown option --nope" },
 	{ "argument", { "status", "extra", NULL }, 1, FALSE, NULL,
-	  "status takes no argument, but 'extra' was given" }
+	  "unexpected argument 'extra'" }
 };
 
 static void
@@ -8765,6 +8766,193 @@ add_mass_tests(void)
 	}
 }
 
+/* ── one table for the bug hunt of 2026-12 (VENTURE #1004 to #1012) ─── */
+
+typedef struct {
+	const gchar *name;
+	const gchar *forge;		/* the forge that is configured */
+	const gchar *args[16];
+	const gchar *replies[7];	/* "METHOD path?query" (or a start of
+					 * it, with '*'), then the answer */
+	const gchar *log;		/* "METHOD path?query body", or NULL */
+	gint         status;
+	const gchar *out;		/* in stdout, or NULL */
+	const gchar *err;		/* in stderr, or NULL */
+	const gchar *setup;		/* a shell line, run in the checkout */
+	const gchar *env[4];
+} HuntCase;
+
+/*
+ * hunt_handle:
+ *
+ * Answers as the case says, else with 200 and "{}".  An answer that
+ * starts with "404 " and the like has that status.
+ */
+static void
+hunt_handle(
+	SoupServer        *server,
+	SoupServerMessage *msg,
+	const char        *raw_path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	Fixture *fx = (Fixture *)user_data;
+	const HuntCase *c = (const HuntCase *)fx->visibility;
+	SoupMessageBody *sent;
+	const gchar *uri_query;
+	const gchar *path;
+	const gchar *body;
+	g_autofree gchar *asked = NULL;
+	guint status;
+	guint i;
+
+	path = raw_path + strlen("/api/v1");
+	uri_query = g_uri_get_query(soup_server_message_get_uri(msg));
+	asked = g_strdup_printf("%s %s%s%s",
+		soup_server_message_get_method(msg), path,
+		uri_query != NULL ? "?" : "",
+		uri_query != NULL ? uri_query : "");
+	sent = soup_server_message_get_request_body(msg);
+	g_string_append_printf(fx->requests, "%s%s%.*s\n", asked,
+		sent->length > 0 ? " " : "", (gint)sent->length,
+		sent->length > 0 ? sent->data : "");
+
+	status = SOUP_STATUS_OK;
+	body = "{}";
+	for (i = 0; i + 1 < G_N_ELEMENTS(c->replies) &&
+	     c->replies[i] != NULL; i += 2) {
+		if (!g_pattern_match_simple(c->replies[i], asked))
+			continue;
+		body = c->replies[i + 1];
+		if (g_ascii_isdigit(body[0]) && strlen(body) >= 4 &&
+		    body[3] == ' ') {
+			status = (guint)atoi(body);
+			body += 4;
+		}
+		break;
+	}
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json",
+		SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+hunt_setup(Fixture *fx, gconstpointer data)
+{
+	const HuntCase *c = (const HuntCase *)data;
+
+	fixture_setup(fx, c->forge);
+	fx->visibility = c;
+	soup_server_add_handler(fx->server, NULL, hunt_handle, fx, NULL);
+	run_git(fx->git_dir, "remote", "set-url", "origin",
+		"https://git.fake.test/o/r.git");
+}
+
+static void
+test_hunt(Fixture *fx, gconstpointer data)
+{
+	const HuntCase *c = (const HuntCase *)data;
+
+	if (c->setup != NULL) {
+		g_autoptr(GSubprocess) sh = NULL;
+
+		sh = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+			G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
+			"sh", "-c", "cd \"$1\" && eval \"$2\"", "sh",
+			fx->git_dir, c->setup, NULL);
+		g_assert_true(g_subprocess_wait_check(sh, NULL, NULL));
+	}
+	if (c->env[0] != NULL)
+		fx->env = c->env;
+	run_gitctl_without_token(fx, c->args);
+
+	if (g_strcmp0(fx->requests->str, c->log != NULL ? c->log : "") != 0)
+		g_error("sent:\n%swanted:\n%s\nstderr: %s", fx->requests->str,
+			c->log != NULL ? c->log : "", fx->err);
+	if (c->out != NULL && strstr(fx->out, c->out) == NULL)
+		g_error("not in stdout: %s\n%s", c->out, fx->out);
+	if (c->err != NULL && strstr(fx->err, c->err) == NULL)
+		g_error("not in stderr: %s\n%s", c->err, fx->err);
+	if (fx->status != c->status)
+		g_error("exit %d, not %d: %s", fx->status, c->status, fx->err);
+}
+
+#define FJ_ "forgejo"
+#define GH_ "github"
+#define GL_ "gitlab"
+#define GT_ "gitea"
+#define NO_REPLY { NULL }
+/* "origin" is gone and the checkout has another remote */
+#define OTHER_REMOTE "git remote rename origin fork"
+
+static const HuntCase hunt_cases[] = {
+	/* #1004: what would reach another object or server is not sent */
+	{ .name = "target/webhook-dots", FJ_, { "webhook", "delete", "--yes", "..",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "'..' is not a number or an id" },
+	{ .name = "target/webhook-dots-dry", FJ_, { "-n", "webhook", "delete",
+	  "..", NULL }, NO_REPLY, NULL, 1, NULL, "no request was sent" },
+	{ .name = "target/mirror-dots", FJ_, { "mirror", "remove", "--yes", "..",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "'..' is not" },
+	{ .name = "target/label-dot", GL_, { "label", "delete", "--yes", ".",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "'.' is not" },
+	{ .name = "target/key-dots", GH_, { "key", "remove", "--yes", "..", NULL },
+	  NO_REPLY, NULL, 1, NULL, "'..' is not" },
+	{ .name = "target/release-empty", FJ_, { "release", "delete", "--yes", "",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "'' is not" },
+	{ .name = "target/three-dots", FJ_, { "webhook", "delete", "--yes", "...",
+	  NULL }, NO_REPLY, "DELETE /repos/o/r/hooks/...\n", 0 },
+	{ .name = "target/remote-typo", FJ_, { "-r", "orgin", "-R", "me/app", "repo",
+	  "delete", "me/app", "--yes", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "has no remote 'orgin' (remotes: origin)" },
+	{ .name = "target/no-origin", FJ_, { "issue", "close", "5", NULL },
+	  NO_REPLY, NULL, 1, NULL, "has no remote 'origin' (remotes: fork)",
+	  OTHER_REMOTE },
+	{ .name = "target/no-origin-forced", FJ_, { "-f", "forgejo", "-R", "a/b",
+	  "issue", "close", "5", NULL }, NO_REPLY,
+	  "PATCH /repos/a/b/issues/5 {\"state\":\"closed\"}\n", 0, NULL,
+	  NULL, OTHER_REMOTE },
+	{ .name = "target/remote-env-empty", FJ_, { "issue", "close", "5", NULL },
+	  NO_REPLY, "PATCH /repos/o/r/issues/5 {\"state\":\"closed\"}\n", 0,
+	  NULL, NULL, NULL, { "GITCTL_REMOTE=", NULL } },
+	{ .name = "target/not-owned", FJ_, { "repo", "create", "new", NULL },
+	  NO_REPLY, NULL, 1, NULL, "git cannot read this repository", NULL,
+	  { "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", NULL } },
+	{ .name = "target/new-checkout", FJ_, { "-f", "forgejo", "pr", "list",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "no repository given",
+	  "git remote remove origin" },
+	{ .name = "target/close-two", FJ_, { "pr", "close", "7", "8", NULL },
+	  NO_REPLY, NULL, 1, NULL,
+	  "only one number may be given, but found extra argument '8'" },
+	{ .name = "target/list-extra", FJ_, { "pr", "list", "x", NULL }, NO_REPLY,
+	  NULL, 1, NULL, "unexpected argument 'x'" },
+	{ .name = "target/dash-tag", GL_, { "release", "delete", "--yes", "--",
+	  "-v1", NULL }, NO_REPLY, "DELETE /projects/o%2Fr/releases/-v1\n",
+	  0 },
+	{ .name = "target/api-extra", FJ_, { "api", "POST", "/x", "{}", NULL },
+	  NO_REPLY, NULL, 1, NULL, "extra argument '{}'" },
+	{ .name = "target/api-hash", FJ_, { "api", "DELETE", "/heads/feat#1", NULL },
+	  NO_REPLY, NULL, 1, NULL, "write it as %23" },
+	{ .name = "target/api-number", FJ_, { "api", "PATCH", "/issues/{number}",
+	  NULL }, NO_REPLY, NULL, 1, NULL, "no value for {number}" },
+	{ .name = "target/api-no-repo", FJ_, { "-f", "forgejo", "api", "PUT",
+	  "/repos/{owner}/{repo}/x", NULL }, NO_REPLY, NULL, 1, NULL,
+	  "asks for a repository", "git remote remove origin" },
+};
+
+static void
+add_hunt_tests(void)
+{
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(hunt_cases); i++) {
+		g_autofree gchar *path = NULL;
+
+		path = g_strconcat("/cli/hunt/", hunt_cases[i].name, NULL);
+		g_test_add(path, Fixture, &hunt_cases[i], hunt_setup,
+			test_hunt, fixture_teardown);
+	}
+}
+
 int
 main(
 	int     argc,
@@ -8851,6 +9039,7 @@ main(
 	add_overlay_tests();
 	add_server_tests();
 	add_file_tests();
+	add_hunt_tests();
 
 	return g_test_run();
 }

@@ -115,6 +115,138 @@ gctl_cmd_apply_verb_globals(
 	return verb_globals_apply(verb_globals_data, error);
 }
 
+gboolean
+gctl_cmd_check_positionals(
+	gint         *argc,
+	gchar       **argv,
+	const gchar  *usage
+){
+	g_auto(GStrv) words = NULL;
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *name = NULL;
+	gint n_named;
+	gint i;
+
+	/* GOption keeps the "--" if a later argument begins with '-' */
+	for (i = 1; i < *argc; i++) {
+		if (g_strcmp0(argv[i], "--") != 0)
+			continue;
+		for (; i < *argc; i++)
+			argv[i] = argv[i + 1];
+		(*argc)--;
+	}
+
+	/* "<source-url> --to <forge> - text": an option is not counted */
+	n_named = 0;
+	words = g_strsplit(usage, " ", -1);
+	for (i = 0; words[i] != NULL && g_strcmp0(words[i], "-") != 0; i++) {
+		if (g_str_has_prefix(words[i], "--")) {
+			if (words[i + 1] != NULL)
+				i++;
+			continue;
+		}
+		n_named++;
+		g_free(name);
+		/* "[owner/repo]" and "[owner/]<name>" are repositories */
+		name = strchr(words[i], '/') != NULL
+			? g_strdup("repository")
+			: g_strdelimit(g_strndup(words[i] + 1,
+				strlen(words[i]) - 2), "-", ' ');
+	}
+
+	if (*argc - 1 <= n_named)
+		return TRUE;
+
+	shown = gctl_arg_for_message(argv[n_named + 1]);
+	if (n_named == 0)
+		g_printerr("error: unexpected argument '%s'\n", shown);
+	else if (n_named == 1)
+		g_printerr("error: only one %s may be given, but found extra "
+		           "argument '%s'\n", name, shown);
+	else
+		g_printerr("error: only %d arguments may be given, but found "
+		           "extra argument '%s'\n", n_named, shown);
+	return FALSE;
+}
+
+/*
+ * check_path_value:
+ * @what: what @value is, for the message
+ * @value: (nullable): an identifier that becomes a part of the path
+ * @error: return location for a #GError
+ *
+ * An empty identifier, "." and ".." make the path another one: DELETE
+ * .../hooks/.. is a DELETE of the repository (VENTURE #1004).  "%2e" is
+ * encoded again and means itself.
+ *
+ * Returns: %FALSE with @error set if @value cannot be sent
+ */
+static gboolean
+check_path_value(
+	const gchar  *what,
+	const gchar  *value,
+	GError      **error
+){
+	if (value == NULL)
+		return TRUE;
+	if (value[0] != '\0' && g_strcmp0(value, ".") != 0 &&
+	    g_strcmp0(value, "..") != 0)
+		return TRUE;
+
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		"'%s' is not %s; no request was sent", value, what);
+	return FALSE;
+}
+
+/*
+ * check_target:
+ * @context: the forge context
+ * @kind: resource kind
+ * @verb: action
+ * @params: (nullable): request parameters
+ * @error: return location for a #GError
+ *
+ * Whether every part of the path of a request is known.  All but a few
+ * requests are about one repository.
+ *
+ * Returns: %FALSE with @error set if one is missing or is no name
+ */
+static gboolean
+check_target(
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GError           **error
+){
+	gboolean of_repo;
+
+	if (!check_path_value("a number or an id",
+	        gctl_api_param(params, "number"), error) ||
+	    !check_path_value("a tag", gctl_api_param(params, "tag"),
+	        error) ||
+	    !check_path_value("a mirror id",
+	        gctl_api_param(params, "mirror_id"), error))
+		return FALSE;
+
+	of_repo = kind != GCTL_RESOURCE_KIND_NOTIFICATION &&
+	          kind != GCTL_RESOURCE_KIND_KEY &&
+	          !(kind == GCTL_RESOURCE_KIND_REPO &&
+	            (verb == GCTL_VERB_LIST || verb == GCTL_VERB_CREATE ||
+	             verb == GCTL_VERB_MIGRATE));
+	if (!of_repo || (gctl_forge_context_get_owner(context) != NULL &&
+	                 gctl_forge_context_get_repo_name(context) != NULL))
+		return TRUE;
+
+	g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		kind == GCTL_RESOURCE_KIND_REPO
+			? "no repository given and not inside a checkout of "
+			  "one; name it as owner/repo"
+			: "no repository given and not inside a checkout of "
+			  "one; name it with --repo owner/repo");
+	return FALSE;
+}
+
 GctlCommandResult *
 gctl_cmd_forge_call_for_answer(
 	GctlApp           *app,
@@ -139,6 +271,9 @@ gctl_cmd_forge_call_for_answer(
 			"application not properly initialized");
 		return NULL;
 	}
+
+	if (!check_target(context, kind, verb, params, error))
+		return NULL;
 
 	/* every repo create passes here; GitLab needs a lookup first */
 	if (kind == GCTL_RESOURCE_KIND_REPO && verb == GCTL_VERB_CREATE &&
@@ -1756,21 +1891,6 @@ gctl_cmd_execute_verb(
 	local_ret = handle_local_verb(app, kind, verb, context, id);
 	if (local_ret >= 0)
 		return local_ret;
-
-	/*
-	 * Outside a checkout the resolver falls back to the default forge
-	 * with no owner or repository.  A repo verb must then stop: its
-	 * path would expand to "/repos//".
-	 */
-	if (kind == GCTL_RESOURCE_KIND_REPO &&
-	    verb != GCTL_VERB_LIST && verb != GCTL_VERB_CREATE &&
-	    (gctl_forge_context_get_owner(context) == NULL ||
-	     gctl_forge_context_get_repo_name(context) == NULL))
-	{
-		g_printerr("error: no repository given and not inside a "
-		           "checkout of one; name it as owner/repo\n");
-		return 1;
-	}
 
 	if (id != NULL && params != NULL) {
 		g_hash_table_insert(params, g_strdup("number"), g_strdup(id));

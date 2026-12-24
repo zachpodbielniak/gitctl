@@ -241,7 +241,9 @@ stay.  The origin for a remote is chosen in this order:
 1. The =api_url= of the remote host's own =hosts= entry.
 2. The forge-level =forges.<name>.api_url=, but only when the remote
    host belongs to that forge in the config (listed in =hosts=, or its
-   =default_host= / =ssh_host=), or there is no remote.
+   =default_host= / =ssh_host=), or there is no remote: outside of a
+   repository, or in one without any remote.  A remote that git cannot
+   read is an error and does not count as none.
 3. The origin derived from the remote host.
 
 So a remote on a host the config does not list (used with =--forge=)
