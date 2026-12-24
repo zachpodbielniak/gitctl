@@ -77,8 +77,10 @@ gctl_context_resolver_get_forced_forge(GctlContextResolver *self);
  * out the hostname, owner, and repository name, then maps the
  * hostname to a #GctlForgeType via the configuration.
  *
- * If the hostname is not recognized and no forced forge has been
- * set, @error is set to %GCTL_ERROR_FORGE_DETECT.
+ * If the hostname is not recognized or the URL names no repository of a
+ * forge, and no forced forge has been set, @error is set to
+ * %GCTL_ERROR_FORGE_DETECT.  With a forced forge such a URL gives only
+ * the host, if it has one, and a local path counts as no remote.
  *
  * Returns: (transfer full) (nullable): a newly allocated
  *     #GctlForgeContext on success, or %NULL on error

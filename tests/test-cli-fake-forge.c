@@ -6295,12 +6295,13 @@ static const SecretCase secret_cases[] = {
 	  "    hosts: [x.test]\n", { NULL }, NULL,
 	  { "api", "GET", "/version", NULL },
 	  { NULL }, "forge '" HUSH_SHOWN "'", NULL, NULL, 0 },
-	{ "config-host-twice",
+	{ "config-host-is-url",
 	  "forges:\n  forgejo:\n    hosts:\n      - git.fake.test\n"
 	  "      - \"" HUSH_FULL("host") "\"\n      - \"" HUSH_FULL("host")
 	  "\"\n    api_url: \"@API@\"\n", { NULL }, NULL,
 	  { "api", "GET", "/version", NULL },
-	  { NULL }, "lists '" HUSH_SHOWN "' more than once", NULL, NULL, 0 },
+	  { NULL }, "'" HUSH_SHOWN "' in forges.forgejo.hosts is not", NULL,
+	  NULL, 0 },
 
 	/* what is left of the messages about a repository */
 	{ "browse", NULL, { NULL }, NULL,

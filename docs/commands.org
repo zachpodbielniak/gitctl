@@ -26,7 +26,9 @@ Global options may come before the noun or after the verb: =gitctl -o json pr li
 
 No message has the user name and password of a URL in it, nor the query and fragment of a remote or of a URL you gave; =https://bob:PASSWORD@git.example.com/o/r?sig=X= is printed as =https://git.example.com/o/r=.  That holds for errors, =--verbose= and =--dry-run= alike.  The =[http]= line keeps the query of the request, with =***= for a parameter named like a secret (=private_token=), and the =body:= line has =***= for such a member.  What is sent does not change.  A token given as an option (=--token=) is never printed by gitctl, but your shell and =ps= show the command line.
 
-*Which server:* the git remote of the checkout decides, =origin= or the one that =--remote= names. Only outside of a git repository, and in one without any remote, does =default_forge= take its place. In a repository that has remotes but not the one gitctl looks for, and in one that git refuses to read ("dubious ownership"), gitctl stops with exit status 1, because the request would go to another server than that of the checkout. =--forge= says which server is meant and lifts that. An empty =GITCTL_REMOTE= counts as unset.
+*Which server:* the git remote of the checkout decides, =origin= or the one that =--remote= names. Only outside of a git repository, and in one without any remote, does =default_forge= take its place. In a repository that has remotes but not the one gitctl looks for, and in one that git refuses to read ("dubious ownership"), gitctl stops with exit status 1, because the request would go to another server than that of the checkout. =--forge= says which server is meant and lifts that. It also lifts the error for a remote that names no repository of a forge, such as a local path (=/srv/r.git=, =file://=): that counts as no remote, and a URL that has a host but no =OWNER/REPO= gives only the host. A command about a repository needs =--repo= then, and without it a note says why. An empty =GITCTL_REMOTE= counts as unset.
+
+*Which remotes:* =https://=, =http://=, =ssh://= (also as =git+ssh://= and =ssh+git://=), =git://= and the scp form =[user@]host:owner/repo=. The host has to belong to a forge in the config: under =hosts=, as =default_host=, as =ssh_host=, or as the host that =GITCTL_HOST_<FORGE>= names. For a forge that is installed below a path of its server, such as =api_url: https://HOST/gitlab/api/v4=, that path is taken off an =http= or =https= remote on the same host, and off the URL of =repo list=: =https://HOST/gitlab/group/repo.git= is =group/repo=. The URLs of =clone= and =browse= have it.
 
 *Which object:* an identifier (a number, id, tag or label) that is empty, =.= or =..= is refused before any request: in the path of a request =hooks/..= is the repository itself. An argument that a verb does not take is an error, also a second number: =pr close 7 8= closes nothing. An identifier that begins with a dash is given after =--=: =gitctl release delete --yes -- -v1=.
 
@@ -77,7 +79,7 @@ forges:
     token_file: ~/.config/gitctl/other.token
 #+end_src
 
-=hosts= must be a list, also with a single name: =hosts: [git.example.com]=. For a value that is not a list, in any of the files:
+=hosts= must be a list, also with a single name: =hosts: [git.example.com]=. An entry is =HOST= or =HOST:PORT=; with a port it stands for the server of an =http= or =https= remote with that port, and =HOST= for all others. An entry with a =/= in it, such as a URL, is skipped with a warning: write an address as =api_url=. For a value that is not a list, in any of the files:
 
 - with a =default_host= in the same section, =hosts= is not used, and a warning on stderr says so;
 - without one the file is refused, also if there is an =api_url=: the built-in server would be the default host, and the token of the forge belongs to the default host.
@@ -786,7 +788,7 @@ Each setting has two names, and =get= and =set= take both. =config list= prints 
 | =default.branch= | =default_branch= | Default branch of a repository that is created | not set  |
 | =default.forge=  | =default_forge=  | =github=, =gitlab=, =forgejo=, =gitea=         | =github= |
 
-=list= and =get= show the value after all files; for =default.remote= also after =--remote= and =GITCTL_REMOTE=. Hosts, tokens and aliases are not shown and are changed in the file.
+=list= and =get= show the value after all files; for =default.remote= also after =--remote= and =GITCTL_REMOTE=. They print =NAME = VALUE=. With =-o json= or =-o yaml= on the command line it is one object with the names as keys, and =null= for a setting without a value; with =-o csv= it is a =KEY,VALUE= table. =GITCTL_OUTPUT= and the =output= of a file do not change what they print. Hosts, tokens and aliases are not shown and are changed in the file.
 
 ** What set does to the file
 - Only the value of the top-level key changes. Comments, also one behind the value, and the order stay, and so does a key of the same name elsewhere, such as an alias called =remote=. A key that is not there is added at the end.

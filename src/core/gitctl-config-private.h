@@ -41,6 +41,27 @@ gctl_config_api_url_is_of_host(
 );
 
 /*
+ * gctl_config_dup_web_prefix:
+ * @self: a #GctlConfig
+ * @forge_type: a forge
+ * @host: (nullable): a hostname, or HOST:PORT
+ *
+ * A forge can be installed below a path of its server.  The `api_url`
+ * says so: with https://HOST/gitlab/api/v4 the pages and the clone URLs
+ * are below https://HOST/gitlab.  An `api_url` on another host, such as a
+ * gateway, says nothing about the pages of @host.
+ *
+ * Returns: (transfer full) (nullable): the path without a '/' at its
+ *     ends, or %NULL without one
+ */
+gchar *
+gctl_config_dup_web_prefix(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+);
+
+/*
  * gctl_config_list_aliases:
  * @self: a #GctlConfig
  *

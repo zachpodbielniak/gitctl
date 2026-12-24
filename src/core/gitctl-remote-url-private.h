@@ -54,6 +54,32 @@ gctl_strip_git_suffix(gchar *name)
 }
 
 /*
+ * gctl_skip_path_prefix:
+ * @path: a path such as "gitlab/group/sub", with or without a '/' first
+ * @prefix: (nullable): a path such as "gitlab"
+ *
+ * Skips @prefix at the start of @path, if whole components of @path are
+ * equal to it and something follows.
+ *
+ * Returns: (transfer none): the rest of @path, or @path
+ */
+static inline const gchar *
+gctl_skip_path_prefix(
+	const gchar *path,
+	const gchar *prefix
+){
+	const gchar *rest;
+	gsize len;
+
+	rest = *path == '/' ? path + 1 : path;
+	len = prefix != NULL ? strlen(prefix) : 0;
+	if (len == 0 || strncmp(rest, prefix, len) != 0 ||
+	    rest[len] != '/' || rest[len + 1] == '\0')
+		return path;
+	return rest + len + 1;
+}
+
+/*
  * gctl_split_owner_repo:
  * @segments: (array zero-terminated=1): path segments after the host
  * @out_owner: (out) (transfer full): namespace (may contain slashes)

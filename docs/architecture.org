@@ -273,7 +273,8 @@ So a remote on a host the config does not list (used with =--forge=)
 talks to its own https origin, never to another server's =api_url=.
 With =--forge=, the remote host is kept unless it is listed only for a
 different forge or is this forge's =ssh_host=; then =default_host= is
-used.
+used.  =default_host= is used too if the remote has no host, such as a
+local path.
 
 Each =hosts= entry is one record for one forge and host; hostnames
 compare without regard to case.
@@ -284,8 +285,9 @@ compare without regard to case.
   =api_url= and token, with a warning.  =--forge= says which one is
   used; without it the one listed last is.
 
-A forge's =ssh_host= identifies that forge as well, so it does not have
-to be repeated under =hosts=.  A host listed under =hosts= wins over an
+A forge's =ssh_host= and =default_host= identify that forge as well, and
+so does the host of =GITCTL_HOST_<FORGE>=, so they do not have to be
+repeated under =hosts=.  A host listed under =hosts= wins over an
 =ssh_host= of another forge.  An ssh alias is never an HTTPS endpoint:
 when the remote host is the forge's =ssh_host= (in any letter case), with
 or without =--forge=, requests go to =default_host= (its =api_url= and
