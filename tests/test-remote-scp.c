@@ -267,12 +267,83 @@ check_rejected(const gchar *remote)
 	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
 	g_test_message("%s -> %s", remote, err->message);
 
-	/* --forge must not turn a local path into a remote either. */
+	/* with --forge it counts as no remote: nothing is read from it */
 	g_clear_error(&err);
 	g_clear_object(&config);
 	ctx = resolve_remote(ALIAS_CONFIG, remote, GCTL_FORGE_TYPE_FORGEJO, &config, &err);
-	g_assert_null(ctx);
-	g_assert_error(err, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT);
+	g_assert_no_error(err);
+	g_assert_nonnull(ctx);
+	g_assert_cmpstr(gctl_forge_context_get_host(ctx), ==,
+	                "git.ours.example");
+	g_assert_null(gctl_forge_context_get_remote_url(ctx));
+	g_assert_null(gctl_forge_context_get_owner(ctx));
+	g_assert_null(gctl_forge_context_get_repo_name(ctx));
+}
+
+static void
+test_file_url(void)
+{
+	check_rejected("file:///srv/owner/repo.git");
+	check_rejected("file://git.ours.example/owner/repo.git");
+	check_rejected("ftp://git.ours.example/owner/repo.git");
+}
+
+/* git's other schemes have the host where ssh:// has it */
+static void
+test_git_schemes(void)
+{
+	static const gchar * const remotes[] = {
+		"git://git.ours.example/acme/widget.git",
+		"git://git.ours.example:9418/acme/widget",
+		"git+ssh://git@git.ours.example/acme/widget.git",
+		"ssh+git://git@ours-alias:2222/acme/widget.git"
+	};
+	guint i;
+
+	for (i = 0; i < 2 * G_N_ELEMENTS(remotes); i++) {
+		g_autoptr(GctlConfig) config = NULL;
+		g_autoptr(GctlForgeContext) ctx = NULL;
+		g_autoptr(GError) err = NULL;
+
+		ctx = resolve_remote(ALIAS_CONFIG, remotes[i / 2],
+			i % 2 == 0 ? GCTL_FORGE_TYPE_UNKNOWN
+			           : GCTL_FORGE_TYPE_FORGEJO, &config, &err);
+		g_assert_no_error(err);
+		g_assert_cmpstr(gctl_forge_context_get_host(ctx), ==,
+		                "git.ours.example");
+		g_assert_cmpstr(gctl_forge_context_get_owner(ctx), ==, "acme");
+		g_assert_cmpstr(gctl_forge_context_get_repo_name(ctx), ==,
+		                "widget");
+	}
+}
+
+/*
+ * With --forge, a URL without a repository still says which server the
+ * checkout is from: another one must not take its place.
+ */
+static void
+test_forced_keeps_host(void)
+{
+	static const gchar * const remotes[] = {
+		"https://git.theirs.example/onlyone",
+		"git@git.theirs.example:onlyone.git",
+		"https://git.theirs.example/a/../b/c.git"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(remotes); i++) {
+		g_autoptr(GctlConfig) config = NULL;
+		g_autoptr(GctlForgeContext) ctx = NULL;
+		g_autoptr(GError) err = NULL;
+
+		ctx = resolve_remote(ALIAS_CONFIG, remotes[i],
+			GCTL_FORGE_TYPE_FORGEJO, &config, &err);
+		g_assert_no_error(err);
+		g_assert_cmpstr(gctl_forge_context_get_host(ctx), ==,
+		                "git.theirs.example");
+		g_assert_null(gctl_forge_context_get_owner(ctx));
+		g_assert_null(gctl_forge_context_get_repo_name(ctx));
+	}
 }
 
 static void
@@ -328,6 +399,10 @@ main(int argc, char *argv[])
 	                test_local_absolute_path);
 	g_test_add_func("/remote-scp/rejects-windows-drive",
 	                test_windows_drive);
+	g_test_add_func("/remote-scp/rejects-file-url", test_file_url);
+	g_test_add_func("/remote-scp/git-schemes", test_git_schemes);
+	g_test_add_func("/remote-scp/forced-keeps-host",
+	                test_forced_keeps_host);
 	g_test_add_func("/remote-scp/rejects-empty-host",
 	                test_empty_host);
 

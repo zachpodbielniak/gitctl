@@ -132,10 +132,11 @@ gctl_config_get_default_branch(GctlConfig *self);
  * configuration's forge-host mapping table.  A host that is not
  * listed there but is a forge's explicit `ssh_host` resolves to that
  * forge, so an ssh-only hostname (git@git-ssh.example:o/r.git) is
- * detected without being repeated under `hosts`.
+ * detected without being repeated under `hosts`.  So does a forge's
+ * `default_host`, and the host that GITCTL_HOST_* names.
  *
  * Returns: the #GctlForgeType, or %GCTL_FORGE_TYPE_UNKNOWN if
- *     @hostname is neither listed nor an `ssh_host`
+ *     @hostname is neither listed nor an `ssh_host` or a default host
  */
 GctlForgeType
 gctl_config_get_forge_for_host(

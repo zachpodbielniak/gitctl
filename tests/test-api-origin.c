@@ -262,6 +262,108 @@ test_builtin_codeberg_keeps_own_origin(void)
 	                "https://codeberg.org/api/v1/repos/someone/thing/pulls");
 }
 
+/* A default_host that is not repeated under hosts is the forge's too. */
+static void
+test_default_host_only(void)
+{
+	g_autofree gchar *url = NULL;
+
+	url = pr_list_url("forges: { forgejo: { default_host: git.a.test, "
+	                  "api_url: \"https://api.a.test/api/v1\" } }\n",
+	                  "https://git.a.test/acme/widget.git",
+	                  GCTL_FORGE_TYPE_UNKNOWN);
+	g_assert_cmpstr(url, ==,
+	                "https://api.a.test/api/v1/repos/acme/widget/pulls");
+}
+
+/*
+ * HOST:PORT under hosts is the server of a remote with that port, and of
+ * no other: HOST is another entry.
+ */
+static void
+test_host_with_port(void)
+{
+	static const gchar yaml[] =
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.a.test\n"
+		"      - \"git.a.test:3000\"\n"
+		"      - { host: \"git.b.test:3000\", "
+		"api_url: \"http://git.b.test:3000/api/v1\" }\n";
+	static const struct {
+		const gchar *remote;
+		GctlForgeType forced;
+		const gchar *want;
+	} rows[] = {
+		{ "https://git.a.test:3000/o/r.git", GCTL_FORGE_TYPE_UNKNOWN,
+		  "https://git.a.test:3000/api/v1/repos/o/r/pulls" },
+		{ "https://git.a.test:3000/o/r.git", GCTL_FORGE_TYPE_FORGEJO,
+		  "https://git.a.test:3000/api/v1/repos/o/r/pulls" },
+		{ "http://git.b.test:3000/o/r.git", GCTL_FORGE_TYPE_UNKNOWN,
+		  "http://git.b.test:3000/api/v1/repos/o/r/pulls" },
+		{ "https://git.a.test/o/r.git", GCTL_FORGE_TYPE_UNKNOWN,
+		  "https://git.a.test/api/v1/repos/o/r/pulls" },
+		{ "https://git.a.test:8443/o/r.git", GCTL_FORGE_TYPE_UNKNOWN,
+		  "https://git.a.test/api/v1/repos/o/r/pulls" },
+		/* the port of ssh is not the one of the API */
+		{ "ssh://git@git.a.test:3000/o/r.git", GCTL_FORGE_TYPE_UNKNOWN,
+		  "https://git.a.test/api/v1/repos/o/r/pulls" },
+		{ "https://git.b.test/o/r.git", GCTL_FORGE_TYPE_UNKNOWN, NULL }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autofree gchar *url = NULL;
+
+		url = pr_list_url(yaml, rows[i].remote, rows[i].forced);
+		g_assert_cmpstr(url, ==, rows[i].want);
+	}
+}
+
+/*
+ * A forge below a path of its server: the path is in its http remotes,
+ * but it is no part of the owner.
+ */
+static void
+test_web_prefix(void)
+{
+	static const gchar yaml[] =
+		"forges:\n"
+		"  forgejo:\n"
+		"    hosts:\n"
+		"      - git.a.test\n"
+		"      - { host: git.b.test, "
+		"api_url: \"https://gw.test/forge/api/v1\" }\n"
+		"    default_host: git.a.test\n"
+		"    api_url: https://git.a.test/x/forge/api/v1/\n";
+#define BELOW "https://git.a.test/x/forge/api/v1/repos/"
+	static const gchar * const rows[][2] = {
+		{ "https://git.a.test/x/forge/o/r.git", BELOW "o/r/pulls" },
+		{ "http://u@git.a.test/x/forge/g/s/r", BELOW "g%2Fs/r/pulls" },
+		/* whole components only */
+		{ "https://git.a.test/x/forged/r.git",
+		  BELOW "x%2Fforged/r/pulls" },
+		/* not without an owner behind it, and never over ssh */
+		{ "https://git.a.test/x/forge/r.git",
+		  BELOW "x%2Fforge/r/pulls" },
+		{ "git@git.a.test:x/forge/o/r.git",
+		  BELOW "x%2Fforge%2Fo/r/pulls" },
+		/* a gateway on another host does not say it of this one */
+		{ "https://git.b.test/forge/o/r.git",
+		  "https://gw.test/forge/api/v1/repos/forge%2Fo/r/pulls" }
+	};
+#undef BELOW
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autofree gchar *url = NULL;
+
+		url = pr_list_url(yaml, rows[i][0], GCTL_FORGE_TYPE_UNKNOWN);
+		g_assert_cmpstr(url, ==, rows[i][1]);
+	}
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -284,6 +386,10 @@ main(int argc, char *argv[])
 	                test_forced_forge_other_forge_host);
 	g_test_add_func("/api-origin/builtin-codeberg-keeps-own-origin",
 	                test_builtin_codeberg_keeps_own_origin);
+	g_test_add_func("/api-origin/default-host-only",
+	                test_default_host_only);
+	g_test_add_func("/api-origin/host-with-port", test_host_with_port);
+	g_test_add_func("/api-origin/web-prefix", test_web_prefix);
 
 	return g_test_run();
 }

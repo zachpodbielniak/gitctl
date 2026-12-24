@@ -21,6 +21,7 @@
 #include <signal.h>
 #include "commands/gitctl-cmd-repo.h"
 #include "commands/gitctl-cmd-mirror.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-remote-url-private.h"
 
 /* ── Verb dispatch table ─────────────────────────────────────────────── */
@@ -347,8 +348,14 @@ repo_parse_owner_url(
 	}
 
 	if (!repo_list_url_has_dots(url))
-		owner = repo_list_owner_from_path(g_uri_get_path(uri),
+	{
+		g_autofree gchar *prefix = NULL;
+
+		prefix = gctl_config_dup_web_prefix(config, forge_type, host);
+		owner = repo_list_owner_from_path(
+			gctl_skip_path_prefix(g_uri_get_path(uri), prefix),
 			forge_type == GCTL_FORGE_TYPE_GITLAB);
+	}
 	if (owner == NULL)
 	{
 		g_printerr("error: the URL for host '%s' names no owner; give "

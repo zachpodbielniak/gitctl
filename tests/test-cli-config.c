@@ -65,6 +65,8 @@ setup(Fixture *fx, gconstpointer data)
 	static const gchar * const unset[] = {
 		"GITCTL_CONFIG", "GITCTL_FORGE", "GITCTL_REMOTE",
 		"GITCTL_OUTPUT", "GITCTL_REPO", "GITCTL_HOST_FORGEJO",
+		"GITCTL_HOST_GITLAB", "GITCTL_GITLAB_TOKEN", "GITLAB_TOKEN",
+		"GLAB_TOKEN",
 		"GITCTL_FORGEJO_TOKEN", "FORGEJO_TOKEN", "PAGER", NULL
 	};
 	g_autoptr(GError) error = NULL;
@@ -291,6 +293,54 @@ test_set_dry_run(Fixture *fx, gconstpointer data)
 	run(fx, "config set output.format json");
 	g_assert_cmpint(fx->status, ==, 0);
 	assert_file(fx->config, "# gitctl configuration\noutput: json\n");
+}
+
+/* two that make the directory at the same time do not lose a setting */
+static void
+test_set_together(Fixture *fx, gconstpointer data)
+{
+	static const gchar * const settings[][2] = {
+		{ "output", "json" }, { "remote", "up" },
+		{ "default_branch", "main" }, { "default_forge", "gitlab" }
+	};
+	g_autofree gchar *dir = NULL;
+	guint round;
+
+	dir = g_path_get_dirname(fx->config);
+	for (round = 0; round < 10; round++) {
+		GSubprocess *procs[G_N_ELEMENTS(settings)];
+		g_autofree gchar *text = NULL;
+		guint i;
+
+		g_unlink(fx->config);
+		g_assert_cmpint(g_rmdir(dir), ==, 0);
+		for (i = 0; i < G_N_ELEMENTS(settings); i++) {
+			g_autoptr(GSubprocessLauncher) launcher = NULL;
+			g_autoptr(GError) error = NULL;
+
+			launcher = g_subprocess_launcher_new(
+				G_SUBPROCESS_FLAGS_STDOUT_SILENCE);
+			g_subprocess_launcher_set_environ(launcher, fx->envp);
+			procs[i] = g_subprocess_launcher_spawn(launcher, &error,
+				fx->gitctl, "config", "set", settings[i][0],
+				settings[i][1], NULL);
+			g_assert_no_error(error);
+		}
+		for (i = 0; i < G_N_ELEMENTS(settings); i++) {
+			g_assert_true(g_subprocess_wait_check(procs[i], NULL,
+				NULL));
+			g_object_unref(procs[i]);
+		}
+		g_assert_true(g_file_get_contents(fx->config, &text, NULL,
+			NULL));
+		for (i = 0; i < G_N_ELEMENTS(settings); i++) {
+			g_autofree gchar *line = NULL;
+
+			line = g_strdup_printf("\n%s: %s\n", settings[i][0],
+				settings[i][1]);
+			assert_has(text, line);
+		}
+	}
 }
 
 /* ── config set: what it writes ──────────────────────────────────────── */
@@ -904,6 +954,116 @@ test_completion_is_help(Fixture *fx, gconstpointer data)
 	g_assert_cmpstr(differ->str, ==, "");
 }
 
+/* ── config list and get in other formats ────────────────────────────── */
+
+static void
+test_list_formats(Fixture *fx, gconstpointer data)
+{
+	static const gchar plain[] =
+		"output.format = csv\ndefault.remote = a, \"b\"\n"
+		"default.branch = (unset)\ndefault.forge = github\n";
+	static const gchar json[] =
+		"{\n  \"output.format\": \"csv\",\n"
+		"  \"default.remote\": \"a, \\\"b\\\"\",\n"
+		"  \"default.branch\": null,\n"
+		"  \"default.forge\": \"github\"\n}\n";
+	static const gchar * const rows[][2] = {
+		{ "config list", plain },
+		{ "config list -o table", plain },
+		{ "config list -o json", json },
+		{ "-o json config list", json },
+		{ "cl", json },
+		{ "-o yaml config list",
+		  "output.format: csv\ndefault.remote: \"a, \\\"b\\\"\"\n"
+		  "default.branch: null\ndefault.forge: github\n" },
+		{ "config list -o csv",
+		  "KEY,VALUE\noutput.format,csv\n"
+		  "default.remote,\"a, \"\"b\"\"\"\ndefault.branch,\n"
+		  "default.forge,github\n" },
+		{ "config get output", "output = csv\n" },
+		{ "config get output -o json", "{\n  \"output\": \"csv\"\n}\n" },
+		{ "-o yaml config get default.branch", "default.branch: null\n" },
+		{ "config get output -o csv", "KEY,VALUE\noutput,csv\n" }
+	};
+	guint i;
+
+	/* neither the file's format nor the variable's changes it */
+	put(fx->config, "output: csv\nremote: 'a, \"b\"'\n"
+		"aliases: { cl: \"-o json config list\" }\n");
+	fx->envp = g_environ_setenv(fx->envp, "GITCTL_OUTPUT", "json", TRUE);
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		run(fx, rows[i][0]);
+		g_assert_cmpint(fx->status, ==, 0);
+		g_assert_cmpstr(fx->err, ==, "");
+		g_assert_cmpstr(fx->out, ==, rows[i][1]);
+	}
+}
+
+/* ── the remote of the checkout ──────────────────────────────────────── */
+
+static void
+set_origin(Fixture *fx, const gchar *url)
+{
+	const gchar *init[] = { "git", "init", "-q", ".", NULL };
+	const gchar *set[] = { "git", "config", "remote.origin.url", url,
+		NULL };
+
+	run_argv(fx, init, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	run_argv(fx, set, "");
+	g_assert_cmpint(fx->status, ==, 0);
+}
+
+/* with --forge a local remote does not stop a command, without it does */
+static void
+test_local_remote(Fixture *fx, gconstpointer data)
+{
+	put_server_config(fx, "");
+	set_origin(fx, "/srv/mirrors/r.git");
+
+	run(fx, "pr get 5");
+	g_assert_cmpint(fx->status, ==, 1);
+	assert_has(fx->err, "is a local path");
+	run(fx, "-f forgejo pr get 5");
+	g_assert_cmpint(fx->status, ==, 1);
+	assert_has(fx->err, "note: the remote 'origin' names no repository");
+	assert_has(fx->err, "--repo owner/repo");
+	g_assert_cmpstr(fx->requests->str, ==, "");
+
+	run(fx, "-f forgejo -R o/r pr get 5");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_null(strstr(fx->err, "the remote"));
+	run(fx, "-f forgejo api GET /user");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->requests->str, ==,
+		"GET /api/v1/repos/o/r/pulls/5 \nGET /api/v1/user \n");
+}
+
+/* a forge below a path: the path is in the URLs, and not in the owner */
+static void
+test_web_prefix(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *text = NULL;
+
+	text = g_strdup_printf("forges: { gitlab: { hosts: [127.0.0.1], "
+		"api_url: \"http://127.0.0.1:%u/lab/api/v4\" } }\n", fx->port);
+	put(fx->config, text);
+	set_origin(fx, "https://127.0.0.1/lab/g/r.git");
+
+	run(fx, "repo list https://127.0.0.1/lab/g/s -n");
+	g_assert_cmpint(fx->status, ==, 0);
+	assert_has(fx->err, "/lab/api/v4/groups/g%2Fs/projects");
+	run(fx, "pr get 5 -n");
+	assert_has(fx->err, "/lab/api/v4/projects/g%2Fr/merge_requests/5");
+	run(fx, "repo clone g/r -n");
+	assert_has(fx->out, "https://127.0.0.1/lab/g/r.git");
+	run(fx, "pr browse 5 -n");
+	assert_has(fx->err, "https://127.0.0.1/lab/g/r/-/merge_requests/5");
+	/* the checkout's own repository is fetched from its remote */
+	run(fx, "pr checkout 5 -R g/r -n");
+	assert_has(fx->out, "'fetch' 'origin'");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -915,6 +1075,10 @@ main(int argc, char *argv[])
 	g_test_add(path, Fixture, NULL, setup, func, teardown)
 	ADD("/cli-config/set-symlink", test_set_symlink);
 	ADD("/cli-config/set-dry-run", test_set_dry_run);
+	ADD("/cli-config/set-together", test_set_together);
+	ADD("/cli-config/list-formats", test_list_formats);
+	ADD("/cli-config/local-remote", test_local_remote);
+	ADD("/cli-config/web-prefix", test_web_prefix);
 	ADD("/cli-config/set-reads-back", test_set_reads_back);
 	ADD("/cli-config/names", test_names);
 	ADD("/cli-config/output", test_output);

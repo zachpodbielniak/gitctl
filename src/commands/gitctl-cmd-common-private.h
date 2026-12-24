@@ -227,6 +227,15 @@ gctl_cmd_print_permanent(
 	g_printerr("warning: this will PERMANENTLY %s '%s'\n", action, shown);
 }
 
+/*
+ * gctl_cmd_config_set_format_given:
+ *
+ * Says that the output format is from an option on the command line.  Only
+ * then do `config list` and `config get` use it.
+ */
+void
+gctl_cmd_config_set_format_given(void);
+
 /**
  * GctlCmdGlobalsApplyFunc:
  * @user_data: the data given to gctl_cmd_set_verb_globals()

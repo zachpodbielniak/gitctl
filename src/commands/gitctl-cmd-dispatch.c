@@ -1658,6 +1658,28 @@ gctl_cmd_choose_host_token(
 	return TRUE;
 }
 
+/*
+ * web_site:
+ * @config: the configuration
+ * @forge_type: the forge of @host
+ * @host: a hostname
+ *
+ * Returns: (transfer full): @host, with the path if the forge is
+ *     installed below one, as in "HOST/gitlab"
+ */
+static gchar *
+web_site(
+	GctlConfig    *config,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	g_autofree gchar *prefix = NULL;
+
+	prefix = gctl_config_dup_web_prefix(config, forge_type, host);
+	return prefix != NULL ? g_strconcat(host, "/", prefix, NULL)
+	                      : g_strdup(host);
+}
+
 gchar *
 gctl_cmd_build_clone_url(
 	GctlConfig     *config,
@@ -1677,8 +1699,12 @@ gctl_cmd_build_clone_url(
 	else
 		path = g_strdup_printf("%s.git", repo);
 
-	if (!use_ssh)
-		return g_strdup_printf("https://%s/%s", host, path);
+	if (!use_ssh) {
+		g_autofree gchar *site = NULL;
+
+		site = web_site(config, forge_type, host);
+		return g_strdup_printf("https://%s/%s", site, path);
+	}
 
 	/*
 	 * ssh_host is the SSH name of the forge's default_host (e.g.
@@ -1694,8 +1720,9 @@ gctl_cmd_build_clone_url(
  * remote_is_ssh:
  * @remote_url: (nullable): the checkout's remote URL
  *
- * The resolver accepts http(s)://, ssh:// and scp-style remotes only,
- * so whatever is not HTTP is SSH.
+ * The resolver accepts http(s)://, git://, ssh:// (also under its old
+ * names) and scp-style remotes only, so whatever is not one of the first
+ * three is SSH.
  *
  * Returns: %TRUE if @remote_url is reached over SSH
  */
@@ -1704,7 +1731,8 @@ remote_is_ssh(const gchar *remote_url)
 {
 	return remote_url != NULL &&
 	       !g_str_has_prefix(remote_url, "https://") &&
-	       !g_str_has_prefix(remote_url, "http://");
+	       !g_str_has_prefix(remote_url, "http://") &&
+	       !g_str_has_prefix(remote_url, "git://");
 }
 
 /*
@@ -1726,7 +1754,9 @@ gctl_cmd_remote_is_context_repo(
 	g_autofree gchar *remote_host = NULL;
 	g_autofree gchar *remote_owner = NULL;
 	g_autofree gchar *remote_repo = NULL;
+	g_autofree gchar *prefix = NULL;
 	const gchar *remote_url;
+	const gchar *path;
 	const gchar *host;
 	GctlForgeType ft;
 
@@ -1744,7 +1774,13 @@ gctl_cmd_remote_is_context_repo(
 	        config, ft, remote_host)))
 		return FALSE;
 
-	return g_ascii_strcasecmp(remote_owner,
+	/* the path the forge is installed below is in no SSH remote */
+	path = remote_owner;
+	if (!remote_is_ssh(remote_url)) {
+		prefix = gctl_config_dup_web_prefix(config, ft, host);
+		path = gctl_skip_path_prefix(remote_owner, prefix);
+	}
+	return g_ascii_strcasecmp(path,
 	           gctl_forge_context_get_owner(context)) == 0 &&
 	       g_ascii_strcasecmp(remote_repo,
 	           gctl_forge_context_get_repo_name(context)) == 0;
@@ -1899,11 +1935,14 @@ handle_local_verb(
 
 	if (verb == GCTL_VERB_BROWSE) {
 		g_autofree gchar *url = NULL;
+		g_autofree gchar *site = NULL;
 
 		if (host == NULL || owner == NULL || repo == NULL) {
 			g_printerr("error: cannot build browse URL without host/owner/repo\n");
 			return 1;
 		}
+		site = web_site(gctl_app_get_config(app), ft, host);
+		host = site;
 
 		if (kind == GCTL_RESOURCE_KIND_PR && id != NULL) {
 			if (ft == GCTL_FORGE_TYPE_GITLAB)

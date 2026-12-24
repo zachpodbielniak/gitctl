@@ -83,6 +83,7 @@ typedef struct {
 	gboolean  dry_run;
 	gboolean  verbose;
 	gchar    *output;
+	gboolean  output_from_env;	/* @output came from GITCTL_OUTPUT */
 	gchar    *forge;
 	gchar    *remote;
 	gchar    *config;
@@ -274,6 +275,8 @@ apply_global_options(
 		}
 		gctl_app_set_output_format(app, (GctlOutputFormat)fmt);
 		output_chosen = TRUE;
+		if (!opts->output_from_env)
+			gctl_cmd_config_set_format_given();
 	}
 
 	/*
@@ -803,8 +806,10 @@ run_command_line(
 	/* an empty variable is unset; `--remote ''` gets here too */
 	if (early_opts.remote != NULL && early_opts.remote[0] == '\0')
 		g_clear_pointer(&early_opts.remote, g_free);
-	if (early_opts.output == NULL)
+	if (early_opts.output == NULL) {
 		early_opts.output = env_or_null("GITCTL_OUTPUT");
+		early_opts.output_from_env = TRUE;
+	}
 	if (early_opts.repo == NULL) {
 		early_opts.repo = env_or_null("GITCTL_REPO");
 		early_opts.repo_from_env = TRUE;
