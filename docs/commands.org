@@ -147,6 +147,13 @@ If the output cannot be written, for example because the disk is full, gitctl sa
 * Pager
 The =list= verbs take =--pager=. It has an effect only when the output goes to a terminal. The output is shown in =$PAGER= (default =less -FRSX=), which can have arguments, once all of it is there, and gitctl ends after the pager. Leaving the pager early is no error. If the pager cannot be started, a warning is printed and the output goes straight to the terminal.
 
+* Lists
+Every =list= reads as many pages from the forge as it needs. With =--limit N= it stops at N entries; lists without that option (labels, keys, webhooks, mirrors, notifications) and the counts of =gitctl status= are complete. If one page fails, the command fails and prints no list, so a list is never cut without a word.
+
+A filter or an order that the forge has is sent to it. What it does not have, gitctl does itself on the pages it reads, before it counts to =--limit=: for example =pr list --author= on GitHub, or =repo list --sort= on Forgejo and Gitea. In a large repository this can take many requests. A list of 1000 pages is given up with an error.
+
+An answer that is not a list, such as a sign-in page with status 200, is an error and not an empty list.
+
 * status -- Repository Overview
 =gitctl status= shows the repository, its forge and host, the number of open pull requests and issues, and the last commits. It takes the global options after the word =status= too, such as =--config=, =--forge=, =--repo= and =--dry-run=. Any other option or argument is an error. A dry run sends no request, so it shows no counts.
 
@@ -211,11 +218,15 @@ An empty value (=--label ''=) removes them all. An edit without an option is an 
 =gitctl pr diff N= prints the unified diff as the forge makes it. GitLab has the request (=raw_diffs=) only in recent versions; an older one answers 404.
 
 ** List Options
-| Option          | Description                               |
-|-----------------+-------------------------------------------|
-| =--state STATE= | Filter: =open=, =closed=, =merged=, =all= |
-| =--limit N=     | Maximum number of results                 |
-| =--author USER= | Filter by author                          |
+| Option            | Description                                         |
+|-------------------+-----------------------------------------------------|
+| =--state STATE=   | Filter: =open= (default), =closed=, =merged=, =all= |
+| =--limit N=       | Maximum number of results (default 30)              |
+| =--author USER=   | Only by this user                                   |
+| =--assignee USER= | Only for this user                                  |
+| =--label LABELS=  | Only with all of these labels (comma-separated)     |
+
+A merged pull request is a closed one on GitHub, Forgejo and Gitea, so =--state closed= shows both there; GitLab keeps the two apart. Any other word is an error. See "Lists" for filters and pages.
 
 ** Examples
 #+begin_src bash
@@ -266,12 +277,13 @@ They are given by name. Forgejo and Gitea take labels by id, so gitctl reads the
 On Forgejo and Gitea =issue edit --label= is a request of its own after the one for the other options. If only that one fails, a note says that the issue was changed but not its labels, and the exit status is 1.
 
 ** List Options
-| Option            | Description                     |
-|-------------------+---------------------------------|
-| =--state STATE=   | Filter: =open=, =closed=, =all= |
-| =--limit N=       | Maximum number of results       |
-| =--label LABELS=  | Filter by labels                |
-| =--author USER=   | Filter by author                |
+| Option            | Description                                     |
+|-------------------+-------------------------------------------------|
+| =--state STATE=   | Filter: =open= (default), =closed=, =all=       |
+| =--limit N=       | Maximum number of results (default 30)          |
+| =--author USER=   | Only by this user                               |
+| =--assignee USER= | Only for this user                              |
+| =--label LABELS=  | Only with all of these labels (comma-separated) |
 
 ** Examples
 #+begin_src bash
@@ -447,10 +459,15 @@ These are refused with exit status 1, before any request is sent:
 With =--forge=, a host that is not in the config is asked at its own =https= address and *no token is sent*, so only public repositories are listed. To authenticate, add the host to =hosts= with a =token= or =token_file= of its own.
 
 ** List Options
-| Option             | Description                        |
-|--------------------+------------------------------------|
-| =--limit N=        | Maximum number of results          |
-| =--visibility VIS= | Filter: =public=, =private=, =all= |
+| Option             | Description                                                     |
+|--------------------+-----------------------------------------------------------------|
+| =--limit N=        | Maximum number of results (default 30)                          |
+| =--visibility VIS= | Filter: =public=, =private=, =internal=, =all=                  |
+| =--language LANG=  | Only in this programming language                               |
+| =--topic TOPIC=    | Only with this topic                                            |
+| =--sort FIELD=     | =name= (A to Z), or =created=, =updated=, =stars= (most first) |
+
+GitLab filters by language only in the list of your own repositories: with an owner =--language= is an error there. Your own repositories on GitLab are the projects you are a member of.
 
 ** Examples
 #+begin_src bash
@@ -503,6 +520,9 @@ gitctl release create v1.0.0 --title "1.0"  # Create a release
 gitctl release create v1.1.0-rc1 -n "$(cat NOTES.org)" --prerelease
 gitctl release delete v0.9.0 --yes          # Delete a release
 #+end_src
+
+* ci -- CI Runs
+=gitctl ci list [--limit N] [--state STATE]= lists the workflow runs (on GitLab the pipelines), the newest first, 20 by default. =--state= takes =success=, =failure=, =running=, =cancelled=, =skipped= or =all=, or a word of the forge's own; gitctl translates these to what the forge calls them.
 
 * label -- Labels
 =gitctl label list=, =label create --name NAME [--color HEX] [--description TEXT]= and =label delete NAME --yes= work on the labels of the repository.

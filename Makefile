@@ -46,6 +46,7 @@ LIB_SRCS := \
 	src/interfaces/gitctl-forge.c \
 	src/commands/gitctl-cmd-dispatch.c \
 	src/commands/gitctl-cmd-prepare.c \
+	src/commands/gitctl-cmd-list.c \
 	src/commands/gitctl-cmd-pr.c \
 	src/commands/gitctl-cmd-issue.c \
 	src/commands/gitctl-cmd-repo.c \

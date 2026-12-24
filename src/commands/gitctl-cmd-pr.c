@@ -82,13 +82,13 @@ cmd_pr_list(
 
 	GOptionEntry entries[] = {
 		{ "state", 's', 0, G_OPTION_ARG_STRING, &state,
-		  "Filter by state (open/closed/all)", "STATE" },
+		  "Filter by state (open/closed/merged/all)", "STATE" },
 		{ "limit", 'l', 0, G_OPTION_ARG_INT, &limit,
 		  "Maximum number of results (default: 30)", "N" },
 		{ "author", 'a', 0, G_OPTION_ARG_STRING, &author,
 		  "Filter by author", "USER" },
 		{ "label", 'L', 0, G_OPTION_ARG_STRING, &label,
-		  "Filter by label", "LABEL" },
+		  "Only with all of these labels (comma-separated)", "LABEL" },
 		{ "assignee", 'A', 0, G_OPTION_ARG_STRING, &assignee,
 		  "Filter by assignee", "USER" },
 		{ "pager", 0, 0, G_OPTION_ARG_NONE, &use_pager,

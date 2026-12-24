@@ -784,6 +784,48 @@ gctl_cmd_add_namespace_id(
 );
 
 /*
+ * gctl_cmd_check_target:
+ *
+ * See gitctl-cmd-dispatch.c.
+ */
+gboolean
+gctl_cmd_check_target(
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	GHashTable        *params,
+	GError           **error
+);
+
+/*
+ * gctl_cmd_fetch_list:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @context: the forge context
+ * @kind: what to list
+ * @params: the filters, the order ("sort") and "limit"; without a limit
+ *     the list is complete.  "limit" and "page" are changed
+ * @error: return location for a #GError
+ *
+ * Reads as many pages as the list needs.  Filters and orders that the
+ * forge does not know are applied here, before the list is cut to the
+ * limit.  In a dry run the request for the first page is shown.
+ *
+ * Returns: (transfer full) (nullable) (element-type GctlResource): the
+ *     list, empty in a dry run, or %NULL with @error set: also if only a
+ *     later page failed, or if the answer is no list
+ */
+GPtrArray *
+gctl_cmd_fetch_list(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GHashTable        *params,
+	GError           **error
+);
+
+/*
  * gctl_cmd_prepare_params:
  * @app: the #GctlApp instance
  * @forge: the forge module

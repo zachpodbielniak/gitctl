@@ -8772,8 +8772,8 @@ typedef struct {
 	const gchar *name;
 	const gchar *forge;		/* the forge that is configured */
 	const gchar *args[20];
-	const gchar *replies[7];	/* "METHOD path?query" (or a start of
-					 * it, with '*'), then the answer */
+	const gchar *replies[9];	/* "METHOD path?query", where '*' is
+					 * any text, then the answer */
 	const gchar *log;		/* "METHOD path?query body", or NULL */
 	gint         status;
 	const gchar *out;		/* in stdout, or NULL */
@@ -8786,7 +8786,8 @@ typedef struct {
  * hunt_handle:
  *
  * Answers as the case says, else with 200 and "{}".  An answer that
- * starts with "404 " and the like has that status.
+ * starts with "404 " and the like has that status.  "NEXT " says that
+ * there is another page, and "TOTAL=2 " how long the whole list is.
  */
 static void
 hunt_handle(
@@ -8798,6 +8799,7 @@ hunt_handle(
 ){
 	Fixture *fx = (Fixture *)user_data;
 	const HuntCase *c = (const HuntCase *)fx->visibility;
+	SoupMessageHeaders *headers;
 	SoupMessageBody *sent;
 	const gchar *uri_query;
 	const gchar *path;
@@ -8828,6 +8830,21 @@ hunt_handle(
 		    body[3] == ' ') {
 			status = (guint)atoi(body);
 			body += 4;
+		}
+		headers = soup_server_message_get_response_headers(msg);
+		if (g_str_has_prefix(body, "NEXT ")) {
+			soup_message_headers_append(headers, "Link",
+				"<https://x.test/?page=9>; rel=\"next\", "
+				"<https://x.test/?page=9>; rel=\"last\"");
+			body += strlen("NEXT ");
+		} else if (g_str_has_prefix(body, "TOTAL=")) {
+			g_autofree gchar *total = NULL;
+
+			body += strlen("TOTAL=");
+			total = g_strndup(body, strcspn(body, " "));
+			soup_message_headers_append(headers, "X-Total-Count",
+				total);
+			body += strlen(total) + 1;
 		}
 		break;
 	}
@@ -9151,6 +9168,135 @@ static const HuntCase hunt_cases[] = {
 	{ .name = "edit/pr-create-no-title", FJ_, { "pr", "create", NULL },
 	  NO_REPLY,
 	  NULL, 1, NULL, "--title is required" },
+	/* #1007: lists are filtered, sorted and complete */
+	{ .name = "list/pr-open-gl", GL_, { "pr", "list", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects/o%2Fr/merge_requests?state=opened&per_page=30\n", 0, NULL, NULL },
+	{ .name = "list/issue-opened-gl", GL_, { "issue", "list", "-s", "opened", "-a", "u", "-A", "v", "-L", "a,b", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects/o%2Fr/issues?state=opened&author_username=u&assignee_username=v&labels=a%2Cb&per_page=30\n", 0, NULL, NULL },
+	{ .name = "list/pr-merged-gl", GL_, { "pr", "list", "-s", "merged", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects/o%2Fr/merge_requests?state=merged&per_page=100\n", 0, NULL, NULL },
+	{ .name = "list/pr-merged-gh", GH_, { "-o", "csv", "pr", "list", "-s", "merged", NULL },
+	  { "GET *", "[{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null},{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":\"2026-01-01T00:00:00Z\"}]" },
+	  "GET /repos/o/r/pulls?state=closed&per_page=100\n", 0, "STATE,AUTHOR\n#2,", NULL },
+	{ .name = "list/pr-merged-fj", FJ_, { "-o", "csv", "pr", "list", "-s", "merged", NULL },
+	  { "GET *", "[{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null},{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":\"2026-01-01T00:00:00Z\"}]" },
+	  "GET /repos/o/r/pulls?state=closed&limit=50\n", 0, "STATE,AUTHOR\n#2,", NULL },
+	{ .name = "list/pr-state-typo", FJ_, { "pr", "list", "-s", "mreged", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "--state 'mreged' is not known here; it is one of: open, closed, merged, all" },
+	{ .name = "list/issue-merged", GH_, { "issue", "list", "-s", "merged", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "one of: open, closed, all" },
+	{ .name = "list/limit-zero", FJ_, { "pr", "list", "-l", "0", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "--limit must be 1 or more" },
+	{ .name = "list/pr-filters-gh", GH_, { "-o", "csv", "pr", "list", "-a", "u", "-L", "a, b", "-A", "me", NULL },
+	  { "GET *", "[{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"other\"},\"labels\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"U\"},\"labels\":[{\"name\":\"a\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":3,\"title\":\"t3\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[{\"name\":\"b\"},{\"name\":\"a\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":4,\"title\":\"t4\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"assignees\":[],\"merged_at\":null}]" },
+	  "GET /repos/o/r/pulls?state=open&per_page=100\n", 0, "AUTHOR\n#3,t3,open,u\n", NULL },
+	{ .name = "list/pr-filters-gt", GT_, { "-o", "csv", "pr", "list", "-a", "u", "-L", "a, b", "-A", "me", NULL },
+	  { "GET *", "[{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"other\"},\"labels\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"U\"},\"labels\":[{\"name\":\"a\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":3,\"title\":\"t3\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[{\"name\":\"b\"},{\"name\":\"a\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":4,\"title\":\"t4\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"assignees\":[],\"merged_at\":null}]" },
+	  "GET /repos/o/r/pulls?state=open&poster=u&limit=50\n", 0, "AUTHOR\n#3,t3,open,u\n", NULL },
+	{ .name = "list/issue-filters-gh", GH_, { "issue", "list", "-a", "u", "-A", "none", "-L", "a", NULL },
+	  { "GET *", "[]" },
+	  "GET /repos/o/r/issues?state=open&creator=u&assignee=none&labels=a&per_page=100\n", 0, NULL, NULL },
+	{ .name = "list/issue-filters-fj", FJ_, { "-o", "csv", "issue", "list", "-a", "u", "-L", "a,b", "-A", "me", NULL },
+	  { "GET *", "[{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"other\"},\"labels\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"U\"},\"labels\":[{\"name\":\"a\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":3,\"title\":\"t3\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[{\"name\":\"b\"},{\"name\":\"a\"}],\"assignees\":[{\"login\":\"me\"}],\"merged_at\":null},{\"number\":4,\"title\":\"t4\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"assignees\":[],\"merged_at\":null}]" },
+	  "GET /repos/o/r/issues?type=issues&state=open&created_by=u&assigned_by=me&labels=a%2Cb&limit=50\n", 0, "AUTHOR\n#3,t3,open,u\n", NULL },
+	{ .name = "list/pages-link", GH_, { "-o", "csv", "pr", "list", "-l", "101", NULL },
+	  { "*page=2", "[{\"number\":7,\"title\":\"t7\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null}]",
+	    "GET *", "NEXT [{\"number\":6,\"title\":\"t6\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null}]" },
+	  "GET /repos/o/r/pulls?state=open&per_page=100\n"
+	  "GET /repos/o/r/pulls?state=open&per_page=100&page=2\n", 0, "#6,t6,open,u\n#7,t7,open,u\n", NULL },
+	{ .name = "list/pages-total", FJ_, { "-o", "csv", "label", "list", NULL },
+	  { "*page=2", "TOTAL=2 [{\"id\":2,\"name\":\"b\"}]",
+	    "GET *", "TOTAL=2 [{\"id\":1,\"name\":\"a\"}]" },
+	  "GET /repos/o/r/labels?limit=50\n"
+	  "GET /repos/o/r/labels?limit=50&page=2\n", 0, "\na,,\nb,", NULL },
+	{ .name = "list/pages-cut", GH_, { "-o", "csv", "issue", "list", "-l", "1", NULL },
+	  { "GET *", "NEXT [{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null,\"pull_request\":{}},{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null},{\"number\":3,\"title\":\"t3\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null}]" },
+	  "GET /repos/o/r/issues?state=open&per_page=100\n", 0, "AUTHOR\n#2,t2,open,u\n", NULL },
+	{ .name = "list/pages-fail", GH_, { "pr", "list", "-l", "200", NULL },
+	  { "*page=2", "500 {\"message\":\"broken\"}",
+	    "GET *", "NEXT [{\"number\":6,\"title\":\"t6\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null}]" },
+	  "GET /repos/o/r/pulls?state=open&per_page=100\n"
+	  "GET /repos/o/r/pulls?state=open&per_page=100&page=2\n", 1, "", "broken" },
+	{ .name = "list/pages-sizes", GL_, { "webhook", "list", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects/o%2Fr/hooks?per_page=100\n", 0, NULL, NULL },
+	{ .name = "list/not-a-list", FJ_, { "pr", "list", NULL },
+	  { "GET *", "<html>Sign in</html>" },
+	  "GET /repos/o/r/pulls?state=open&limit=30\n", 1, NULL, "the answer is not a list" },
+	{ .name = "list/not-a-list-object", GH_, { "issue", "list", NULL },
+	  { "GET *", "{\"message\":\"hi\"}" },
+	  "GET /repos/o/r/issues?state=open&per_page=100\n", 1, NULL, "the answer is not a list" },
+	{ .name = "list/null", GT_, { "webhook", "list", NULL },
+	  { "GET *", "null" },
+	  "GET /repos/o/r/hooks?limit=50\n", 0, NULL, NULL },
+	{ .name = "list/status-counts", GH_, { "-o", "json", "status", NULL },
+	  { "*page=2", "[{\"number\":2,\"title\":\"t2\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null},{\"number\":3,\"title\":\"t3\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null}]",
+	    "*pulls*", "NEXT [{\"number\":1,\"title\":\"t1\",\"state\":\"open\",\"user\":{\"login\":\"u\"},\"labels\":[],\"assignees\":[],\"merged_at\":null}]",
+	    "GET *", "[]" },
+	  "GET /repos/o/r/pulls?state=open&per_page=100\n"
+	  "GET /repos/o/r/pulls?state=open&per_page=100&page=2\n"
+	  "GET /repos/o/r/issues?state=open&per_page=100\n", 0, "\"open_prs\" : 3", NULL },
+	{ .name = "list/status-sign-in", FJ_, { "-o", "json", "status", NULL },
+	  { "GET *", "<html>" },
+	  "GET /repos/o/r/pulls?state=open&limit=50\n"
+	  "GET /repos/o/r/issues?type=issues&state=open&limit=50\n", 0, "\"open_prs\" : null", NULL },
+	{ .name = "list/ci-running-gh", GH_, { "ci", "list", "-s", "running", NULL },
+	  { "GET *", "{\"total_count\":0,\"workflow_runs\":[]}" },
+	  "GET /repos/o/r/actions/runs?status=in_progress&per_page=20\n", 0, NULL, NULL },
+	{ .name = "list/ci-failed-fj", FJ_, { "ci", "list", "-s", "failed", NULL },
+	  { "GET *", "{\"total_count\":0,\"workflow_runs\":[]}" },
+	  "GET /repos/o/r/actions/runs?status=failure&limit=20\n", 0, NULL, NULL },
+	{ .name = "list/ci-running-gt", GT_, { "ci", "list", "-s", "running", NULL },
+	  { "GET *", "{\"total_count\":0,\"workflow_runs\":[]}" },
+	  "GET /repos/o/r/actions/runs?status=in_progress&limit=20\n", 0, NULL, NULL },
+	{ .name = "list/ci-failure-gl", GL_, { "ci", "list", "-s", "failure", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects/o%2Fr/pipelines?status=failed&per_page=20\n", 0, NULL, NULL },
+	{ .name = "list/ci-all", GH_, { "ci", "list", "-s", "all", NULL },
+	  { "GET *", "{\"total_count\":0,\"workflow_runs\":[]}" },
+	  "GET /repos/o/r/actions/runs?per_page=20\n", 0, NULL, NULL },
+	{ .name = "list/repo-own-gl", GL_, { "repo", "list", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects?membership=true&per_page=30\n", 0, NULL, NULL },
+	{ .name = "list/repo-filters-gl", GL_, { "repo", "list", "--visibility", "private", "--topic", "x", "-L", "C", "-s", "stars", NULL },
+	  { "GET *", "[]" },
+	  "GET /projects?membership=true&visibility=private&topic=x&with_programming_language=C&order_by=star_count&sort=desc&per_page=100\n", 0, NULL, NULL },
+	{ .name = "list/repo-language-group", GL_, { "repo", "list", "grp", "-L", "C", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "GitLab can filter by --language only" },
+	{ .name = "list/repo-visibility-fj", FJ_, { "-o", "csv", "repo", "list", "--visibility", "public", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"b\",\"full_name\":\"me/b\",\"private\":true,\"language\":\"C\",\"topics\":[\"x\"],\"stars_count\":1,\"created_at\":\"2026-01-02T00:00:00+05:00\"},{\"id\":1,\"name\":\"A\",\"full_name\":\"me/A\",\"private\":false,\"language\":\"c\",\"topics\":[\"X\"],\"stars_count\":5,\"created_at\":\"2026-01-01T22:00:00Z\"},{\"id\":1,\"name\":\"c\",\"full_name\":\"me/c\",\"private\":false,\"internal\":true,\"language\":null,\"topics\":[],\"stars_count\":9,\"created_at\":\"2025-01-01T00:00:00Z\"}]" },
+	  "GET /user/repos?limit=50\n", 0, "VISIBILITY\nA,", NULL },
+	{ .name = "list/repo-internal-fj", FJ_, { "-o", "csv", "repo", "list", "--visibility", "internal", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"b\",\"full_name\":\"me/b\",\"private\":true,\"language\":\"C\",\"topics\":[\"x\"],\"stars_count\":1,\"created_at\":\"2026-01-02T00:00:00+05:00\"},{\"id\":1,\"name\":\"A\",\"full_name\":\"me/A\",\"private\":false,\"language\":\"c\",\"topics\":[\"X\"],\"stars_count\":5,\"created_at\":\"2026-01-01T22:00:00Z\"},{\"id\":1,\"name\":\"c\",\"full_name\":\"me/c\",\"private\":false,\"internal\":true,\"language\":null,\"topics\":[],\"stars_count\":9,\"created_at\":\"2025-01-01T00:00:00Z\"}]" },
+	  "GET /user/repos?limit=50\n", 0, "VISIBILITY\nc,", NULL },
+	{ .name = "list/repo-language-fj", FJ_, { "-o", "csv", "repo", "list", "-L", "C", "--topic", "x", "-l", "1", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"b\",\"full_name\":\"me/b\",\"private\":true,\"language\":\"C\",\"topics\":[\"x\"],\"stars_count\":1,\"created_at\":\"2026-01-02T00:00:00+05:00\"},{\"id\":1,\"name\":\"A\",\"full_name\":\"me/A\",\"private\":false,\"language\":\"c\",\"topics\":[\"X\"],\"stars_count\":5,\"created_at\":\"2026-01-01T22:00:00Z\"},{\"id\":1,\"name\":\"c\",\"full_name\":\"me/c\",\"private\":false,\"internal\":true,\"language\":null,\"topics\":[],\"stars_count\":9,\"created_at\":\"2025-01-01T00:00:00Z\"}]" },
+	  "GET /user/repos?limit=50\n", 0, "VISIBILITY\nb,", NULL },
+	{ .name = "list/repo-sort-name-fj", FJ_, { "-o", "csv", "repo", "list", "-s", "name", "-l", "1", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"b\",\"full_name\":\"me/b\",\"private\":true,\"language\":\"C\",\"topics\":[\"x\"],\"stars_count\":1,\"created_at\":\"2026-01-02T00:00:00+05:00\"},{\"id\":1,\"name\":\"A\",\"full_name\":\"me/A\",\"private\":false,\"language\":\"c\",\"topics\":[\"X\"],\"stars_count\":5,\"created_at\":\"2026-01-01T22:00:00Z\"},{\"id\":1,\"name\":\"c\",\"full_name\":\"me/c\",\"private\":false,\"internal\":true,\"language\":null,\"topics\":[],\"stars_count\":9,\"created_at\":\"2025-01-01T00:00:00Z\"}]" },
+	  "GET /user/repos?limit=50\n", 0, "VISIBILITY\nA,", NULL },
+	{ .name = "list/repo-sort-created-fj", FJ_, { "-o", "csv", "repo", "list", "-s", "created", "-l", "1", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"b\",\"full_name\":\"me/b\",\"private\":true,\"language\":\"C\",\"topics\":[\"x\"],\"stars_count\":1,\"created_at\":\"2026-01-02T00:00:00+05:00\"},{\"id\":1,\"name\":\"A\",\"full_name\":\"me/A\",\"private\":false,\"language\":\"c\",\"topics\":[\"X\"],\"stars_count\":5,\"created_at\":\"2026-01-01T22:00:00Z\"},{\"id\":1,\"name\":\"c\",\"full_name\":\"me/c\",\"private\":false,\"internal\":true,\"language\":null,\"topics\":[],\"stars_count\":9,\"created_at\":\"2025-01-01T00:00:00Z\"}]" },
+	  "GET /user/repos?limit=50\n", 0, "VISIBILITY\nA,", NULL },
+	{ .name = "list/repo-sort-stars-fj", FJ_, { "-o", "csv", "repo", "list", "-s", "stars", "-l", "1", NULL },
+	  { "GET *", "[{\"id\":1,\"name\":\"b\",\"full_name\":\"me/b\",\"private\":true,\"language\":\"C\",\"topics\":[\"x\"],\"stars_count\":1,\"created_at\":\"2026-01-02T00:00:00+05:00\"},{\"id\":1,\"name\":\"A\",\"full_name\":\"me/A\",\"private\":false,\"language\":\"c\",\"topics\":[\"X\"],\"stars_count\":5,\"created_at\":\"2026-01-01T22:00:00Z\"},{\"id\":1,\"name\":\"c\",\"full_name\":\"me/c\",\"private\":false,\"internal\":true,\"language\":null,\"topics\":[],\"stars_count\":9,\"created_at\":\"2025-01-01T00:00:00Z\"}]" },
+	  "GET /user/repos?limit=50\n", 0, "VISIBILITY\nc,", NULL },
+	{ .name = "list/repo-sort-gh", GH_, { "repo", "list", "-s", "updated", "--visibility", "private", NULL },
+	  { "GET *", "[]" },
+	  "GET /user/repos?visibility=private&sort=updated&direction=desc&per_page=100\n", 0, NULL, NULL },
+	{ .name = "list/repo-stars-gh", GH_, { "repo", "list", "ann", "-s", "stars", "--visibility", "public", NULL },
+	  { "GET *", "[]" },
+	  "GET /users/ann/repos?per_page=100\n", 0, NULL, NULL },
+	{ .name = "list/repo-sort-typo", GH_, { "repo", "list", "-s", "size", NULL },
+	  NO_REPLY,
+	  NULL, 1, NULL, "one of: name, created, updated, stars" },
 };
 
 static void

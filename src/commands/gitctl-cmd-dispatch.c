@@ -199,7 +199,7 @@ check_path_value(
 }
 
 /*
- * check_target:
+ * gctl_cmd_check_target:
  * @context: the forge context
  * @kind: resource kind
  * @verb: action
@@ -211,8 +211,8 @@ check_path_value(
  *
  * Returns: %FALSE with @error set if one is missing or is no name
  */
-static gboolean
-check_target(
+gboolean
+gctl_cmd_check_target(
 	GctlForgeContext  *context,
 	GctlResourceKind   kind,
 	GctlVerb           verb,
@@ -274,7 +274,7 @@ gctl_cmd_forge_call_for_answer(
 		return NULL;
 	}
 
-	if (!check_target(context, kind, verb, params, error))
+	if (!gctl_cmd_check_target(context, kind, verb, params, error))
 		return NULL;
 
 	/* every repo create passes here; GitLab needs a lookup first */
@@ -2097,6 +2097,21 @@ gctl_cmd_execute_verb(
 			g_hash_table_insert(params, g_strdup("tag"), g_strdup(id));
 	}
 
+	if (verb == GCTL_VERB_LIST) {
+		g_autoptr(GPtrArray) resources = NULL;
+
+		resources = gctl_cmd_fetch_list(app, forge, context, kind,
+		                                params, &error);
+		if (resources == NULL) {
+			g_printerr("error: %s\n", error->message);
+			return 1;
+		}
+		if (!gctl_app_get_dry_run(app))
+			gctl_output_formatter_print_list(
+				formatter, kind, resources);
+		return 0;
+	}
+
 	result = gctl_cmd_send_verb(app, forge, context, kind, verb, params);
 	if (result == NULL)
 		return 1;
@@ -2104,19 +2119,7 @@ gctl_cmd_execute_verb(
 	if (gctl_http_client_get_dry_run(gctl_app_get_http_client(app)))
 		return 0;
 
-	if (verb == GCTL_VERB_LIST) {
-		g_autoptr(GPtrArray) resources = NULL;
-
-		resources = gctl_forge_parse_list_output(
-			forge, kind, gctl_command_result_get_stdout(result), &error);
-		if (resources == NULL) {
-			g_printerr("error: failed to parse output: %s\n",
-				error ? error->message : "unknown error");
-			return 1;
-		}
-		gctl_output_formatter_print_list(
-			formatter, kind, resources);
-	} else if (verb == GCTL_VERB_GET) {
+	if (verb == GCTL_VERB_GET) {
 		g_autoptr(GctlResource) resource = NULL;
 
 		resource = gctl_forge_parse_get_output(

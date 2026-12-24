@@ -53,8 +53,7 @@ print_usage(void)
  * @forge: the #GctlForge module
  * @context: the resolved #GctlForgeContext
  *
- * Runs a list command for @kind with state=open and limit=100,
- * then counts the resources in the answer.
+ * Reads the whole list, as not every forge says how long it is.
  *
  * Returns: the number of open resources, or -1 on error
  */
@@ -66,30 +65,12 @@ count_open_resources(
 	GctlForgeContext *context
 ){
 	g_autoptr(GHashTable) params = NULL;
-	g_autoptr(GError) error = NULL;
-	g_autoptr(GctlCommandResult) result = NULL;
-	const gchar *stdout_text;
 	g_autoptr(GPtrArray) resources = NULL;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("state"), g_strdup("open"));
-	g_hash_table_insert(params, g_strdup("limit"), g_strdup("100"));
 
-	result = gctl_cmd_forge_call(
-		app, forge, context, kind, GCTL_VERB_LIST, params, &error);
-
-	if (result == NULL ||
-	    gctl_command_result_get_exit_code(result) != 0)
-		return -1;
-
-	stdout_text = gctl_command_result_get_stdout(result);
-	if (stdout_text == NULL || stdout_text[0] == '\0')
-		return 0;
-
-	/* An answer that is no list says nothing about the number */
-	resources = gctl_forge_parse_list_output(
-		forge, kind, stdout_text, &error);
-
+	resources = gctl_cmd_fetch_list(app, forge, context, kind, params, NULL);
 	return resources != NULL ? (gint)resources->len : -1;
 }
 

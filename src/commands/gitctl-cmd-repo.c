@@ -424,7 +424,7 @@ cmd_repo_list(
 		{ "limit", 'l', 0, G_OPTION_ARG_INT, &limit,
 		  "Maximum number of results (default: 30)", "N" },
 		{ "visibility", 0, 0, G_OPTION_ARG_STRING, &visibility,
-		  "Filter by visibility (public/private/all)", "VIS" },
+		  "Filter by visibility (public/private/internal/all)", "VIS" },
 		{ "owner", 'O', 0, G_OPTION_ARG_STRING, &owner,
 		  "List repos for a user or organization", "OWNER" },
 		{ "language", 'L', 0, G_OPTION_ARG_STRING, &language,

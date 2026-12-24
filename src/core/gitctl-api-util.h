@@ -13,6 +13,7 @@
 #endif
 
 #include <glib.h>
+#include <json-glib/json-glib.h>
 #include "gitctl-enums.h"
 #include "gitctl-types.h"
 
@@ -164,6 +165,10 @@ gctl_api_make_request(
 	GHashTable        *params,
 	const gchar       *body
 );
+
+/* the root of an answer: a list, or an object with one */
+JsonArray *
+gctl_api_find_list(JsonNode *root);
 
 G_END_DECLS
 

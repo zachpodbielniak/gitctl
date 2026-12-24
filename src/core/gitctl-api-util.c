@@ -1314,8 +1314,16 @@ parse_resource(
 	return res;
 }
 
-static JsonArray *
-unwrap_array(JsonNode *root)
+/**
+ * gctl_api_find_list: (skip)
+ * @root: the root of an answer
+ *
+ * A list is an array, or an object with one, such as "workflow_runs".
+ *
+ * Returns: (transfer none) (nullable): the list, or %NULL if @root is none
+ */
+JsonArray *
+gctl_api_find_list(JsonNode *root)
 {
 	JsonObject *obj;
 	const gchar *wrappers[] = {
@@ -1407,7 +1415,7 @@ gctl_api_parse_list(
 	}
 
 	root = json_parser_get_root(parser);
-	array = unwrap_array(root);
+	array = gctl_api_find_list(root);
 
 	if (array == NULL) {
 		if (JSON_NODE_HOLDS_OBJECT(root)) {

@@ -82,7 +82,7 @@ cmd_issue_list(
 		{ "author", 'a', 0, G_OPTION_ARG_STRING, &author,
 		  "Filter by author", "USER" },
 		{ "label", 'L', 0, G_OPTION_ARG_STRING, &label,
-		  "Filter by label", "LABEL" },
+		  "Only with all of these labels (comma-separated)", "LABEL" },
 		{ "assignee", 'A', 0, G_OPTION_ARG_STRING, &assignee,
 		  "Filter by assignee", "USER" },
 		{ "pager", 0, 0, G_OPTION_ARG_NONE, &use_pager,
