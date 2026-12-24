@@ -562,6 +562,12 @@ names_other_repo(
  *
  * Returns: the visibility, unknown unless the answer clearly says it
  */
+static const gchar *
+json_text(
+	JsonObject  *obj,
+	const gchar *member
+);
+
 static GctlRepoVisibility
 parse_visibility(
 	const gchar   *response,
@@ -574,12 +580,31 @@ parse_visibility(
 		load_object(parser, response), forge_type);
 }
 
+/*
+ * json_text:
+ * @obj: a JSON object
+ * @member: member name
+ *
+ * Returns: (transfer none) (nullable): its value, if it is a string
+ */
+static const gchar *
+json_text(
+	JsonObject  *obj,
+	const gchar *member
+){
+	JsonNode *node;
+
+	node = json_object_get_member(obj, member);
+	return node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+		json_node_get_value_type(node) == G_TYPE_STRING
+		? json_node_get_string(node) : NULL;
+}
+
 GctlRepoVisibility
 gctl_cmd_visibility_of_repo(
 	JsonObject    *obj,
 	GctlForgeType  forge_type
 ){
-	JsonNode *node;
 	const gchar *text;
 	gboolean is_private;
 	gboolean is_internal;
@@ -595,15 +620,29 @@ gctl_cmd_visibility_of_repo(
 			return GCTL_REPO_VISIBILITY_UNKNOWN;
 		if (json_bool(obj, "internal", &is_internal) && is_internal)
 			return GCTL_REPO_VISIBILITY_INTERNAL;
+		/* of an owner that only users who signed in can see */
+		text = json_object_has_member(obj, "owner") &&
+			JSON_NODE_HOLDS_OBJECT(json_object_get_member(obj,
+				"owner"))
+			? json_text(json_object_get_object_member(obj, "owner"),
+				"visibility") : NULL;
+		if (!is_private && text != NULL &&
+		    g_strcmp0(text, "public") != 0)
+			return GCTL_REPO_VISIBILITY_INTERNAL;
 		return is_private ? GCTL_REPO_VISIBILITY_PRIVATE
 		                  : GCTL_REPO_VISIBILITY_PUBLIC;
 	}
 
-	node = json_object_get_member(obj, "visibility");
-	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
-	    json_node_get_value_type(node) != G_TYPE_STRING)
+	text = json_text(obj, "visibility");
+	if (text == NULL)
 		return GCTL_REPO_VISIBILITY_UNKNOWN;
-	text = json_node_get_string(node);
+	/* a public GitLab project can keep its code to its members */
+	if (g_strcmp0(text, "public") == 0 &&
+	    (g_strcmp0(json_text(obj, "repository_access_level"),
+	               "private") == 0 ||
+	     g_strcmp0(json_text(obj, "repository_access_level"),
+	               "disabled") == 0))
+		return GCTL_REPO_VISIBILITY_INTERNAL;
 
 	if (g_strcmp0(text, "internal") == 0)
 		return GCTL_REPO_VISIBILITY_INTERNAL;

@@ -22,6 +22,8 @@ struct _GctlHttpClient
 	gboolean      dry_run;
 	gboolean      verbose;
 	gint          timeout_seconds;
+	gchar        *given_base;	/* what given_token is for */
+	gchar        *given_token;
 };
 
 G_DEFINE_FINAL_TYPE(GctlHttpClient, gctl_http_client, G_TYPE_OBJECT)
@@ -217,6 +219,15 @@ lookup_token(
 	gboolean takes_env;
 
 	choice->source = "none";
+
+	/* the API address with its path, and then the end or a '/' */
+	if (self->given_token != NULL &&
+	    g_str_has_prefix(url, self->given_base) &&
+	    strchr("/?", url[strlen(self->given_base)]) != NULL) {
+		choice->token = g_strdup(self->given_token);
+		choice->source = "given token";
+		return TRUE;
+	}
 
 	config = self->config;
 	if (config == NULL) {
@@ -1141,6 +1152,8 @@ gctl_http_client_dispose(GObject *object)
 	self = GCTL_HTTP_CLIENT(object);
 	g_clear_object(&self->session);
 	g_clear_object(&self->config);
+	g_clear_pointer(&self->given_base, g_free);
+	g_clear_pointer(&self->given_token, g_free);
 
 	G_OBJECT_CLASS(gctl_http_client_parent_class)->dispose(object);
 }
@@ -1573,6 +1586,27 @@ gctl_http_client_get_timeout(GctlHttpClient *self)
 	g_return_val_if_fail(GCTL_IS_HTTP_CLIENT(self), 0);
 
 	return self->timeout_seconds;
+}
+
+void
+gctl_http_client_set_given_token(
+	GctlHttpClient *self,
+	const gchar    *base,
+	const gchar    *token
+){
+	gsize len;
+
+	g_return_if_fail(GCTL_IS_HTTP_CLIENT(self));
+	g_return_if_fail(token == NULL || base != NULL);
+
+	g_clear_pointer(&self->given_base, g_free);
+	g_clear_pointer(&self->given_token, g_free);
+	if (token == NULL)
+		return;
+	self->given_token = g_strdup(token);
+	self->given_base = g_strdup(base);
+	for (len = strlen(base); len > 0 && base[len - 1] == '/'; len--)
+		self->given_base[len - 1] = '\0';
 }
 
 void

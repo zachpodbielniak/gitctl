@@ -442,7 +442,8 @@ moved_host(
 		: (const gchar *)g_hash_table_lookup(
 			self->default_hosts, forge_type_key(ft));
 	if (named == NULL &&
-	    (api_url == NULL || url_has_host(api_url, env)))
+	    (api_url != NULL ? url_has_host(api_url, env)
+	                     : !default_host_is_guess(self, ft)))
 		return NULL;
 	if (gctl_same_host(env, named) ||
 	    gctl_same_host(env, (const gchar *)g_hash_table_lookup(

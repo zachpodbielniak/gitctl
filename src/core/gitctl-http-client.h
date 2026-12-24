@@ -94,6 +94,23 @@ gctl_http_client_set_timeout(
 gint
 gctl_http_client_get_timeout(GctlHttpClient *self);
 
+/**
+ * gctl_http_client_set_given_token:
+ * @self: a #GctlHttpClient
+ * @base: (nullable): the API address the token is for
+ * @token: (nullable): the token, or %NULL to end this
+ *
+ * Has requests to @base use a token that the user gave for it on the
+ * command line, instead of one of the config or the environment.  A
+ * request to any other address, also after a redirect, does not get it.
+ */
+void
+gctl_http_client_set_given_token(
+	GctlHttpClient *self,
+	const gchar    *base,
+	const gchar    *token
+);
+
 void
 gctl_http_client_set_config(
 	GctlHttpClient *self,

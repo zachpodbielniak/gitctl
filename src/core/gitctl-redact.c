@@ -355,7 +355,9 @@ gctl_name_is_secret(const gchar *name)
 	static const gchar *words[] = {
 		"secret", "token", "password", "passwd", "passphrase",
 		"credential", "private_key", "api_key", "apikey",
-		"authorization"
+		"authorization",
+		/* where a token is often given instead of a password */
+		"auth_username"
 	};
 	g_autofree gchar *lower = NULL;
 	guint i;

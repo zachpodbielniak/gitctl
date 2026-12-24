@@ -640,6 +640,9 @@ main(
 	/* Environment variable defaults (CLI flags override) */
 	if (early_opts.config == NULL) {
 		early_opts.config = g_strdup(g_getenv("GITCTL_CONFIG"));
+		/* empty is unset, as for GITCTL_HOST_* */
+		if (early_opts.config != NULL && early_opts.config[0] == '\0')
+			g_clear_pointer(&early_opts.config, g_free);
 		early_opts.config_from_env = TRUE;
 	}
 	if (early_opts.forge == NULL)

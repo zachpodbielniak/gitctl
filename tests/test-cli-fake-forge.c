@@ -1794,7 +1794,7 @@ static const NamespaceCase repo_migrate_cases[] = {
 	    "--owner=acme", "--private", "--mirror", "--service=gogs",
 	    "--include=issues, prs", "--token=lightsite-src", NULL },
 	  "POST /api/v1/repos/migrate\n",
-	  { "{\"clone_addr\":\"" SRC_URL ".git\",\"repo_name\":\"tools\","
+	  { "{\"clone_addr\":\"" SRC_URL "\",\"repo_name\":\"tools\","
 	    "\"repo_owner\":\"acme\",\"service\":\"gogs\","
 	    "\"auth_token\":\"lightsite-src\",\"private\":true,"
 	    "\"mirror\":true,\"lfs\":false,\"wiki\":false,"
@@ -1811,6 +1811,21 @@ static const NamespaceCase repo_migrate_cases[] = {
 	  "POST /api/v1/repos/migrate\n",
 	  { "\"private\":false,", NULL },
 	  { "note: migrated to acme/thing on git.fake.test\n", NULL }, 0 },
+	{ "ipv6-source", NULL, NULL,
+	  "{\"full_name\":\"acme/x\",\"private\":true}", NULL, NULL,
+	  { "repo", "migrate", "http://[::1]:8/o/x", "--to=forgejo",
+	    "--owner=acme", "--private", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "{\"clone_addr\":\"http://[::1]:8/o/x\",", NULL }, { NULL }, 0 },
+	/* a user name can be a token */
+	{ "user-is-token", NULL, NULL,
+	  "{\"full_name\":\"acme/tools\",\"private\":true}", NULL, NULL,
+	  { "--verbose", "repo", "migrate",
+	    "https://lightsite-tok@git.fake.test/src/tools", "--to=forgejo",
+	    "--owner=acme", "--private", NULL },
+	  "POST /api/v1/repos/migrate\n",
+	  { "\"auth_username\":\"lightsite-tok\"", NULL },
+	  { "\"auth_username\":\"***\"", NULL }, 0 },
 	/* the destination has no ssh key */
 	{ "ssh-source", NULL, NULL,
 	  "{\"full_name\":\"acme/thing\",\"private\":true}", NULL, NULL,
@@ -2149,6 +2164,11 @@ static const CredentialCase shared_token_cases[] = {
 	{ "moved/config-token", WITH_URL("    token: " SHARED "\n"),
 	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
 	  MOVED_TO(SECOND_REMOTE, DRY, "https://second.fake.test/api/v1/version",
+	           "none (forge token withheld") },
+	/* the config names its server only by ssh_host */
+	{ "moved/config-token-ssh-host", "forges:\n  forgejo:\n    ssh_host: git.example.test\n    token: " SHARED "\n",
+	  { "GITCTL_HOST_FORGEJO=second.fake.test", NULL },
+	  MOVED_TO(SECOND_REMOTE, DRY_FORGEJO, "https://second.fake.test/api/v1/version",
 	           "none (forge token withheld") },
 	{ "moved/config-token-and-variable",
 	  WITH_URL("    token: " OWN "\n"), MOVED_ENV,
@@ -8446,6 +8466,7 @@ mass_handle(
 	SoupMessageBody *sent;
 	const gchar *method;
 	const gchar *page_text;
+	const gchar *given;
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *body = NULL;
 	guint status;
@@ -8464,9 +8485,15 @@ mass_handle(
 			: NULL;
 		page = page_text != NULL
 			? (guint)g_ascii_strtoull(page_text, NULL, 10) : 1;
-		g_string_append_printf(fx->requests, "GET %s %u\n", raw_path,
-			page);
+		given = soup_message_headers_get_one(
+			soup_server_message_get_request_headers(msg),
+			"Authorization");
+		g_string_append_printf(fx->requests, "GET %s %u%s\n", raw_path,
+			page, given != NULL && strstr(given, OPTION_TOKEN) != NULL
+				? " " OPTION_TOKEN : "");
 		body = g_strdup("[]");
+		if (g_str_has_suffix(raw_path, "/groups/nogroup/projects"))
+			status = SOUP_STATUS_NOT_FOUND;
 		for (i = 0; i < 4 && c->pages[i] != NULL; i++) {
 			/* "*" is a server that knows no pages */
 			if (i + 1 == page || g_strcmp0(c->pages[1], "*") == 0) {
@@ -8476,6 +8503,11 @@ mass_handle(
 			}
 		}
 	} else if (g_str_has_suffix(raw_path, "/repos/migrate")) {
+		given = soup_message_headers_get_one(
+			soup_server_message_get_request_headers(msg),
+			"Authorization");
+		g_assert_true(given == NULL ||
+			strstr(given, OPTION_TOKEN) == NULL);
 		g_autoptr(JsonParser) parser = NULL;
 		JsonObject *obj;
 		const gchar *name;
@@ -8620,6 +8652,53 @@ static const MassCase mass_cases[] = {
 	  USER_LIST("1") USER_LIST("2"),
 	  { "note: no repositories of acme found", NULL }, NULL, 0, "acme",
 	  TRUE },
+	/* an account of GitLab is not a group (404), or is known to be ours */
+	{ "gitlab-user", { "[{\"path\":\"tool\",\"namespace\":"
+	  "{\"full_path\":\"nogroup\"},\"visibility\":\"public\"}]", NULL },
+	  MASS("https://lab.fake.test/nogroup", "--owner=new", NULL),
+	  "GET /gl/groups/nogroup/projects 1\n"
+	  "GET /gl/users/nogroup/projects 1\nGET /gl/users/nogroup/projects 2\n"
+	  "migrate https://lab.fake.test/nogroup/tool.git new/tool public\n",
+	  { NULL }, NULL, 0, NULL, FALSE },
+	/* not everybody can read these */
+	{ "limited", { "[{\"name\":\"one\",\"private\":false,\"internal\":false,"
+	  "\"owner\":{\"login\":\"acme\",\"visibility\":\"limited\"}}]", NULL },
+	  MASS(MASS_ACME, "--owner=new", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "private"), { NULL },
+	  NULL, 0, NULL, FALSE },
+	{ "gitlab-members", { "[{\"path\":\"tool\",\"namespace\":"
+	  "{\"full_path\":\"acme\"},\"visibility\":\"public\","
+	  "\"repository_access_level\":\"private\"}]", NULL },
+	  MASS("https://lab.fake.test/acme", "--owner=new", NULL),
+	  "GET /gl/users/acme/projects 1\nGET /gl/users/acme/projects 2\n"
+	  "migrate https://lab.fake.test/acme/tool.git new/tool private\n",
+	  { NULL }, NULL, 0, "acme", FALSE },
+	/* a public source gets no token of the config, but one that is given */
+	{ "include-public", { "[" MASS_REPO("acme", "one", "false") "]",
+	  NULL }, MASS(MASS_ACME, "--owner=new", "--include=all", NULL),
+	  USER_LIST("1") USER_LIST("2") COPY("one", "public"), { NULL },
+	  "auth_token", 0, NULL, TRUE },
+	{ "include-given-token", { "[" MASS_REPO("acme", "one", "false") "]",
+	  NULL }, MASS(MASS_ACME, "--owner=new", "--include=all",
+	  "--token=" OPTION_TOKEN, NULL),
+	  "GET /fj/users/acme/repos 1 " OPTION_TOKEN "\n"
+	  "GET /fj/users/acme/repos 2 " OPTION_TOKEN "\n"
+	  COPY("one", "private"), { NULL }, NULL, 0, NULL, FALSE },
+	{ "gitlab-own", { "[]", NULL },
+	  MASS("https://lab.fake.test/acme", "--owner=new", NULL),
+	  "GET /gl/users/acme/projects 1\n",
+	  { "note: no repositories of acme found", NULL }, NULL, 0, "acme",
+	  FALSE },
+	/* --token is for the list too, and not for the destination */
+	{ "given-token", { "[" MASS_REPO("acme", "one", "true") "]", NULL },
+	  MASS(MASS_ACME, "--owner=new", "--token=" OPTION_TOKEN, NULL),
+	  "GET /fj/user/repos 1 " OPTION_TOKEN "\n"
+	  "GET /fj/user/repos 2 " OPTION_TOKEN "\n" COPY("one", "private"),
+	  { NULL }, NULL, 0, "acme", FALSE },
+	{ "other-port", { NULL }, MASS("https://git.fake.test:8443/acme",
+	  "--owner=new", NULL), "", { "cannot list the repositories on "
+	  "git.fake.test: the URL has port 8443", NULL }, NULL, 1, NULL,
+	  FALSE },
 	{ "gitlab-group", { "[{\"path\":\"tool\",\"name\":\"A Tool\","
 	  "\"namespace\":{\"full_path\":\"a/b\"},"
 	  "\"visibility\":\"internal\"}]", NULL },
