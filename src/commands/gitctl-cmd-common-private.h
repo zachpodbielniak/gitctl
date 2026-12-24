@@ -107,6 +107,58 @@ gctl_cmd_find_verb(
 	return NULL;
 }
 
+/*
+ * GctlCommand:
+ * @name: the noun
+ * @description: a short description for the usage output
+ * @handler: runs the noun
+ *
+ * An entry of the program's table of nouns, which ends with a %NULL name.
+ */
+typedef struct
+{
+	const gchar *name;
+	const gchar *description;
+	gint       (*handler)(GctlApp *app, gint argc, gchar **argv);
+} GctlCommand;
+
+/*
+ * gctl_cmd_completion_set_program:
+ * @commands: the table of nouns
+ * @early: (array zero-terminated=1): the options read before the noun
+ * @globals: (array zero-terminated=1): the ones a verb also takes
+ *
+ * Tells "gitctl completion" what there is.  The arrays must last.
+ */
+void
+gctl_cmd_completion_set_program(
+	const GctlCommand  *commands,
+	const GOptionEntry *early,
+	const GOptionEntry *globals
+);
+
+/*
+ * gctl_cmd_completion_take_verbs:
+ * gctl_cmd_completion_take_options:
+ *
+ * "gitctl completion" calls each noun for its help and takes the tables
+ * here, so what it offers is what the noun and its verbs read.  A command
+ * must not do anything before it has parsed its options.
+ *
+ * Returns: %TRUE if the table was taken, and the command must return
+ *     without a word; %FALSE in a normal run
+ */
+gboolean
+gctl_cmd_completion_take_verbs(
+	const GctlVerbEntry *table,
+	gsize                n_entries
+);
+
+gboolean
+gctl_cmd_completion_take_options(
+	const GOptionEntry *entries
+);
+
 /**
  * gctl_cmd_print_verb_table:
  * @noun: the command noun (e.g. "pr", "issue")
@@ -122,6 +174,9 @@ gctl_cmd_print_verb_table(
 	gsize                n_entries
 ){
 	gsize i;
+
+	if (gctl_cmd_completion_take_verbs(table, n_entries))
+		return;
 
 	g_printerr("Usage: gitctl %s <verb> [options]\n\n", noun);
 	g_printerr("Available verbs:\n");
@@ -266,6 +321,9 @@ gctl_cmd_parse_verb_options(
 	g_autoptr(GError) error = NULL;
 
 	GOptionGroup *globals;
+
+	if (gctl_cmd_completion_take_options(entries))
+		return FALSE;
 
 	context = g_option_context_new(parameter_string);
 	if (entries != NULL)

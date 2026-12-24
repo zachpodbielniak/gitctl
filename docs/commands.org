@@ -45,7 +45,8 @@ A file that is the same as the one before it is read once, so =GITCTL_CONFIG= ma
 
 A later file changes only what it says:
 
-- *Scalars* (=output=, =remote=, =default_branch=, =default_forge=) and *aliases*: the later value of the same key counts. An alias of a file given after the verb comes too late, because the command is already known.
+- *Scalars* (=output=, =remote=, =default_branch=, =default_forge=) and *aliases*: the later value of the same key counts. An alias of a file given after the verb comes too late, because the command is already known. A value that is not valid, such as =output: xml=, gives a warning, and the earlier one stays.
+- An option or a =GITCTL_*= variable counts more than any of the files, wherever =--config= stands: =gitctl -r fork pr list --config other.yaml= uses =fork=, also if =other.yaml= has a =remote=.
 - *A forge that the later file does not name* stays as it was.
 - *A forge whose section in the later file names a server*, which is any of the keys =hosts=, =default_host=, =api_url= and =ssh_host=: *everything the earlier files said about that forge is dropped*, and the section starts from the built-in defaults. That is its =token=, =token_file=, =api_url=, =ssh_host=, =default_host= and all =hosts= entries with their own tokens. So no token goes to a server that it was not given for, also if the server is the same one: repeat the =token= or =token_file= in the later file, together with the rest of the section.
 - Such a section must have a usable value itself, if an earlier file said anything about the server of that forge: a =hosts= list with at least one hostname, a =default_host= or an =api_url=. =ssh_host= is not enough, because it is only a second name of the default host, and neither is a key without a value. Otherwise the forge would be back at its built-in server, such as codeberg.org, and a token from the environment would go there. gitctl refuses the file; add the server, or remove the key. In a file without an earlier one for that forge, =ssh_host= alone is fine.
@@ -702,19 +703,59 @@ gitctl -o json api GET /user                           # Get authenticated user
 #+end_src
 
 * config -- Configuration
-The =config= command operates on the local gitctl configuration file (=~/.config/gitctl/config.yaml=).
+The =config= command shows and changes the four settings below. =set= writes to the last configuration file that was read, see [[*Configuration Files][Configuration Files]]; without =--config= and =GITCTL_CONFIG= that is =~/.config/gitctl/config.yaml=, which is made if it is not there.
 
 ** Verbs
-| Verb                | Description                      |
-|---------------------+----------------------------------|
-| =list=              | Show all configuration values    |
-| =get <key>=         | Get a single configuration value |
-| =set <key> <value>= | Set a configuration value        |
+| Verb                | Description                           |
+|---------------------+---------------------------------------|
+| =list=              | Show the settings of the table below  |
+| =get <key>=         | Show one of them                      |
+| =set <key> <value>= | Write one of them to the file         |
+
+** Keys
+Each setting has two names, and =get= and =set= take both. =config list= prints the first; the second is the key in the file.
+
+| Key              | In the file      | Value                                          | Default  |
+|------------------+------------------+------------------------------------------------+----------|
+| =output.format=  | =output=         | =table=, =json=, =yaml=, =csv=                 | =table=  |
+| =default.remote= | =remote=         | Name of the git remote                         | =origin= |
+| =default.branch= | =default_branch= | Default branch of a repository that is created | not set  |
+| =default.forge=  | =default_forge=  | =github=, =gitlab=, =forgejo=, =gitea=         | =github= |
+
+=list= and =get= show the value after all files; for =default.remote= also after =--remote= and =GITCTL_REMOTE=. Hosts, tokens and aliases are not shown and are changed in the file.
+
+** What set does to the file
+- Only the value of the top-level key changes. Comments, also one behind the value, and the order stay, and so does a key of the same name elsewhere, such as an alias called =remote=. A key that is not there is added at the end.
+- A value that YAML could read as something else is written in quotes.
+- The new text is parsed before it is written. If anything but the setting would change, or the value would not read back, the command stops with exit status 1 and the file is left as it is.
+- An empty value is an error: remove the line from the file to go back to the default.
+- A symbolic link is followed and stays a link, as with GNU Stow; the file behind it is replaced in one step and keeps its mode.
+- With =--dry-run= it says what it would set and writes nothing.
 
 ** Examples
 #+begin_src bash
-gitctl config list                          # Show all config
+gitctl config list                          # Show the settings
 gitctl config get output                    # Get default output format
 gitctl config set output json               # Set default output to JSON
 gitctl config set default_forge gitlab      # Set default forge to GitLab
+gitctl config set default.remote upstream   # The same with the other kind of name
 #+end_src
+
+* Aliases
+An alias is a short name for the start of a command line. It stands in the place of the noun, and what follows it is added at the end:
+
+#+begin_src yaml
+aliases:
+  prl: "pr list"
+  mine: "-o json pr list --author me"
+  thanks: "issue comment --body 'Thank you, fixed.'"
+#+end_src
+
+=gitctl prl --state closed= is then =gitctl pr list --state closed=.
+
+- The text is split into words like a shell command: quotes and backslashes keep a space in a word, and several spaces between words are one. Nothing is expanded: =$HOME= and =*= stay as they are, and =#= does not start a comment. For an apostrophe in the text, put the word in double quotes. A quote that is not closed is an error that names the alias.
+- Global options may come before the noun. Where an option is given twice, the last one counts, so =gitctl mine -o csv= prints CSV.
+- An alias cannot use another alias.
+
+* completion -- Shell Completion
+=gitctl completion bash= prints a completion script; put =eval "$(gitctl completion bash)"= in =~/.bashrc=. It offers for each noun and verb the options that its =--help= has, the values of options such as =--state= and =--output= (also as =--state=VALUE=), and your aliases. The aliases are those of the time when the script was made, so start a new shell after a change. An alias whose name has other characters than letters, digits and =_-.+@= is left out.
