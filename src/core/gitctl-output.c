@@ -24,6 +24,9 @@
 #define SHELL_CANNOT_EXECUTE (126)
 #define SHELL_NOT_FOUND      (127)
 
+/* The shell adds the signal that ended a command to this */
+#define SHELL_SIGNAL_BASE    (128)
+
 /* The output kept for the pager, or NULL without one */
 static GString *paged_output = NULL;
 
@@ -31,6 +34,9 @@ static GString *paged_output = NULL;
 static gint write_errno = 0;
 
 static gboolean finished = FALSE;
+
+/* Whether the output is JSON, YAML or CSV now */
+static gboolean output_is_data = FALSE;
 
 /* ── Writing ──────────────────────────────────────────────────────── */
 
@@ -56,6 +62,18 @@ gctl_output_write(
 	errno = 0;
 	if (fwrite(data, 1, length, stdout) != length || fflush(stdout) != 0)
 		write_errno = errno != 0 ? errno : EIO;
+}
+
+void
+gctl_output_set_data(gboolean data)
+{
+	output_is_data = data;
+}
+
+gboolean
+gctl_output_is_data(void)
+{
+	return output_is_data;
 }
 
 /*
@@ -166,6 +184,19 @@ feed_pager(
 }
 
 /*
+ * user_left_pager:
+ * @signum: the signal that ended the pager
+ *
+ * Returns: %TRUE for the signals of a user who has seen enough: a closed
+ *     pipe in the pager's command, or a Ctrl-C
+ */
+static gboolean
+user_left_pager(gint signum)
+{
+	return signum == SIGPIPE || signum == SIGINT;
+}
+
+/*
  * run_pager:
  * @text: the output
  *
@@ -188,7 +219,8 @@ run_pager(const GString *text)
 	void (*quit)(int);
 
 	pager = g_getenv("PAGER");
-	if (pager == NULL || *pager == '\0')
+	/* the shell runs nothing for blanks, and the output would be lost */
+	if (pager == NULL || pager[strspn(pager, " \t\r\n")] == '\0')
 		pager = "less -FRSX";
 
 	argv[0] = (gchar *)"/bin/sh";
@@ -223,7 +255,13 @@ run_pager(const GString *text)
 		g_printerr("warning: cannot start the pager '%s'\n", pager);
 		return FALSE;
 	}
-	if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0)
+	if (waited > 0 && WIFSIGNALED(status) &&
+	    !user_left_pager(WTERMSIG(status)))
+		g_printerr("warning: the pager '%s' was ended by signal %d, "
+		           "so the output may not have been shown\n", pager,
+		           WTERMSIG(status));
+	if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0 &&
+	    !user_left_pager(WEXITSTATUS(status) - SHELL_SIGNAL_BASE))
 		g_printerr("warning: the pager '%s' failed with status %d, so "
 		           "the output may not have been shown\n", pager,
 		           WEXITSTATUS(status));

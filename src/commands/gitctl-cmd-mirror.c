@@ -103,6 +103,7 @@ cmd_mirror_list(
  * @repo: (nullable): its repository name
  * @visibility: what the repository has to be
  * @is_explicit: whether --private was given
+ * @source: the repository to mirror from
  *
  * Creates the destination of a mirror and sees to its visibility.
  *
@@ -121,7 +122,8 @@ prepare_destination(
 	const gchar        *owner,
 	const gchar        *repo,
 	GctlDestVisibility  visibility,
-	gboolean            is_explicit
+	gboolean            is_explicit,
+	GctlForgeContext   *source
 ){
 	GctlForgeType forge_type;
 	GctlForge *forge;
@@ -181,7 +183,8 @@ prepare_destination(
 	}
 
 	return gctl_cmd_prepare_mirror_destination(
-		app, forge, url, host, owner, repo, visibility);
+		app, forge, url, host, owner, repo, visibility,
+		source, FALSE);
 }
 
 /**
@@ -362,7 +365,7 @@ cmd_mirror_add(
 			ret = 1;
 			goto out;
 		}
-		if (!gctl_cmd_parse_mirror_url(mirror_urls[url_idx],
+		if (!gctl_cmd_parse_forge_url(app, mirror_urls[url_idx],
 		                               &host, &owner, &repo))
 			continue;
 
@@ -431,6 +434,7 @@ cmd_mirror_add(
 	 * A destination that is refused does not stop the ones after it.
 	 */
 	ret = 0;
+	gctl_cmd_collect_change_answers();
 	for (url_idx = 0; mirror_urls[url_idx] != NULL; url_idx++)
 	{
 		const gchar *cur_url;
@@ -451,7 +455,7 @@ cmd_mirror_add(
 		 * Auto-detect username and token from the destination URL.
 		 * Explicit --token/--username override the auto-detected values.
 		 */
-		if (gctl_cmd_parse_mirror_url(cur_url, &dest_host,
+		if (gctl_cmd_parse_forge_url(app, cur_url, &dest_host,
 		                              &dest_owner, &dest_repo))
 		{
 			auto_username = g_strdup(dest_owner);
@@ -473,7 +477,8 @@ cmd_mirror_add(
 		/* the default; --no-create-repo skips it */
 		if (!skip_create_repo &&
 		    !prepare_destination(app, cur_url, dest_host, dest_owner,
-		                         dest_repo, visibility, opt_private))
+		                         dest_repo, visibility, opt_private,
+		                         context))
 		{
 			ret = 1;
 			continue;
@@ -505,6 +510,7 @@ cmd_mirror_add(
 	}
 
 out:
+	gctl_cmd_print_collected_answers(app, GCTL_RESOURCE_KIND_MIRROR);
 	g_strfreev(mirror_urls);
 	g_strfreev(opt_branches);
 	g_free(direction);

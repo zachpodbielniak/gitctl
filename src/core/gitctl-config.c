@@ -666,6 +666,8 @@ own_credential_member(
  * @ssh_host: (nullable): likewise
  * @hosts: (nullable): the list, %NULL if `hosts` is not one
  * @hosts_not_list: %TRUE if `hosts` has a value that is not a list
+ * @first_unusable: %TRUE if an entry before the first host has a URL as its
+ *   name
  * @n_hosts: how many entries of @hosts have a hostname
  * @present: (nullable): the names of the keys that are there, with or
  *     without a value, for a message
@@ -679,6 +681,7 @@ typedef struct {
 	const gchar  *ssh_host;
 	YamlSequence *hosts;
 	gboolean      hosts_not_list;
+	gboolean      first_unusable;
 	guint         n_hosts;
 	gchar        *present;
 } ServerKeys;
@@ -704,6 +707,21 @@ hosts_entry_name(
 		return yaml_mapping_get_string_member(host_map, "host");
 
 	return yaml_sequence_get_string_element(hosts, index);
+}
+
+/*
+ * is_hostname:
+ * @name: (nullable): the hostname of a `hosts` entry as written
+ *
+ * A URL or a path there never matches a remote, and the address made of
+ * it names another server: https://https://HOST/ is on a host "https".
+ *
+ * Returns: %TRUE if @name can be a hostname, with or without a port
+ */
+static gboolean
+is_hostname(const gchar *name)
+{
+	return !text_is_blank(name) && strchr(name, '/') == NULL;
 }
 
 /*
@@ -761,8 +779,13 @@ read_server_keys(
 		return;
 	}
 	for (i = 0; i < yaml_sequence_get_length(keys->hosts); i++) {
-		if (!text_is_blank(hosts_entry_name(keys->hosts, i)))
+		const gchar *name;
+
+		name = hosts_entry_name(keys->hosts, i);
+		if (is_hostname(name))
 			keys->n_hosts++;
+		else if (keys->n_hosts == 0 && !text_is_blank(name))
+			keys->first_unusable = TRUE;
 	}
 }
 
@@ -795,6 +818,9 @@ hosts_list_is_empty(const ServerKeys *keys)
  * - `hosts` is not a list, and no `default_host` says which server is
  *   meant.  `api_url` does not help: the forge's token belongs to the
  *   default host, which would be the built-in one.
+ * - The first entry of `hosts` is a URL, and there is no `default_host`.
+ *    The first host is the default one, which gets the
+ *   forge's token.  With that entry skipped it would be another server.
  * - An earlier file said something about the server.  This section
  *   replaces that, and has no usable value itself.  `ssh_host` is only
  *   a second name of the default host.
@@ -835,6 +861,18 @@ check_server_keys(
 		            "'forges.%s.hosts' is not a list, so it is not known "
 		            "which server is meant; write it as 'hosts: [NAME]': "
 		            "%s", shown_name, shown_path);
+		return FALSE;
+	}
+
+	if (keys.first_unusable && keys.default_host == NULL) {
+		shown_name = gctl_arg_for_message(name);
+		shown_path = gctl_arg_for_message(path);
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE,
+		            "the first entry of 'forges.%s.hosts' is not a "
+		            "hostname, so it is not known which server gets the "
+		            "token of the forge; write it as HOST or "
+		            "{ host: HOST, api_url: URL }, or add "
+		            "'default_host': %s", shown_name, shown_path);
 		return FALSE;
 	}
 
@@ -1432,7 +1470,15 @@ apply_forges_override(
 					          forge_name, j);
 			}
 
-			if (!text_is_blank(host)) {
+			if (!text_is_blank(host) && !is_hostname(host)) {
+				g_autofree gchar *shown = NULL;
+
+				shown = gctl_arg_for_message(host);
+				g_warning("gitctl: '%s' in forges.%s.hosts is not "
+				          "a hostname, skipping; write only HOST or "
+				          "HOST:PORT, and an address as api_url",
+				          shown, forge_name);
+			} else if (!text_is_blank(host)) {
 				g_autofree gchar *trimmed = g_strstrip(g_strdup(host));
 				HostEntry *entry;
 
@@ -1842,6 +1888,22 @@ gctl_config_get_forge_for_host(
 			return ft;
 	}
 
+	/*
+	 * So does a default host that is not repeated under `hosts`: the
+	 * config's, and then the one GITCTL_HOST_* names.  Which token goes
+	 * there is for token_host() to say.
+	 */
+	for (i = 0; i < G_N_ELEMENTS(forge_types); i++) {
+		ft = forge_types[i];
+		if (gctl_same_host(hostname, (const gchar *)g_hash_table_lookup(
+		        self->default_hosts, forge_type_key(ft))))
+			return ft;
+	}
+	for (i = 0; i < G_N_ELEMENTS(forge_types); i++) {
+		if (gctl_same_host(hostname, host_from_env(forge_types[i])))
+			return forge_types[i];
+	}
+
 	return GCTL_FORGE_TYPE_UNKNOWN;
 }
 
@@ -2052,6 +2114,75 @@ gctl_config_get_api_url_for_host(
 		return forge_api_url;
 
 	return NULL;
+}
+
+gchar *
+gctl_config_dup_web_prefix(
+	GctlConfig    *self,
+	GctlForgeType  forge_type,
+	const gchar   *host
+){
+	static const gchar * const ends[] = { "/api/v4", "/api/v1", "/api/v3" };
+	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *with_port = NULL;
+	const gchar *api_url;
+	const gchar *start;
+	gsize len;
+	guint i;
+
+	g_return_val_if_fail(GCTL_IS_CONFIG(self), NULL);
+
+	api_url = gctl_config_get_api_url_for_host(self, forge_type, host);
+	uri = api_url != NULL ? g_uri_parse(api_url, G_URI_FLAGS_NONE, NULL)
+	                      : NULL;
+	if (uri == NULL || g_uri_get_host(uri) == NULL)
+		return NULL;
+	with_port = g_strdup_printf("%s:%d", g_uri_get_host(uri),
+	                            g_uri_get_port(uri));
+	if (!gctl_same_host(host, g_uri_get_host(uri)) &&
+	    !gctl_same_host(host, with_port))
+		return NULL;
+
+	path = g_strdup(g_uri_get_path(uri));
+	for (len = strlen(path); len > 0 && path[len - 1] == '/'; len--)
+		path[len - 1] = '\0';
+	for (i = 0; i < G_N_ELEMENTS(ends); i++) {
+		if (!g_str_has_suffix(path, ends[i]))
+			continue;
+		path[strlen(path) - strlen(ends[i])] = '\0';
+		start = path + strspn(path, "/");
+		return *start != '\0' ? g_strdup(start) : NULL;
+	}
+	return NULL;
+}
+
+void
+gctl_config_name_host_with_port(
+	GctlConfig     *self,
+	GctlForgeType   forge_type,
+	const gchar    *url,
+	gchar         **host
+){
+	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *named = NULL;
+
+	g_return_if_fail(GCTL_IS_CONFIG(self));
+
+	/* GUri has the scheme in lower case */
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (uri == NULL || g_uri_get_port(uri) <= 0 ||
+	    (strcmp(g_uri_get_scheme(uri), "https") != 0 &&
+	     strcmp(g_uri_get_scheme(uri), "http") != 0))
+		return;
+
+	named = g_strdup_printf("%s:%d", *host, g_uri_get_port(uri));
+	if (gctl_config_get_forge_for_host(self, named) ==
+	        GCTL_FORGE_TYPE_UNKNOWN &&
+	    !gctl_config_has_host(self, forge_type, named))
+		return;
+	g_free(*host);
+	*host = (gchar *)g_steal_pointer(&named);
 }
 
 /*

@@ -12,7 +12,7 @@
 # ── Project info ──────────────────────────────────────────────────────
 PROJECT_NAME := gitctl
 VERSION_MAJOR := 0
-VERSION_MINOR := 5
+VERSION_MINOR := 6
 VERSION_MICRO := 0
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 API_VERSION := 1.0

@@ -24,7 +24,12 @@ struct _GctlHttpClient
 	gint          timeout_seconds;
 	gchar        *given_base;	/* what given_token is for */
 	gchar        *given_token;
+	GCancellable *stop;		/* (unowned): of the request under way */
+	guint         n_proxy_refusals;	/* 407 answers to that request */
 };
+
+/* the 407 answers to a request after which the password is not sent again */
+#define GCTL_HTTP_PROXY_TRIES (1)
 
 G_DEFINE_FINAL_TYPE(GctlHttpClient, gctl_http_client, G_TYPE_OBJECT)
 
@@ -853,6 +858,7 @@ on_restarted(
  * @uri: the address
  * @method: the HTTP method
  * @body: (nullable): the JSON body
+ * @accept: (nullable): the media type to ask for, or %NULL for JSON
  * @stop: what the message will be sent with; cancelled when libsoup is
  *     about to repeat a write that may have been handled
  *
@@ -865,6 +871,7 @@ new_message(
 	GUri         *uri,
 	const gchar  *method,
 	const gchar  *body,
+	const gchar  *accept,
 	GCancellable *stop
 ){
 	g_autoptr(SoupMessage) msg = NULL;
@@ -878,7 +885,7 @@ new_message(
 	soup_message_headers_replace(
 		soup_message_get_request_headers(msg),
 		"Accept",
-		"application/json");
+		accept != NULL ? accept : "application/json");
 
 	resend = g_new0(Resend, 1);
 	if (body != NULL && body[0] != '\0') {
@@ -898,6 +905,32 @@ new_message(
 }
 
 /*
+ * links_have:
+ * @links: a Link header
+ * @rel: a relation
+ *
+ * Returns: whether @links has an address with that relation
+ */
+static gboolean
+links_have(
+	const gchar *links,
+	const gchar *rel
+){
+	g_autofree gchar *quoted = NULL;
+	g_autofree gchar *plain = NULL;
+	const gchar *found;
+
+	quoted = g_strdup_printf("rel=\"%s\"", rel);
+	if (strstr(links, quoted) != NULL)
+		return TRUE;
+	plain = g_strdup_printf("rel=%s", rel);
+	found = strstr(links, plain);
+	return found != NULL &&
+		!g_ascii_isalnum(found[strlen(plain)]) &&
+		found[strlen(plain)] != '-';
+}
+
+/*
  * read_page_headers:
  * @msg: a message with its answer
  * @page: (out): what it says about other pages
@@ -914,10 +947,11 @@ read_page_headers(
 	headers = soup_message_get_response_headers(msg);
 	links = soup_message_headers_get_list(headers, "Link");
 	page->status = soup_message_get_status(msg);
-	page->has_links = links != NULL;
-	page->has_next = links != NULL &&
-		(strstr(links, "rel=\"next\"") != NULL ||
-		 strstr(links, "rel=next") != NULL);
+	page->has_next = links != NULL && links_have(links, "next");
+	/* a proxy can add links that say nothing about pages */
+	page->has_links = page->has_next || (links != NULL &&
+		(links_have(links, "prev") || links_have(links, "previous") ||
+		 links_have(links, "first") || links_have(links, "last")));
 
 	/* the second one is GitLab's */
 	total = soup_message_headers_get_one(headers, "X-Total-Count");
@@ -925,6 +959,17 @@ read_page_headers(
 		total = soup_message_headers_get_one(headers, "X-Total");
 	page->total = total != NULL && g_ascii_isdigit(total[0])
 		? g_ascii_strtoll(total, NULL, 10) : -1;
+}
+
+/* "wrote-headers": the server has at least a part of the request. */
+static void
+on_wrote_headers(
+	SoupMessage *msg,
+	gpointer     user_data
+){
+	gboolean *is_sent = user_data;
+
+	*is_sent = TRUE;
 }
 
 /*
@@ -1006,9 +1051,11 @@ send_following(
 		g_autofree gchar *origin = NULL;
 		GctlHttpHop hop;
 		gboolean belongs;
+		gboolean is_sent;
 
 		stop = g_cancellable_new();
-		msg = new_message(current, method, body, stop);
+		msg = new_message(current, method, body,
+			gctl_http_request_get_accept(request), stop);
 		if (msg == NULL) {
 			g_autofree gchar *refused = NULL;
 
@@ -1023,8 +1070,23 @@ send_following(
 			soup_message_add_flags(
 				msg, SOUP_MESSAGE_DO_NOT_USE_AUTH_CACHE);
 
+		is_sent = FALSE;
+		g_signal_connect(msg, "wrote-headers",
+			G_CALLBACK(on_wrote_headers), &is_sent);
+		self->n_proxy_refusals = 0;
+		self->stop = stop;
 		response = soup_session_send_and_read(
 			self->session, msg, stop, &send_error);
+		self->stop = NULL;
+		if (response == NULL &&
+		    self->n_proxy_refusals > GCTL_HTTP_PROXY_TRIES) {
+			g_set_error_literal(error, GCTL_ERROR, GCTL_ERROR_HTTP,
+				"the proxy refuses the user name or the password "
+				"in its address: check http_proxy and "
+				"https_proxy, or the proxy settings of the "
+				"desktop");
+			return NULL;
+		}
 		if (response == NULL && g_cancellable_is_cancelled(stop)) {
 			g_autofree gchar *closed = NULL;
 
@@ -1042,6 +1104,11 @@ send_following(
 				? send_error->message : "unknown error", TRUE);
 			g_set_error(error, GCTL_ERROR, GCTL_ERROR_HTTP,
 				"HTTP request failed: %s", shown);
+			/* a user would repeat a merge that was done */
+			if (is_sent && !method_is_safe(method))
+				g_prefix_error(error, "the server may have "
+					"handled the %s request, so look before "
+					"you repeat it: ", method);
 			return NULL;
 		}
 
@@ -1232,10 +1299,12 @@ gctl_http_client_class_init(GctlHttpClientClass *klass)
  * QueuedUri:
  * @uri: the address a message was queued with
  * @from_proxy: whether its last answer was a 407
+ * @client: (unowned): the client, which owns the session
  */
 typedef struct {
-	GUri     *uri;
-	gboolean  from_proxy;
+	GUri           *uri;
+	gboolean        from_proxy;
+	GctlHttpClient *client;
 } QueuedUri;
 
 static void
@@ -1257,6 +1326,8 @@ on_queued_got_headers(
 
 	queued->from_proxy = soup_message_get_status(msg) ==
 		SOUP_STATUS_PROXY_AUTHENTICATION_REQUIRED;
+	if (queued->from_proxy)
+		queued->client->n_proxy_refusals++;
 }
 
 /*
@@ -1268,6 +1339,9 @@ on_queued_got_headers(
  * then writes the proxy's address into the message, as it does with the
  * server's for a 401.  The request would go to the proxy itself, which
  * can answer 200 to a write that the forge never saw (VENTURE #965).
+ *
+ * It also sends a password that was refused 20 times, which can lock the
+ * account.  The first 407 is the question and the second the refusal.
  */
 static void
 on_queued_restarted(
@@ -1278,6 +1352,9 @@ on_queued_restarted(
 
 	if (queued->from_proxy)
 		soup_message_set_uri(msg, queued->uri);
+	if (queued->from_proxy && queued->client->stop != NULL &&
+	    queued->client->n_proxy_refusals > GCTL_HTTP_PROXY_TRIES)
+		g_cancellable_cancel(queued->client->stop);
 	queued->from_proxy = FALSE;
 }
 
@@ -1285,7 +1362,7 @@ on_queued_restarted(
  * on_request_queued:
  * @session: the session
  * @msg: a message it got
- * @user_data: unused
+ * @user_data: the #GctlHttpClient
  *
  * Watches every message, since the CONNECT for an https address is one
  * that libsoup makes itself.
@@ -1300,6 +1377,7 @@ on_request_queued(
 
 	queued = g_new0(QueuedUri, 1);
 	queued->uri = g_uri_ref(soup_message_get_uri(msg));
+	queued->client = user_data;
 	/* the message owns it, and with it both handlers end */
 	g_object_set_data_full(G_OBJECT(msg), "gitctl-queued-uri",
 		queued, queued_uri_free);
@@ -1314,7 +1392,7 @@ gctl_http_client_init(GctlHttpClient *self)
 {
 	self->session = soup_session_new();
 	g_signal_connect(self->session, "request-queued",
-		G_CALLBACK(on_request_queued), NULL);
+		G_CALLBACK(on_request_queued), self);
 	self->config = NULL;
 	self->dry_run = FALSE;
 	self->verbose = FALSE;

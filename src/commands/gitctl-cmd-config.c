@@ -149,20 +149,63 @@ config_format_name(GctlOutputFormat fmt)
 }
 
 /*
- * print_setting:
+ * quote_value:
+ * @value: a string in UTF-8
+ *
+ * A plain word stays as it is.  Anything that YAML could read as
+ * something else, such as "a: b", "x # y" or "yes", gets double quotes.
+ *
+ * Returns: (transfer full): @value as a YAML scalar on one line
+ */
+static gchar *
+quote_value(const gchar *value)
+{
+	static const gchar * const words[] = {
+		"true", "false", "yes", "no", "on", "off", "null", "y", "n",
+		NULL
+	};
+	g_autofree gchar *lower = NULL;
+	GString *out;
+	const gchar *p;
+
+	lower = g_ascii_strdown(value, -1);
+	p = value;
+	while (*p != '\0' &&
+	       (g_ascii_isalnum(*p) || strchr("_-./", *p) != NULL))
+		p++;
+	if (*p == '\0' && g_ascii_isalpha(value[0]) &&
+	    !g_strv_contains(words, lower))
+		return g_strdup(value);
+
+	out = g_string_new("\"");
+	for (p = value; *p != '\0'; p = g_utf8_next_char(p)) {
+		gunichar c;
+
+		c = g_utf8_get_char(p);
+		if (c == '"' || c == '\\')
+			g_string_append_printf(out, "\\%c", (gchar)c);
+		else if (g_unichar_isgraph(c) || c == ' ')
+			g_string_append_unichar(out, c);
+		else
+			g_string_append_printf(out, "\\U%08X", (guint)c);
+	}
+	g_string_append_c(out, '"');
+	return g_string_free(out, FALSE);
+}
+
+/*
+ * setting_value:
  * @config: the #GctlConfig instance
  * @setting: which one
- * @name: the name to print it under
  *
- * Prints "NAME = VALUE" to stdout.
+ * Returns: (transfer full) (nullable): the value to show, or %NULL if it
+ *     is not set
  */
-static void
-print_setting(
+static gchar *
+setting_value(
 	GctlConfig    *config,
-	const Setting *setting,
-	const gchar   *name
+	const Setting *setting
 ){
-	g_autofree gchar *shown = NULL;
 	const gchar *value = NULL;
 
 	switch (setting->id) {
@@ -183,8 +226,102 @@ print_setting(
 	}
 
 	/* a remote's name, but git takes a URL as well */
-	shown = gctl_arg_for_message(value);
-	g_print("%s = %s\n", name, shown != NULL ? shown : "(unset)");
+	return gctl_arg_for_message(value);
+}
+
+/* whether -o is on the command line, see gctl_cmd_config_set_format_given() */
+static gboolean format_given = FALSE;
+
+void
+gctl_cmd_config_set_format_given(void)
+{
+	format_given = TRUE;
+}
+
+/*
+ * csv_field:
+ * @value: a value
+ *
+ * Returns: (transfer full): @value as one field of a CSV row
+ */
+static gchar *
+csv_field(const gchar *value)
+{
+	g_auto(GStrv) parts = NULL;
+	g_autofree gchar *doubled = NULL;
+
+	if (strpbrk(value, ",\"\r\n") == NULL)
+		return g_strdup(value);
+	parts = g_strsplit(value, "\"", -1);
+	doubled = g_strjoinv("\"\"", parts);
+	return g_strconcat("\"", doubled, "\"", NULL);
+}
+
+/*
+ * print_settings:
+ * @app: the #GctlApp instance
+ * @first: (array length=n_settings): the settings to print
+ * @n_settings: how many
+ * @name: (nullable): the name for the only one, or %NULL for the first
+ *     name of each
+ *
+ * Prints "NAME = VALUE" lines to stdout.  With `-o json` or `-o yaml` on
+ * the command line it is one object with a member for each setting, and
+ * null for one that is not set; with `-o csv` a row for each.  The format
+ * from the environment or a file is for resources: it does not change
+ * what a script reads here.
+ */
+static void
+print_settings(
+	GctlApp       *app,
+	const Setting *first,
+	gsize          n_settings,
+	const gchar   *name
+){
+	g_autoptr(GString) out = NULL;
+	GctlOutputFormat format;
+	gsize i;
+
+	format = format_given ? gctl_app_get_output_format(app)
+	                      : GCTL_OUTPUT_FORMAT_TABLE;
+	out = g_string_new(format == GCTL_OUTPUT_FORMAT_CSV ? "KEY,VALUE\n" :
+	                   format == GCTL_OUTPUT_FORMAT_JSON ? "{\n" : "");
+	for (i = 0; i < n_settings; i++) {
+		g_autofree gchar *value = NULL;
+		g_autofree gchar *text = NULL;
+		const gchar *key;
+
+		key = name != NULL ? name : first[i].name;
+		value = setting_value(gctl_app_get_config(app), &first[i]);
+		switch (format) {
+		case GCTL_OUTPUT_FORMAT_JSON:
+			text = gctl_api_json_escape(value);
+			g_string_append_printf(out,
+				value != NULL ? "  \"%s\": \"%s\"%s\n"
+				              : "  \"%s\": null%s%s\n",
+				key, text, i + 1 < n_settings ? "," : "");
+			break;
+		case GCTL_OUTPUT_FORMAT_YAML:
+			text = value != NULL ? quote_value(value)
+			                     : g_strdup("null");
+			g_string_append_printf(out, "%s: %s\n", key, text);
+			break;
+		case GCTL_OUTPUT_FORMAT_CSV:
+			text = csv_field(value != NULL ? value : "");
+			g_string_append_printf(out, "%s,%s\n", key, text);
+			break;
+		default:
+			g_string_append_printf(out, "%s = %s\n", key,
+				value != NULL ? value : "(unset)");
+			break;
+		}
+	}
+	if (format == GCTL_OUTPUT_FORMAT_JSON)
+		g_string_append(out, "}\n");
+	/* data is UTF-8 in every locale */
+	gctl_output_set_data(format != GCTL_OUTPUT_FORMAT_TABLE);
+	g_print("%s", out->str);
+	gctl_output_set_data(FALSE);
 }
 
 /* ── config list ─────────────────────────────────────────────────────── */
@@ -206,7 +343,6 @@ cmd_config_list(
 	gchar   **argv
 ){
 	GctlConfig *config;
-	gsize i;
 
 	if (!gctl_cmd_parse_verb_options(&argc, &argv,
 	        "- list configuration values", NULL))
@@ -222,8 +358,7 @@ cmd_config_list(
 		return 1;
 	}
 
-	for (i = 0; i < G_N_ELEMENTS(settings); i++)
-		print_setting(config, &settings[i], settings[i].name);
+	print_settings(app, settings, G_N_ELEMENTS(settings), NULL);
 
 	return 0;
 }
@@ -279,7 +414,7 @@ cmd_config_get(
 		return 1;
 	}
 
-	print_setting(config, setting, argv[1]);
+	print_settings(app, setting, 1, argv[1]);
 	return 0;
 }
 
@@ -356,51 +491,6 @@ canonical_value(
 	default:
 		return value;
 	}
-}
-
-/*
- * quote_value:
- * @value: a string in UTF-8
- *
- * A plain word stays as it is.  Anything that YAML could read as
- * something else, such as "a: b", "x # y" or "yes", gets double quotes.
- *
- * Returns: (transfer full): @value as a YAML scalar on one line
- */
-static gchar *
-quote_value(const gchar *value)
-{
-	static const gchar * const words[] = {
-		"true", "false", "yes", "no", "on", "off", "null", "y", "n",
-		NULL
-	};
-	g_autofree gchar *lower = NULL;
-	GString *out;
-	const gchar *p;
-
-	lower = g_ascii_strdown(value, -1);
-	p = value;
-	while (*p != '\0' &&
-	       (g_ascii_isalnum(*p) || strchr("_-./", *p) != NULL))
-		p++;
-	if (*p == '\0' && g_ascii_isalpha(value[0]) &&
-	    !g_strv_contains(words, lower))
-		return g_strdup(value);
-
-	out = g_string_new("\"");
-	for (p = value; *p != '\0'; p = g_utf8_next_char(p)) {
-		gunichar c;
-
-		c = g_utf8_get_char(p);
-		if (c == '"' || c == '\\')
-			g_string_append_printf(out, "\\%c", (gchar)c);
-		else if (g_unichar_isgraph(c) || c == ' ')
-			g_string_append_unichar(out, c);
-		else
-			g_string_append_printf(out, "\\U%08X", (guint)c);
-	}
-	g_string_append_c(out, '"');
-	return g_string_free(out, FALSE);
 }
 
 /*
@@ -833,9 +923,17 @@ cmd_config_set(
 	/*
 	 * Another gitctl may be setting something else: what it writes
 	 * between the read and the write here would be lost.  The file is
-	 * replaced, so the lock is on the directory.  It ends with gitctl.
+	 * replaced, so the lock is on the directory, which has to be there
+	 * for that.  It ends with gitctl.
 	 */
 	config_dir = g_path_get_dirname(real_path);
+	if (!gctl_app_get_dry_run(app) &&
+	    g_mkdir_with_parents(config_dir, 0755) != 0)
+	{
+		g_printerr("error: could not create config directory '%s'\n",
+		           config_dir);
+		return 1;
+	}
 	lock_fd = open(config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (lock_fd >= 0)
 		flock(lock_fd, LOCK_EX);
@@ -889,12 +987,6 @@ cmd_config_set(
 		return 0;
 	}
 
-	if (g_mkdir_with_parents(config_dir, 0755) != 0)
-	{
-		g_printerr("error: could not create config directory '%s'\n",
-		           config_dir);
-		return 1;
-	}
 	if (!write_file(real_path, new_contents, mode, &error))
 	{
 		g_printerr("error: could not write '%s': %s\n",

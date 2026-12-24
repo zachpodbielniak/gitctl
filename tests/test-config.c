@@ -942,37 +942,100 @@ test_config_forge_twice(void)
 }
 
 /*
- * test_config_host_is_url: a URL that somebody gave as a host does not
- * show its password or query in an error about the token.
+ * test_config_host_is_url: a URL or a path is no hostname.  Such an entry
+ * is skipped with a warning, which does not show a password or query.
  */
 static void
 test_config_host_is_url(void)
 {
-	static const gchar host[] = "https://bob:pw@h.test/x?sig=pw";
 	const GctlForgeType fj = GCTL_FORGE_TYPE_FORGEJO;
-	g_autoptr(GctlConfig) bad = NULL;
-	g_autoptr(GctlConfig) no_url = NULL;
+	g_autoptr(GctlConfig) config = NULL;
+	g_autoptr(GctlConfig) first = NULL;
+	g_autoptr(GctlConfig) other = NULL;
 	g_autoptr(GError) error = NULL;
 
-	bad = config_from_yaml(
-		"forges:\n  forgejo:\n    hosts:\n      - git.test\n"
+	g_unsetenv("GITCTL_HOST_FORGEJO");
+	g_test_expect_message("Gctl", G_LOG_LEVEL_WARNING,
+		"*'https://h.test/x' in forges.forgejo.hosts is not a hostname*");
+	g_test_expect_message("Gctl", G_LOG_LEVEL_WARNING,
+		"*'git.test/sub' in forges.forgejo.hosts is not a hostname*");
+	config = config_from_yaml(
+		"forges:\n  forgejo:\n    hosts:\n"
+		"      - \"git.test:3000\"\n"
 		"      - { host: \"https://bob:pw@h.test/x?sig=pw\", "
-		"token: \"a b\" }\n");
-	g_assert_null(gctl_config_get_host_token(bad, fj, host, &error));
-	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
-	g_assert_nonnull(strstr(error->message, "'https://h.test/x'"));
-	g_assert_null(strstr(error->message, "pw"));
-	g_clear_error(&error);
+		"token: ab }\n"
+		"      - git.test/sub\n");
+	g_test_assert_expected_messages();
+	g_assert_false(gctl_config_has_host(config, fj,
+		"https://bob:pw@h.test/x?sig=pw"));
+	g_assert_false(gctl_config_has_host(config, fj, "git.test/sub"));
+	g_assert_true(gctl_config_has_host(config, fj, "git.test:3000"));
+	g_assert_cmpstr(gctl_config_get_default_host(config, fj), ==,
+		"git.test:3000");
 
-	no_url = config_from_yaml(
-		"forges:\n  forgejo:\n    hosts:\n      - git.test\n"
-		"      - { host: \"https://bob:pw@h.test/x?sig=pw\", "
-		"token: ab }\n    api_url: https://git.test/api\n");
-	g_assert_null(gctl_config_get_host_token_for_url(no_url, fj, host,
-		"https://git.test/api/version", &error));
-	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_AUTH);
-	g_assert_nonnull(strstr(error->message, "'https://h.test/x'"));
-	g_assert_null(strstr(error->message, "pw"));
+	/* the next host must not become the one that gets the token */
+	other = config_from_yaml("forges: {}\n");
+	g_assert_false(load_yaml(other,
+		"forges: { forgejo: { hosts: [\"https://a.test\", b.test], "
+		"token: ab } }\n", &error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE);
+	g_assert_nonnull(strstr(error->message, "first entry"));
+	g_clear_error(&error);
+	g_test_expect_message("Gctl", G_LOG_LEVEL_WARNING, "*not a hostname*");
+	g_assert_true(load_yaml(other,
+		"forges: { forgejo: { hosts: [\"https://a.test\", b.test], "
+		"default_host: b.test } }\n", NULL));
+	g_test_assert_expected_messages();
+
+	/* it names no server, so it cannot replace the one of another file */
+	first = config_from_yaml("forges: { forgejo: { hosts: [a.test] } }\n");
+	g_assert_false(load_yaml(first,
+		"forges: { forgejo: { hosts: [\"https://b.test\"] } }\n",
+		&error));
+	g_assert_error(error, GCTL_ERROR, GCTL_ERROR_CONFIG_PARSE);
+	g_assert_true(gctl_config_has_host(first, fj, "a.test"));
+}
+
+/*
+ * test_config_forge_of_default_host: a default host is found without an
+ * entry under `hosts`, the config's as well as that of GITCTL_HOST_*.
+ * Which token goes where does not change with that.
+ */
+static void
+test_config_forge_of_default_host(void)
+{
+	const GctlForgeType tea = GCTL_FORGE_TYPE_GITEA;
+	g_autoptr(GctlConfig) config = NULL;
+
+	g_unsetenv("GITCTL_HOST_GITEA");
+	config = config_from_yaml(
+		"forges:\n"
+		"  gitea: { default_host: Tea.test, token: tok, "
+		"api_url: \"https://api.test/api/v1\" }\n"
+		"  gitlab: { hosts: [lab.test], default_host: other.test }\n");
+	g_assert_cmpint(gctl_config_get_forge_for_host(config, "tea.test"),
+		==, tea);
+	g_assert_cmpint(gctl_config_get_forge_for_host(config, "other.test"),
+		==, GCTL_FORGE_TYPE_GITLAB);
+	g_assert_cmpint(gctl_config_get_forge_for_host(config, "env.test"),
+		==, GCTL_FORGE_TYPE_UNKNOWN);
+	g_assert_true(gctl_config_host_takes_forge_token(config, tea,
+		"tea.test"));
+
+	g_setenv("GITCTL_HOST_GITEA", "env.test", TRUE);
+	g_assert_cmpint(gctl_config_get_forge_for_host(config, "env.test"),
+		==, tea);
+	g_assert_cmpint(gctl_config_get_forge_for_host(config, "tea.test"),
+		==, tea);
+	g_assert_null(gctl_config_get_api_url_for_host(config, tea,
+		"env.test"));
+	g_assert_false(gctl_config_host_takes_forge_token(config, tea,
+		"env.test"));
+	g_assert_false(gctl_config_url_takes_forge_token(config, tea,
+		"env.test", "https://env.test/api/v1/user"));
+	g_assert_true(gctl_config_host_takes_forge_token(config, tea,
+		"tea.test"));
+	g_unsetenv("GITCTL_HOST_GITEA");
 }
 
 /*
@@ -1393,6 +1456,8 @@ main(
 	g_test_add_func("/config/host-credentials", test_config_host_credentials);
 	g_test_add_func("/config/host-records", test_config_host_records);
 	g_test_add_func("/config/host-is-url", test_config_host_is_url);
+	g_test_add_func("/config/forge-of-default-host",
+	                test_config_forge_of_default_host);
 	g_test_add_func("/config/nul-in-token-file",
 		test_config_nul_in_token_file);
 	g_test_add_func("/config/default-host-choice", test_config_default_host_choice);

@@ -453,13 +453,17 @@ get_resource_field(
 /*
  * get_terminal_width:
  *
- * Returns the terminal width in columns, or 80 as a fallback.
+ * Returns the terminal width in columns, 80 if the terminal does not tell
+ * it, or 0 if stdout is no terminal: a program that reads a table, such as
+ * grep, needs all of it.
  */
 static guint
 get_terminal_width(void)
 {
 	struct winsize ws;
 
+	if (!isatty(STDOUT_FILENO))
+		return 0;
 	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
 		return (guint)ws.ws_col;
 
@@ -497,13 +501,29 @@ text_width(const gchar *text)
 	return width;
 }
 
+/* A column is not cut to less than this */
+#define MIN_CUT_WIDTH (10)
+
+/*
+ * column_is_id:
+ * @header: the header of a column
+ *
+ * Returns: %TRUE if the column has what names the resource in a command
+ */
+static gboolean
+column_is_id(const gchar *header)
+{
+	return strcmp(header, "#") == 0 || strcmp(header, "ID") == 0;
+}
+
 /*
  * append_cell:
  * @buf: the row
  * @text: the text of the cell
  * @width: the width of the column
+ * @pad: whether to add spaces up to @width
  *
- * Appends @text with spaces up to @width.  A longer text is cut between
+ * Appends @text.  A longer text is cut between
  * two characters and ends with an ellipsis.  Accents and other marks stay
  * with the character before them.
  */
@@ -511,7 +531,8 @@ static void
 append_cell(
 	GString     *buf,
 	const gchar *text,
-	guint        width
+	guint        width,
+	gboolean     pad
 ){
 	guint used;
 
@@ -535,8 +556,56 @@ append_cell(
 		used++;
 	}
 
-	for (; used < width; used++)
+	for (; pad && used < width; used++)
 		g_string_append_c(buf, ' ');
+}
+
+/*
+ * fit_columns:
+ * @widths: (array length=n_cols): the widths of the columns, changed
+ * @headers: (array length=n_cols): their headers
+ * @n_cols: the number of columns
+ * @available: the width for all of them, without the space between
+ *
+ * Makes the widest column narrower, and the next one too once both are as
+ * wide, until they fit.  A number or an id is of no use without its end,
+ * so its column stays; the others keep the width of their header and ten
+ * characters.  Where that is not enough the table is too wide.
+ */
+static void
+fit_columns(
+	guint        *widths,
+	const gchar **headers,
+	guint         n_cols,
+	guint         available
+){
+	guint total;
+	guint j;
+
+	/* no column needs more, and the loop below goes by one */
+	total = 0;
+	for (j = 0; j < n_cols; j++) {
+		if (!column_is_id(headers[j]))
+			widths[j] = MIN(widths[j], MAX(available,
+				MAX((guint)strlen(headers[j]), MIN_CUT_WIDTH)));
+		total += widths[j];
+	}
+
+	for (; total > available; total--) {
+		guint widest;
+
+		widest = n_cols;
+		for (j = 0; j < n_cols; j++) {
+			if (!column_is_id(headers[j]) &&
+			    widths[j] > MIN_CUT_WIDTH &&
+			    widths[j] > strlen(headers[j]) &&
+			    (widest == n_cols || widths[j] > widths[widest]))
+				widest = j;
+		}
+		if (widest == n_cols)
+			break;
+		widths[widest]--;
+	}
 }
 
 /*
@@ -564,7 +633,6 @@ format_as_table(
 	guint j;
 	GctlResourceKind kind;
 	guint term_width;
-	guint total_width;
 	guint spacing;
 
 	if (resources->len == 0)
@@ -594,49 +662,12 @@ format_as_table(
 		}
 	}
 
-	/*
-	 * Fit columns to terminal width.  If the total width exceeds the
-	 * terminal, shrink the widest column (typically DESCRIPTION or
-	 * TITLE) to make everything fit.  The last column is never padded.
-	 */
+	/* Fit the columns to a terminal; a file or a pipe has no width */
 	term_width = get_terminal_width();
-	spacing = (n_cols > 1) ? 2 * (n_cols - 1) : 0;
-	total_width = spacing;
-	for (j = 0; j < n_cols; j++)
-		total_width += widths[j];
-
-	if (total_width > term_width && n_cols > 1)
-	{
-		guint overflow;
-		guint widest_col;
-		guint widest_val;
-
-		overflow = total_width - term_width;
-
-		/* Find the widest column */
-		widest_col = 0;
-		widest_val = 0;
-		for (j = 0; j < n_cols; j++) {
-			if (widths[j] > widest_val) {
-				widest_val = widths[j];
-				widest_col = j;
-			}
-		}
-
-		/* Shrink it, but keep at least the header length + 3 */
-		{
-			guint min_width;
-
-			min_width = (guint)strlen(headers[widest_col]);
-			if (min_width < 10)
-				min_width = 10;
-
-			if (widths[widest_col] > overflow + min_width)
-				widths[widest_col] -= overflow;
-			else
-				widths[widest_col] = min_width;
-		}
-	}
+	spacing = 2 * (n_cols - 1);
+	if (term_width > 0)
+		fit_columns(widths, headers, n_cols,
+			term_width > spacing ? term_width - spacing : 0);
 
 	buf = g_string_new(NULL);
 
@@ -674,11 +705,8 @@ format_as_table(
 			if (j > 0)
 				g_string_append(buf, "  ");
 			g_string_append(buf, color);
-			/* Last column: no padding and not cut */
-			if (j == n_cols - 1)
-				g_string_append(buf, cell);
-			else
-				append_cell(buf, cell, widths[j]);
+			/* no spaces at the end of a line */
+			append_cell(buf, cell, widths[j], j < n_cols - 1);
 			if (*color != '\0')
 				g_string_append(buf, ANSI_RESET);
 		}
@@ -1257,6 +1285,21 @@ gctl_output_formatter_format_resource(
 	return gctl_output_formatter_format_resources(self, arr);
 }
 
+/*
+ * print_text:
+ * @self: the formatter
+ * @text: resources in the format of @self
+ */
+static void
+print_text(
+	GctlOutputFormatter *self,
+	const gchar         *text
+){
+	gctl_output_set_data(self->format != GCTL_OUTPUT_FORMAT_TABLE);
+	g_print("%s", text);
+	gctl_output_set_data(FALSE);
+}
+
 void
 gctl_output_formatter_print_resources(
 	GctlOutputFormatter  *self,
@@ -1268,7 +1311,7 @@ gctl_output_formatter_print_resources(
 	g_return_if_fail(resources != NULL);
 
 	output = gctl_output_formatter_format_resources(self, resources);
-	g_print("%s", output);
+	print_text(self, output);
 }
 
 void
@@ -1283,7 +1326,7 @@ gctl_output_formatter_print_list(
 	g_return_if_fail(resources != NULL);
 
 	output = gctl_output_formatter_format_list(self, kind, resources);
-	g_print("%s", output);
+	print_text(self, output);
 }
 
 void
@@ -1297,5 +1340,5 @@ gctl_output_formatter_print_resource(
 	g_return_if_fail(resource != NULL);
 
 	output = gctl_output_formatter_format_resource(self, resource);
-	g_print("%s", output);
+	print_text(self, output);
 }

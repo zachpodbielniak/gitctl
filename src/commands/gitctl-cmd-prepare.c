@@ -136,7 +136,30 @@ object_member(
 }
 
 /*
+ * is_same_in_any_case:
+ * @wanted: a label name from the command line
+ * @found: one from the forge
+ *
+ * Returns: %TRUE if both are the same but for upper and lower case
+ */
+static gboolean
+is_same_in_any_case(
+	const gchar *wanted,
+	const gchar *found
+){
+	g_autofree gchar *a = NULL;
+	g_autofree gchar *b = NULL;
+
+	if (!g_utf8_validate(wanted, -1, NULL))
+		return FALSE;
+	a = g_utf8_casefold(wanted, -1);
+	b = g_utf8_casefold(found, -1);
+	return strcmp(a, b) == 0;
+}
+
+/*
  * find_labels:
+ * @forge_type: the forge; GitHub's labels are the same in any case
  * @list: a page of labels
  * @names: the names wanted
  * @ids: the id of each name, 0 while it is not known
@@ -146,6 +169,7 @@ object_member(
  */
 static void
 find_labels(
+	GctlForgeType       forge_type,
 	JsonArray          *list,
 	const gchar *const *names,
 	gint64             *ids
@@ -164,8 +188,12 @@ find_labels(
 		if (name == NULL || id == NULL)
 			continue;
 		for (n = 0; names[n] != NULL; n++) {
-			if (ids[n] == 0 &&
-			    strcmp(names[n], json_node_get_string(name)) == 0)
+			const gchar *found;
+
+			found = json_node_get_string(name);
+			if (ids[n] == 0 && (strcmp(names[n], found) == 0 ||
+			    (forge_type == GCTL_FORGE_TYPE_GITHUB &&
+			     is_same_in_any_case(names[n], found))))
 				ids[n] = json_node_get_int(id);
 		}
 	}
@@ -174,14 +202,16 @@ find_labels(
 /*
  * look_up_labels:
  * @app: the #GctlApp instance
- * @forge: the module of Forgejo, Gitea or GitLab
+ * @forge: the forge module
  * @context: the repository
  * @label: label names, separated by commas, or a single one
  * @is_list: whether a comma in @label separates names
  * @error: return location for a #GError
  *
- * Forgejo and Gitea take labels by id.  A label can be the repository's
- * or, for @is_list, its organization's.
+ * Forgejo and Gitea take labels by id.  GitHub and GitLab take the names
+ * of a list, but make a new label of one that they do not know, so those
+ * are looked up as well.  On Forgejo and Gitea a label can be the
+ * repository's or, for @is_list, its organization's.
  *
  * Returns: (transfer full) (nullable): the ids, separated by commas, or
  *     %NULL with @error set if a label does not exist
@@ -199,6 +229,7 @@ look_up_labels(
 		"/repos/{owner}/{repo}/labels", "/orgs/{owner}/labels"
 	};
 	const gchar *size_name;
+	GctlForgeType forge_type;
 	g_auto(GStrv) names = NULL;
 	g_autofree gint64 *ids = NULL;
 	g_autoptr(GString) found = NULL;
@@ -208,11 +239,10 @@ look_up_labels(
 	guint page;
 	guint i;
 
-	size_name = "limit";
-	if (gctl_forge_get_forge_type(forge) == GCTL_FORGE_TYPE_GITLAB) {
+	forge_type = gctl_forge_get_forge_type(forge);
+	size_name = uses_gitea_api(forge_type) ? "limit" : "per_page";
+	if (forge_type == GCTL_FORGE_TYPE_GITLAB)
 		lists[0] = "/projects/{project}/labels";
-		size_name = "per_page";
-	}
 
 	names = g_strsplit(label, is_list ? "," : "\n", -1);
 	n_names = 0;
@@ -229,7 +259,7 @@ look_up_labels(
 		return g_strdup("");
 
 	ids = g_new0(gint64, n_names);
-	n_lists = is_list ? 2 : 1;
+	n_lists = is_list && uses_gitea_api(forge_type) ? 2 : 1;
 	for (which = 0; which < n_lists; which++) {
 		for (page = 1; page <= LABEL_MAX_PAGES; page++) {
 			g_autofree gchar *endpoint = NULL;
@@ -251,15 +281,18 @@ look_up_labels(
 				break;
 			}
 			if (parser == NULL) {
-				g_printerr("note: LABEL_ID below stands for the "
-				           "id from the lookup above\n");
+				/* the others get the names of a list */
+				if (!is_list || uses_gitea_api(forge_type))
+					g_printerr("note: LABEL_ID below stands "
+					           "for the id from the lookup "
+					           "above\n");
 				return g_strdup("LABEL_ID");
 			}
 			root = json_parser_get_root(parser);
 			if (!JSON_NODE_HOLDS_ARRAY(root) ||
 			    json_array_get_length(json_node_get_array(root)) == 0)
 				break;
-			find_labels(json_node_get_array(root),
+			find_labels(forge_type, json_node_get_array(root),
 				(const gchar *const *)names, ids);
 		}
 	}
@@ -410,6 +443,7 @@ prepare_release_delete(
  * @params: the request parameters
  *
  * GitHub wants "ff0000" and may go without; the others want "#ff0000".
+ * Not all of them know the short form "f00", so it is written out.
  * What is no hexadecimal number is left for the forge to judge: GitLab
  * knows names of colours.
  */
@@ -419,6 +453,7 @@ prepare_label_color(
 	GHashTable    *params
 ){
 	const gchar *color;
+	const gchar *mark;
 	gsize len;
 
 	color = gctl_api_param(params, "color");
@@ -432,8 +467,13 @@ prepare_label_color(
 	if ((len != 3 && len != 6) ||
 	    strspn(color, G_CSET_DIGITS "abcdefABCDEF") != len)
 		return;
-	put(params, "color", g_strconcat(
-		forge_type == GCTL_FORGE_TYPE_GITHUB ? "" : "#", color, NULL));
+	mark = forge_type == GCTL_FORGE_TYPE_GITHUB ? "" : "#";
+	if (len == 3)
+		put(params, "color", g_strdup_printf("%s%c%c%c%c%c%c", mark,
+			color[0], color[0], color[1], color[1], color[2],
+			color[2]));
+	else
+		put(params, "color", g_strconcat(mark, color, NULL));
 }
 
 /*
@@ -545,6 +585,78 @@ prepare_pr_create(
 	return TRUE;
 }
 
+/*
+ * check_number_kind:
+ * @app: the #GctlApp instance
+ * @forge: the module of GitHub, Forgejo or Gitea
+ * @context: the repository
+ * @kind: %GCTL_RESOURCE_KIND_PR or %GCTL_RESOURCE_KIND_ISSUE
+ * @verb: what is to be done
+ * @number: the number that was given
+ * @error: return location for a #GError
+ *
+ * Pull requests and issues share their numbers there, and the requests for
+ * an issue work for a pull request too: "issue close" would close one.  An
+ * answer that does not say what the number is stops nothing, as the forge
+ * then judges the request itself.
+ *
+ * Returns: %FALSE with @error set if @number is of the other kind, or if
+ *     there was no answer
+ */
+static gboolean
+check_number_kind(
+	GctlApp           *app,
+	GctlForge         *forge,
+	GctlForgeContext  *context,
+	GctlResourceKind   kind,
+	GctlVerb           verb,
+	const gchar       *number,
+	GError           **error
+){
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	g_autofree gchar *encoded = NULL;
+	g_autofree gchar *endpoint = NULL;
+	g_autofree gchar *shown = NULL;
+	JsonNode *root;
+	JsonNode *link;
+	const gchar *text;
+	gboolean is_pr;
+
+	encoded = gctl_api_percent_encode(number);
+	endpoint = g_strconcat("/repos/{owner}/{repo}/issues/", encoded, NULL);
+	result = gctl_cmd_api_call(app, forge, context, "GET", endpoint, NULL,
+	                           error);
+	if (result == NULL) {
+		g_prefix_error(error, "nothing was changed: ");
+		return FALSE;
+	}
+	text = gctl_command_result_get_stdout(result);
+	if (gctl_command_result_get_exit_code(result) != 0 || text == NULL)
+		return TRUE;
+
+	parser = json_parser_new();
+	root = json_parser_load_from_data(parser, text, -1, NULL)
+		? json_parser_get_root(parser) : NULL;
+	if (object_member(root, "number", G_TYPE_INT64) == NULL)
+		return TRUE;
+
+	/* an issue has none, or null */
+	link = json_object_get_member(json_node_get_object(root),
+	                              "pull_request");
+	is_pr = link != NULL && !JSON_NODE_HOLDS_NULL(link);
+	if (is_pr == (kind == GCTL_RESOURCE_KIND_PR))
+		return TRUE;
+
+	shown = gctl_arg_for_message(number);
+	g_set_error(error, GCTL_ERROR, GCTL_ERROR_INVALID_ARGS,
+		"%s is %s; nothing was changed. Use 'gitctl %s %s %s'", shown,
+		is_pr ? "a pull request and not an issue"
+		      : "an issue and not a pull request",
+		is_pr ? "pr" : "issue", gctl_verb_to_string(verb), shown);
+	return FALSE;
+}
+
 gboolean
 gctl_cmd_prepare_params(
 	GctlApp           *app,
@@ -571,12 +683,15 @@ gctl_cmd_prepare_params(
 	if (kind == GCTL_RESOURCE_KIND_LABEL && verb == GCTL_VERB_CREATE)
 		prepare_label_color(forge_type, params);
 
-	/* GitLab takes a name too, but "42" is the label with that id first */
+	/*
+	 * GitLab takes a name too, but looks for an id first, and reads
+	 * "3d printing" and "+3" as 3
+	 */
 	label = gctl_api_param(params, "number");
 	if (kind == GCTL_RESOURCE_KIND_LABEL && verb == GCTL_VERB_DELETE &&
 	    (uses_gitea_api(forge_type) ||
 	     (forge_type == GCTL_FORGE_TYPE_GITLAB && label != NULL &&
-	      label[strspn(label, "0123456789")] == '\0'))) {
+	      g_ascii_isdigit(label[strspn(label, " +")])))) {
 		ids = look_up_labels(app, forge, context,
 			gctl_api_param(params, "number"), FALSE, error);
 		if (ids == NULL)
@@ -584,17 +699,21 @@ gctl_cmd_prepare_params(
 		put(params, "number", ids);
 	}
 
+	/* the other verbs of a pull request have requests of their own */
+	if (forge_type != GCTL_FORGE_TYPE_GITLAB &&
+	    ((kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_COMMENT) ||
+	     (kind == GCTL_RESOURCE_KIND_ISSUE &&
+	      (verb == GCTL_VERB_COMMENT || verb == GCTL_VERB_EDIT ||
+	       verb == GCTL_VERB_CLOSE || verb == GCTL_VERB_REOPEN))) &&
+	    !check_number_kind(app, forge, context, kind, verb,
+	                       gctl_api_param(params, "number"), error))
+		return FALSE;
+
 	if ((kind != GCTL_RESOURCE_KIND_PR && kind != GCTL_RESOURCE_KIND_ISSUE) ||
 	    (verb != GCTL_VERB_CREATE && verb != GCTL_VERB_EDIT))
 		return TRUE;
 
 	label = gctl_api_param(params, "label");
-	if (label != NULL && uses_gitea_api(forge_type)) {
-		ids = look_up_labels(app, forge, context, label, TRUE, error);
-		if (ids == NULL)
-			return FALSE;
-		put(params, "label_ids", ids);
-	}
 	assignee = gctl_api_param(params, "assignee");
 	/* this edit goes to the issue of that number, which may be no PR */
 	if (kind == GCTL_RESOURCE_KIND_PR && verb == GCTL_VERB_EDIT &&
@@ -611,6 +730,16 @@ gctl_cmd_prepare_params(
 		if (!get_json(app, forge, context, endpoint,
 		              "the pull request", &parser, error))
 			return FALSE;
+	}
+	if (label != NULL) {
+		ids = look_up_labels(app, forge, context, label, TRUE, error);
+		if (ids == NULL)
+			return FALSE;
+		/* the others take the names */
+		if (uses_gitea_api(forge_type))
+			put(params, "label_ids", ids);
+		else
+			g_free(ids);
 	}
 	if (assignee != NULL && forge_type == GCTL_FORGE_TYPE_GITLAB) {
 		ids = look_up_users(app, forge, context, assignee, error);

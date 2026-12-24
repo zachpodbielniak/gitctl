@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.5.0
+#+version: 0.6.0
 
 * Overview
 gitctl is a kubectl-like CLI tool and GObject library for managing git repositories across multiple forges (GitHub, GitLab, Forgejo, Gitea). It provides a unified noun-verb command interface that talks to each forge's REST API over libsoup. Local git is still used for clone, checkout, and commit.
@@ -115,6 +115,10 @@ A forge backend that adds a new field should therefore put it in the extras tabl
 * Output and Pager
 =main()= installs a handler for =g_print()= that writes through =gctl_output_write()=, because =g_print()= itself does not report an error.  The first error is remembered, and =gctl_output_finish()=, the last call of =main()=, turns it into a message and exit status 1.  It is also registered with =atexit()=, since GOption calls =exit()= after the help of a verb.  =EPIPE= is not an error.  =SIGPIPE= is ignored, so a reader that goes away does not end a command between two requests.
 
+The handler also converts the text to the character set of the locale. JSON, YAML and CSV must stay UTF-8, so what prints them calls =gctl_output_set_data(TRUE)= before and =gctl_output_set_data(FALSE)= after it, as the formatter and =status= do.
+
+The answer to a change is printed by =gctl_cmd_print_change_answer()=, which knows whether the user gave an =--output=.
+
 With =--pager= the output is kept in memory, and =gctl_output_finish()= starts =$PAGER= through =/bin/sh=, writes the output to it and waits for its end.  Exit status 126 or 127 means that the shell could not run it; the output then goes to stdout.  Code that writes to stdout without =g_print()= is not seen by the pager, but its errors are found through =ferror()=.
 
 * Module System
@@ -192,7 +196,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 * HTTP client
 =GctlHttpClient= sends forge REST requests through libsoup.
 
-- Default timeout is 30 seconds. =0= disables the timeout.
+- Default timeout is 30 seconds. =0= disables the timeout. If a write fails after its headers were sent, the error says that the server may have handled it.
 - Auth headers depend on forge type: GitHub =Authorization: Bearer=, GitLab =PRIVATE-TOKEN=, Forgejo/Gitea =Authorization: token=.
 - The token is chosen per request origin; see "API credentials" under Configuration System.
 - Forge-level tokens, for the =default_host= only, come from =forges.<name>.token= / =token_file=, then =GITCTL_<FORGE>_TOKEN=, then =GITHUB_TOKEN= / =GH_TOKEN=, =GITLAB_TOKEN= / =GLAB_TOKEN=, =FORGEJO_TOKEN= (Forgejo), =GITEA_TOKEN= (Gitea). =GITEA_TOKEN= is never used for Forgejo: a Gitea server's token must not reach a Forgejo host. When a Forgejo request without a token is refused and =GITEA_TOKEN= is set, the note says to set =FORGEJO_TOKEN=.
@@ -202,7 +206,7 @@ scp-style remotes follow git's rule: a string with a =:= and no =/= before the f
 - Both print the URL through =gctl_request_url_for_message()=: with its query, but without user info and fragment, and with =***= for a parameter whose name is that of a secret, such as =private_token=.
 - The error text of a result (=gctl_command_result_get_stderr()=) is the forge's answer without the user info, query and fragment of a URL in it.  The result's =stdout= has all of the answer.
 - Redirects are followed one by one, up to 20, and the token is chosen again for each; see "Redirects" under "API credentials".
-- =gctl_http_client_send_for_page()= also returns what the =Link=, =X-Total-Count= and =X-Total= headers say; =gctl_cmd_fetch_list()= and =gctl_cmd_fetch_endpoint()= read lists with it, page by page.
+- =gctl_http_client_send_for_page()= also returns what the =Link= (only its =next=, =prev=, =first= and =last=), =X-Total-Count= and =X-Total= headers say; =gctl_cmd_fetch_list()= and =gctl_cmd_fetch_endpoint()= read lists with it, page by page.
 - An error answer without a body has =HTTP 502 Bad Gateway= or the like as its text.
 - =gctl_command_result_get_stdout_bytes()= has the answer as it came, the text is made valid UTF-8.
 - A final 3xx is a =GError=, not a result, except a 304 to a write.
@@ -269,7 +273,8 @@ So a remote on a host the config does not list (used with =--forge=)
 talks to its own https origin, never to another server's =api_url=.
 With =--forge=, the remote host is kept unless it is listed only for a
 different forge or is this forge's =ssh_host=; then =default_host= is
-used.
+used.  =default_host= is used too if the remote has no host, such as a
+local path.
 
 Each =hosts= entry is one record for one forge and host; hostnames
 compare without regard to case.
@@ -280,8 +285,9 @@ compare without regard to case.
   =api_url= and token, with a warning.  =--forge= says which one is
   used; without it the one listed last is.
 
-A forge's =ssh_host= identifies that forge as well, so it does not have
-to be repeated under =hosts=.  A host listed under =hosts= wins over an
+A forge's =ssh_host= and =default_host= identify that forge as well, and
+so does the host of =GITCTL_HOST_<FORGE>=, so they do not have to be
+repeated under =hosts=.  A host listed under =hosts= wins over an
 =ssh_host= of another forge.  An ssh alias is never an HTTPS endpoint:
 when the remote host is the forge's =ssh_host= (in any letter case), with
 or without =--forge=, requests go to =default_host= (its =api_url= and
@@ -437,7 +443,7 @@ there.  The tokens of all hosts involved are checked before the first
 request.
 
 *** Proxies
-libsoup (3.8) sends the request again after a proxy's 407, but to the address of the proxy itself.  A proxy that answers that with 200 would make a write look done that the forge never saw.  So =GctlHttpClient= puts the address back that each message was queued with, for a plain request and for the =CONNECT= of an =https= one.  A password that the proxy refuses ends in an error.
+libsoup (3.8) sends the request again after a proxy's 407, but to the address of the proxy itself.  A proxy that answers that with 200 would make a write look done that the forge never saw.  So =GctlHttpClient= puts the address back that each message was queued with, for a plain request and for the =CONNECT= of an =https= one.  A password that the proxy refuses is sent once and ends in an error; libsoup would send it 20 times, which can lock an account.
 
 *** Redirects
 A redirect does not take a credential to another server, and it does not
@@ -456,7 +462,10 @@ with the proxy's 401.
 The requests with which =mirror add= and =repo create= / =repo migrate=
 see to the visibility of a repository follow no redirect at all: the
 answer would be about another repository.  See "Visibility" under
-=mirror= in =commands.org=.
+=mirror= in =commands.org=.  The same goes for =repo edit= and for every
+command that deletes something: the old name of a renamed repository must
+not delete or publish the one it has become.  The table below is for the
+other commands and for =gitctl api=.
 
 A GET without a body:
 

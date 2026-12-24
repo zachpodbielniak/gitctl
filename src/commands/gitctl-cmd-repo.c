@@ -21,6 +21,7 @@
 #include <signal.h>
 #include "commands/gitctl-cmd-repo.h"
 #include "commands/gitctl-cmd-mirror.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-remote-url-private.h"
 
 /* ── Verb dispatch table ─────────────────────────────────────────────── */
@@ -286,9 +287,9 @@ repo_parse_owner_url(
 ){
 	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *owner = NULL;
+	g_autofree gchar *host = NULL;
 	GctlConfig *config;
 	GctlForgeType forge_type;
-	const gchar *host;
 
 	/* GLib's own message can repeat a part of the password */
 	uri = g_uri_parse(url, G_URI_FLAGS_ENCODED_PATH, NULL);
@@ -299,7 +300,7 @@ repo_parse_owner_url(
 		return FALSE;
 	}
 
-	host = g_uri_get_host(uri);
+	host = g_strdup(g_uri_get_host(uri));
 	if (host == NULL || *host == '\0')
 	{
 		g_printerr("error: the URL has no host; give it as "
@@ -314,6 +315,7 @@ repo_parse_owner_url(
 	}
 
 	config = gctl_app_get_config(app);
+	gctl_config_name_host_with_port(config, forced, url, &host);
 	forge_type = repo_list_forge_for_host(config, host, forced);
 	if (forge_type == GCTL_FORGE_TYPE_UNKNOWN)
 		forge_type = forced;
@@ -347,8 +349,14 @@ repo_parse_owner_url(
 	}
 
 	if (!repo_list_url_has_dots(url))
-		owner = repo_list_owner_from_path(g_uri_get_path(uri),
+	{
+		g_autofree gchar *prefix = NULL;
+
+		prefix = gctl_config_dup_web_prefix(config, forge_type, host);
+		owner = repo_list_owner_from_path(
+			gctl_skip_path_prefix(g_uri_get_path(uri), prefix),
 			forge_type == GCTL_FORGE_TYPE_GITLAB);
+	}
 	if (owner == NULL)
 	{
 		g_printerr("error: the URL for host '%s' names no owner; give "
@@ -357,7 +365,7 @@ repo_parse_owner_url(
 	}
 
 	*out_forge_type = forge_type;
-	*out_host = g_strdup(host);
+	*out_host = (gchar *)g_steal_pointer(&host);
 	*out_owner = (gchar *)g_steal_pointer(&owner);
 	return TRUE;
 }
@@ -709,7 +717,7 @@ repo_check_mirror_hosts(
 		g_autofree gchar *repo = NULL;
 		GctlForgeType forge_type;
 
-		if (!gctl_cmd_parse_mirror_url(urls[i], &host, &owner, &repo))
+		if (!gctl_cmd_parse_forge_url(app, urls[i], &host, &owner, &repo))
 			continue;
 
 		forge_type = gctl_config_get_forge_for_host(
@@ -828,7 +836,8 @@ repo_add_push_mirror(
 		return FALSE;
 	}
 
-	if (!gctl_cmd_check_mirror_branches(forge_type, params, result))
+	if (!gctl_cmd_check_change_answer(result) ||
+	    !gctl_cmd_check_mirror_branches(forge_type, params, result))
 		return FALSE;
 
 	if (gctl_app_get_verbose(app) && !gctl_app_get_dry_run(app))
@@ -846,6 +855,8 @@ repo_add_push_mirror(
  * @visibility: what the destination has to be
  * @branch_filter: (nullable): comma-separated branch filter, e.g.
  *     "master,hotfix*"; %NULL mirrors every branch
+ * @source_is_empty: whether the source has no code yet; the destination
+ *     has to be a new repository then
  *
  * Sets up a push mirror from the source repository to the destination
  * specified by @mirror_url.  This involves:
@@ -865,7 +876,8 @@ setup_mirror_to(
 	GctlForgeContext *source_context,
 	gboolean          sync_on_commit,
 	GctlDestVisibility visibility,
-	const gchar      *branch_filter
+	const gchar      *branch_filter,
+	gboolean          source_is_empty
 ){
 	GctlConfig *config;
 	g_autofree gchar *shown_url = NULL;
@@ -881,7 +893,7 @@ setup_mirror_to(
 	shown_url = gctl_url_for_message(mirror_url);
 
 	/* Step 1: Parse the mirror URL */
-	if (!gctl_cmd_parse_mirror_url(mirror_url, &dest_host, &dest_owner,
+	if (!gctl_cmd_parse_forge_url(app, mirror_url, &dest_host, &dest_owner,
 	                               &dest_repo))
 	{
 		g_printerr("error: could not parse mirror URL '%s', skipping: "
@@ -926,7 +938,8 @@ setup_mirror_to(
 	/* Step 3: Create the dest repo */
 	if (!gctl_cmd_prepare_mirror_destination(
 	        app, dest_forge, mirror_url,
-	        dest_host, dest_owner, dest_repo, visibility))
+	        dest_host, dest_owner, dest_repo, visibility,
+	        source_context, source_is_empty))
 		return FALSE;
 
 	/*
@@ -959,6 +972,7 @@ setup_mirror_to(
  * @make_private: whether the destinations have to be private
  * @make_public: whether to create destination repos as public
  * @branch_filter: (nullable): comma-separated branch filter
+ * @is_empty: whether the new repository has no code yet
  *
  * Runs setup_mirror_to() for every URL, also after one was refused.
  * Without @make_private and @make_public the destinations follow the new
@@ -975,7 +989,8 @@ repo_setup_mirrors(
 	gboolean           sync_on_commit,
 	gboolean           make_private,
 	gboolean           make_public,
-	const gchar       *branch_filter
+	const gchar       *branch_filter,
+	gboolean           is_empty
 ){
 	g_autoptr(GString) refused = NULL;
 	g_autofree gchar *shown_repo = NULL;
@@ -1013,7 +1028,7 @@ repo_setup_mirrors(
 		g_autofree gchar *shown_url = NULL;
 
 		if (setup_mirror_to(app, urls[i], created, sync_on_commit,
-		                    visibility, branch_filter))
+		                    visibility, branch_filter, is_empty))
 			continue;
 		shown_url = gctl_url_for_message(urls[i]);
 		g_string_append_printf(refused, "%spush mirror to %s",
@@ -1338,6 +1353,9 @@ repo_created_context(
 	else if (!repo_parse_created(
 	             gctl_command_result_get_stdout(result), &owner, &name))
 	{
+		/* a sign-in page with 200 created nothing */
+		if (!gctl_cmd_check_change_answer(result))
+			return NULL;
 		if (!sent_owner)
 		{
 			g_autofree gchar *shown = NULL;
@@ -1644,7 +1662,9 @@ cmd_repo_create(
 	if (pending->len == 0 && owner == NULL &&
 	    !gctl_cmd_check_change_answer(result))
 		goto out;
-	g_print("%s", gctl_command_result_get_stdout(result));
+	if (!gctl_app_get_dry_run(app))
+		gctl_cmd_print_change_answer(app, forge,
+			GCTL_RESOURCE_KIND_REPO, result);
 	if (pending->len == 0 &&
 	    (owner == NULL || gctl_app_get_dry_run(app)))
 	{
@@ -1713,7 +1733,8 @@ cmd_repo_create(
 	}
 
 	if (!repo_setup_mirrors(app, opt_mirror_to, created, sync_on_commit,
-	                        is_private, is_public, mirror_branch_filter))
+	                        is_private, is_public, mirror_branch_filter,
+	                        TRUE))
 		ret = 1;
 
 	if ((clone_after || clone_ssh) &&
@@ -2210,6 +2231,7 @@ infer_service_from_forge(GctlForgeType forge_type)
  * @user_url: whether @base is the user's URL, and not made of an ssh one
  * @clone_url: (nullable): the user's URL of the one repository, without
  *     user info; a plain git server may know no other spelling
+ * @no_token: whether there is no credential for @host at all
  *
  * What one or all migrations of a run have in common.
  */
@@ -2224,6 +2246,7 @@ typedef struct {
 	const gchar   *service;
 	gboolean       user_url;
 	gchar         *clone_url;
+	gboolean       no_token;
 } MigrateSource;
 
 static void
@@ -2419,6 +2442,7 @@ migrate_source_init(
 	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *problem = NULL;
 	g_autofree gchar *shown_host = NULL;
+	g_autofree gchar *prefix = NULL;
 	const gchar *scheme;
 
 	source->forge_type = forge_type;
@@ -2464,16 +2488,19 @@ migrate_source_init(
 		g_autofree gchar *lower = NULL;
 		g_autofree gchar *literal = NULL;
 		const gchar *path;
+		const gchar *name;
 
+		/* @host can be HOST:PORT */
+		name = g_uri_get_host(uri);
 		lower = g_ascii_strdown(scheme, -1);
-		if (strchr(host, ':') != NULL)
-			literal = g_strdup_printf("[%s]", host);
+		if (strchr(name, ':') != NULL)
+			literal = g_strdup_printf("[%s]", name);
 		source->base = g_uri_get_port(uri) >= 0
 			? g_strdup_printf("%s://%s:%d", lower,
-			                  literal != NULL ? literal : host,
+			                  literal != NULL ? literal : name,
 			                  g_uri_get_port(uri))
 			: g_strdup_printf("%s://%s", lower,
-			                  literal != NULL ? literal : host);
+			                  literal != NULL ? literal : name);
 		path = strchr(strstr(url, "://") + 3, '/');
 		if (repo != NULL && path != NULL)
 			source->clone_url = g_strconcat(source->base, path,
@@ -2481,6 +2508,18 @@ migrate_source_init(
 		source->user_url = TRUE;
 		source->user = g_strdup(g_uri_get_user(uri));
 		source->password = g_strdup(g_uri_get_password(uri));
+	}
+
+	/* the pages, and so the clone URLs, can be below a path */
+	prefix = gctl_config_dup_web_prefix(gctl_app_get_config(app),
+		forge_type, source->host);
+	if (prefix != NULL)
+	{
+		gchar *base;
+
+		base = g_strconcat(source->base, "/", prefix, NULL);
+		g_free(source->base);
+		source->base = base;
 	}
 
 	if (opt_migrate_token_src != NULL)
@@ -2493,7 +2532,10 @@ migrate_source_init(
 	                                &source->token))
 		return FALSE;
 	if (source->token == NULL)
+	{
+		source->no_token = source->password == NULL;
 		return TRUE;
+	}
 	/* as the user wrote it; for ssh, the https address made of it */
 	problem = source->password != NULL
 		? g_strdup("the URL has a password of its own")
@@ -2714,6 +2756,9 @@ migrate_one(
 		g_hash_table_insert(params, g_strdup("source_token"),
 		                    g_strdup(token));
 	}
+	else if (!source_public && source->no_token)
+		gctl_cmd_note_api_token(app, source->forge_type,
+		                        source->host, "give --token");
 	if (source->user != NULL)
 		g_hash_table_insert(params, g_strdup("source_user"),
 		                    g_strdup(source->user));
@@ -2988,6 +3033,53 @@ mass_list(
 }
 
 /*
+ * mass_is_own:
+ * @app: the #GctlApp instance
+ * @context: the source's owner, for the request
+ * @owner: that owner
+ *
+ * GITCTL_USER can name several accounts, and the token is of one.  The
+ * list of its repositories has only a few of another account's.
+ *
+ * Returns: %FALSE if the token is known to be of another account than
+ *     @owner
+ */
+static gboolean
+mass_is_own(
+	GctlApp          *app,
+	GctlForgeContext *context,
+	const gchar      *owner
+){
+	g_autoptr(GctlHttpRequest) request = NULL;
+	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	GctlForgeType forge_type;
+	JsonNode *root;
+	const gchar *text;
+	const gchar *login;
+
+	if (gctl_app_get_dry_run(app))
+		return TRUE;
+	forge_type = gctl_forge_context_get_forge_type(context);
+	request = gctl_api_make_request(forge_type, context, "GET", "/user",
+	                                NULL, NULL);
+	result = gctl_http_client_send(gctl_app_get_http_client(app), request,
+	                               forge_type, NULL);
+	/* the token may not be allowed to ask */
+	if (result == NULL || gctl_command_result_get_exit_code(result) != 0)
+		return TRUE;
+
+	parser = json_parser_new();
+	text = gctl_command_result_get_stdout(result);
+	root = text != NULL &&
+		json_parser_load_from_data(parser, text, -1, NULL)
+		? json_parser_get_root(parser) : NULL;
+	login = root != NULL && JSON_NODE_HOLDS_OBJECT(root)
+		? json_string_member(json_node_get_object(root), "login") : NULL;
+	return login == NULL || g_ascii_strcasecmp(login, owner) == 0;
+}
+
+/*
  * mass_mirror_urls:
  * @repo: a repository name
  *
@@ -3043,6 +3135,7 @@ cmd_repo_mass_migrate(
 	g_autofree gchar *host = NULL;
 	g_autofree gchar *owner = NULL;
 	g_autofree gchar *back_token = NULL;
+	g_autofree gchar *prefix = NULL;
 	g_autofree gchar *problem = NULL;
 	g_autoptr(GctlForgeContext) context = NULL;
 	GctlForgeType source_type;
@@ -3074,7 +3167,10 @@ cmd_repo_mass_migrate(
 		return 1;
 	}
 	/* a repository's URL is no order to copy all those next to it */
-	parts = g_strsplit(g_uri_get_path(uri), "/", -1);
+	prefix = gctl_config_dup_web_prefix(gctl_app_get_config(app),
+		source_type, host);
+	parts = g_strsplit(gctl_skip_path_prefix(g_uri_get_path(uri), prefix),
+		"/", -1);
 	for (i = 0, n_parts = 0; parts[i] != NULL; i++)
 		n_parts += parts[i][0] != '\0';
 	if (n_parts > 1 && source_type != GCTL_FORGE_TYPE_GITLAB)
@@ -3114,7 +3210,7 @@ cmd_repo_mass_migrate(
 		g_autofree gchar *to_repo = NULL;
 		g_autofree gchar *shown = NULL;
 
-		if (gctl_cmd_parse_mirror_url(sample_urls[i], &to_host,
+		if (gctl_cmd_parse_forge_url(app, sample_urls[i], &to_host,
 		                              &to_owner, &to_repo))
 			continue;
 		shown = gctl_url_for_message(opt_migrate_mirror_to[i]);
@@ -3138,6 +3234,7 @@ cmd_repo_mass_migrate(
 	context = gctl_cmd_repo_context_new(app, source_type, NULL, owner,
 	                                    NULL, host);
 	migrate_read_source(app, context, TRUE);
+	own = own && mass_is_own(app, context, owner);
 	repos = mass_list(app, &source, context, own);
 	if (repos != NULL && repos->len == 0 && own &&
 	    !gctl_app_get_dry_run(app))
@@ -3211,7 +3308,7 @@ cmd_repo_mass_migrate(
 		if (!repo_setup_mirrors(app, urls, created,
 		                        opt_migrate_sync_on_commit,
 		                        make_private, opt_migrate_public,
-		                        mirror_branch_filter))
+		                        mirror_branch_filter, FALSE))
 			ret = 1;
 	}
 
@@ -3274,10 +3371,23 @@ cmd_repo_migrate_native(
 	    !repo_check_mirror_hosts(app, opt_migrate_mirror_to))
 		return 1;
 
-	/* a copy must not show what the source hides */
+	/*
+	 * A copy must not show what the source hides.  With --public or
+	 * --private the answer still says whether a token is needed: one that
+	 * is not could bring confidential issues into the copy.
+	 */
 	source_public = FALSE;
 	make_private = opt_migrate_private;
-	if (!opt_migrate_private && !opt_migrate_public)
+	if (opt_migrate_private || opt_migrate_public)
+	{
+		g_autofree gchar *reason = NULL;
+
+		if (source.token != NULL && opt_migrate_token_src == NULL)
+			source_public = migrate_source_visibility(app, &source,
+				source_repo, &reason) ==
+				GCTL_REPO_VISIBILITY_PUBLIC;
+	}
+	else
 	{
 		g_autofree gchar *reason = NULL;
 
@@ -3322,7 +3432,8 @@ cmd_repo_migrate_native(
 	/* a private repository's mirror has to be private too */
 	return repo_setup_mirrors(app, opt_migrate_mirror_to, created,
 	                          opt_migrate_sync_on_commit, make_private,
-	                          opt_migrate_public, mirror_branch_filter) &&
+	                          opt_migrate_public, mirror_branch_filter,
+	                          FALSE) &&
 		has_back ? 0 : 1;
 }
 
@@ -3361,7 +3472,6 @@ cmd_repo_migrate(
 	const gchar *source_url;
 	g_autofree gchar *shown_source = NULL;
 	g_autofree gchar *shown_name = NULL;
-	g_autofree gchar *back_token = NULL;
 	const gchar *dest_owner;
 	const gchar *dest_host;
 	g_autofree gchar *repo_name = NULL;
@@ -3525,6 +3635,17 @@ cmd_repo_migrate(
 		ret = 1;
 		goto cleanup;
 	}
+	if (opt_migrate_mirror_back && !migrate_is_native(dest_forge_type))
+	{
+		g_printerr("error: --mirror-back is not possible with --to %s: "
+		           "the new repository is blank, and a mirror of it "
+		           "would delete the branches and tags of the source. "
+		           "Push to the new repository first, and then use "
+		           "'mirror add'\n",
+		           gctl_forge_type_to_string(dest_forge_type));
+		ret = 1;
+		goto cleanup;
+	}
 	if (opt_migrate_mass)
 	{
 		ret = cmd_repo_mass_migrate(app, source_url, dest_forge);
@@ -3532,7 +3653,7 @@ cmd_repo_migrate(
 	}
 
 	/* Parse the source URL to extract host, owner, repo name */
-	if (!gctl_cmd_parse_mirror_url(source_url, &source_host,
+	if (!gctl_cmd_parse_forge_url(app, source_url, &source_host,
 	                               &source_owner, &source_repo))
 	{
 		g_printerr("error: could not parse source URL '%s': %s\n",
@@ -3607,16 +3728,6 @@ cmd_repo_migrate(
 		goto cleanup;
 	}
 
-	/* --mirror-back signs in to the source with its host's token */
-	if (opt_migrate_mirror_back &&
-	    !gctl_cmd_choose_mirror_password(app, source_forge_type,
-	        source_host, source_url,
-	        "add the mirror with 'mirror add --token' and not with "
-	        "--mirror-back", &back_token))
-	{
-		ret = 1;
-		goto cleanup;
-	}
 	if (!gctl_cmd_check_host_token(app, dest_forge_type, dest_host) ||
 	    !repo_check_mirror_hosts(app, opt_migrate_mirror_to))
 	{
@@ -3687,8 +3798,6 @@ cmd_repo_migrate(
 		if (opt_migrate_private || opt_migrate_public)
 			g_string_append(pending, "visibility, ");
 		after_visibility = pending->len;
-		if (opt_migrate_mirror_back)
-			g_string_append(pending, "mirror back, ");
 		if (opt_migrate_mirror_to != NULL)
 			g_string_append(pending, "push mirrors, ");
 		g_string_append(pending, "clone and push");
@@ -3730,25 +3839,12 @@ cmd_repo_migrate(
 			           "GitHub. Make sure of it before you push a "
 			           "private source, or use --private\n");
 
-		/*
-		 * --mirror-back: the source exists already, so only the
-		 * push mirror on the new repository is added, with the
-		 * source's user name.
-		 */
-		if (opt_migrate_mirror_back &&
-		    !repo_add_push_mirror(app, created, source_url,
-		                          source_owner,
-		                          back_token,
-		                          opt_migrate_sync_on_commit,
-		                          mirror_branch_filter))
-			ret = 1;
-
 		/* --mirror-to: push mirrors to additional destinations */
 		if (!repo_setup_mirrors(app, opt_migrate_mirror_to, created,
 		                        opt_migrate_sync_on_commit,
 		                        opt_migrate_private,
 		                        opt_migrate_public,
-		                        mirror_branch_filter))
+		                        mirror_branch_filter, TRUE))
 			ret = 1;
 	}
 

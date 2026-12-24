@@ -227,6 +227,15 @@ gctl_cmd_print_permanent(
 	g_printerr("warning: this will PERMANENTLY %s '%s'\n", action, shown);
 }
 
+/*
+ * gctl_cmd_config_set_format_given:
+ *
+ * Says that the output format is from an option on the command line.  Only
+ * then do `config list` and `config get` use it.
+ */
+void
+gctl_cmd_config_set_format_given(void);
+
 /**
  * GctlCmdGlobalsApplyFunc:
  * @user_data: the data given to gctl_cmd_set_verb_globals()
@@ -837,6 +846,59 @@ gboolean
 gctl_cmd_check_change_answer(const GctlCommandResult *result);
 
 /*
+ * gctl_cmd_set_output_chosen:
+ *
+ * Notes that the user gave --output or GITCTL_OUTPUT.  The "output" of a
+ * configuration file is only the default for lists and `get`.
+ */
+void
+gctl_cmd_set_output_chosen(void);
+
+/*
+ * gctl_cmd_collect_change_answers:
+ *
+ * With an --output, gctl_cmd_print_change_answer() keeps the resources from
+ * here on for gctl_cmd_print_collected_answers(), so that the answers to
+ * several requests are one list.
+ */
+void
+gctl_cmd_collect_change_answers(void);
+
+/*
+ * gctl_cmd_print_collected_answers:
+ * @app: the #GctlApp instance
+ * @kind: the kind of what was changed
+ *
+ * Prints what gctl_cmd_collect_change_answers() has kept, if anything.
+ */
+void
+gctl_cmd_print_collected_answers(
+	GctlApp          *app,
+	GctlResourceKind  kind
+);
+
+/*
+ * gctl_cmd_print_change_answer:
+ * @app: the #GctlApp instance
+ * @forge: the forge module
+ * @kind: the kind of what was changed
+ * @result: the answer to the request
+ *
+ * With an --output the answer is printed as `get` prints a resource of
+ * @kind.  Nothing goes to stdout then if it is empty or something else,
+ * such as a comment.  Without --output it is printed as it came, but for
+ * the "runners_token" of a GitLab project.  Checks nothing, see
+ * gctl_cmd_check_change_answer(), and is not for a dry run.
+ */
+void
+gctl_cmd_print_change_answer(
+	GctlApp                 *app,
+	GctlForge               *forge,
+	GctlResourceKind         kind,
+	const GctlCommandResult *result
+);
+
+/*
  * gctl_cmd_fetch_endpoint:
  * @app: the #GctlApp instance
  * @forge: the forge module
@@ -1031,6 +1093,28 @@ gctl_cmd_parse_mirror_url(
 );
 
 /*
+ * gctl_cmd_parse_forge_url:
+ * @app: the #GctlApp instance
+ * @url: a repository's URL
+ * @out_host: (out) (transfer full): its host
+ * @out_owner: (out) (transfer full): its owner or nested namespace
+ * @out_repo: (out) (transfer full): its name
+ *
+ * Like gctl_cmd_parse_mirror_url(), but the path that the config's forge
+ * is installed below is not a part of the owner.
+ *
+ * Returns: %TRUE if @url names a repository
+ */
+gboolean
+gctl_cmd_parse_forge_url(
+	GctlApp      *app,
+	const gchar  *url,
+	gchar       **out_host,
+	gchar       **out_owner,
+	gchar       **out_repo
+);
+
+/*
  * gctl_cmd_host_has_address:
  * @config: the #GctlConfig
  * @forge_type: the forge of @host
@@ -1190,6 +1274,12 @@ typedef enum {
  * @owner: its owner or nested namespace
  * @repo: its repository name
  * @visibility: what the repository has to be
+ * @source: the repository to mirror from
+ * @must_be_new: whether @source is known to be still empty
+ *
+ * A mirror of an empty repository would delete what the destination has.
+ * If that was there before, @source is asked whether it is empty, unless
+ * @must_be_new says so already, and there is no mirror then.
  *
  * Creates the destination of a push mirror and sees to its visibility.
  * If the config does not say that the API it names for @host is that of
@@ -1208,7 +1298,9 @@ gctl_cmd_prepare_mirror_destination(
 	const gchar        *host,
 	const gchar        *owner,
 	const gchar        *repo,
-	GctlDestVisibility  visibility
+	GctlDestVisibility  visibility,
+	GctlForgeContext   *source,
+	gboolean            must_be_new
 );
 
 /**
@@ -1368,6 +1460,27 @@ gctl_cmd_choose_mirror_password(
 	const gchar    *url,
 	const gchar    *instead,
 	gchar         **out_token
+);
+
+/*
+ * gctl_cmd_note_api_token:
+ * @app: the #GctlApp instance
+ * @forge_type: forge of @host
+ * @host: a host that no credential was found for
+ * @option: how else the user can give one, after "or "
+ *
+ * The token under forges.NAME is for gitctl's own requests, and no other
+ * server gets it.  Says so if there is one for @host, since a mirror or a
+ * migration without a credential would fail later and elsewhere.
+ *
+ * Returns: whether there is such a token
+ */
+gboolean
+gctl_cmd_note_api_token(
+	GctlApp        *app,
+	GctlForgeType   forge_type,
+	const gchar    *host,
+	const gchar    *option
 );
 
 /**

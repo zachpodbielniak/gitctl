@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-remote-url-private.h"
 #include "core/gitctl-redact-private.h"
 
@@ -419,6 +420,7 @@ parse_ssh_url(
  *
  * Parses URLs of the form:
  *   ssh://git@github.com/owner/repo.git
+ *   git://github.com/owner/repo.git
  *   ssh://git@host:2222/owner/repo.git
  *   ssh://host/owner/repo.git
  *
@@ -480,6 +482,25 @@ parse_ssh_scheme_url(
 }
 
 /*
+ * url_scheme:
+ * @url: a remote URL
+ *
+ * Returns: (transfer full) (nullable): what is before "://", or %NULL for
+ *     an scp-style remote or a path, which can have "://" further on
+ */
+static gchar *
+url_scheme(const gchar *url)
+{
+	const gchar *p;
+
+	for (p = url; g_ascii_isalnum(*p) || *p == '+' || *p == '-' ||
+	              *p == '.'; p++)
+		;
+	return p > url && g_str_has_prefix(p, "://")
+		? g_strndup(url, (gsize)(p - url)) : NULL;
+}
+
+/*
  * parse_any_url:
  * @url: the raw remote URL string
  * @out_host: (out) (transfer full): the hostname
@@ -487,7 +508,9 @@ parse_ssh_scheme_url(
  * @out_repo: (out) (transfer full): the repository name
  * @error: return location for a #GError
  *
- * Dispatches to the appropriate URL parser based on the URL scheme.
+ * Dispatches to the appropriate URL parser based on the URL scheme.  The
+ * schemes are those of git: `git+ssh` and `ssh+git` are old names of
+ * `ssh`, and a `file` URL is a local path.
  *
  * Returns: %TRUE on success
  */
@@ -499,26 +522,30 @@ parse_any_url(
 	gchar       **out_repo,
 	GError      **error
 ){
+	static const gchar * const host_schemes[] = {
+		"ssh", "git+ssh", "ssh+git", "git", NULL
+	};
 	g_autofree gchar *shown = NULL;
+	g_autofree gchar *scheme = NULL;
 
-	if (g_str_has_prefix(url, "https://") ||
-	    g_str_has_prefix(url, "http://"))
-	{
+	scheme = url_scheme(url);
+	if (g_strcmp0(scheme, "https") == 0 || g_strcmp0(scheme, "http") == 0)
 		return parse_https_url(url, out_host, out_owner, out_repo, error);
-	}
 
-	/* ssh:// scheme URLs (may include port) */
-	if (g_str_has_prefix(url, "ssh://"))
-	{
+	/* these may include a port, which is not the one of the API */
+	if (scheme != NULL && g_strv_contains(host_schemes, scheme))
 		return parse_ssh_scheme_url(url, out_host, out_owner, out_repo, error);
-	}
 
 	/* scp-style "[user@]host:path"; parse_ssh_url rejects local paths */
-	if (strchr(url, ':') != NULL) {
+	if (scheme == NULL && strchr(url, ':') != NULL)
 		return parse_ssh_url(url, out_host, out_owner, out_repo, error);
-	}
 
 	shown = gctl_url_for_message(url);
+	if (scheme == NULL || g_strcmp0(scheme, "file") == 0) {
+		g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
+		            "Remote is a local path, not a URL: %s", shown);
+		return FALSE;
+	}
 	g_set_error(error, GCTL_ERROR, GCTL_ERROR_FORGE_DETECT,
 	            "Unrecognized remote URL format: %s", shown);
 	return FALSE;
@@ -720,6 +747,79 @@ resolve_forced_host(
 	return ctx;
 }
 
+/*
+ * read_unusable_remote:
+ * @self: a #GctlContextResolver with a forced forge
+ * @remote_name: the name of the remote
+ * @url: (inout) (transfer full) (nullable): its URL
+ * @host: (out) (transfer full) (nullable): the host, if @url has one
+ * @reason: why no repository can be read from @url
+ *
+ * The user named the forge, so a remote that names no repository of one
+ * does not stop the command.  A URL with a host still says which server
+ * the checkout is from.  Without one, such as a local path, there is as
+ * good as no remote, and @url is set to %NULL.
+ *
+ * Without --repo a note says why the repository is not known.
+ */
+static void
+read_unusable_remote(
+	GctlContextResolver  *self,
+	const gchar          *remote_name,
+	gchar               **url,
+	gchar               **host,
+	const GError         *reason
+){
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *longer = NULL;
+
+	/* one with only the owner or the name missing */
+	longer = g_strconcat(*url, "/owner/repo", NULL);
+	if (!parse_any_url(longer, host, &owner, &repo, NULL))
+		g_clear_pointer(url, g_free);
+
+	if (self->forced_owner == NULL || self->forced_repo == NULL) {
+		g_autofree gchar *shown = NULL;
+
+		shown = gctl_arg_for_message(remote_name);
+		g_printerr("note: the remote '%s' names no repository of a "
+		           "forge, so it is not used as one: %s\n",
+		           shown, reason->message);
+	}
+}
+
+/*
+ * strip_web_prefix:
+ * @self: a #GctlContextResolver
+ * @forge_type: the forge of @host
+ * @host: (nullable): the host of the remote
+ * @url: the remote URL
+ * @owner: (inout) (transfer full): the owner read from it
+ *
+ * Takes the path a forge is installed below off the owner, as in
+ * https://HOST/gitlab/group/repo.  Over SSH there is no such path.
+ */
+static void
+strip_web_prefix(
+	GctlContextResolver  *self,
+	GctlForgeType         forge_type,
+	const gchar          *host,
+	const gchar          *url,
+	gchar               **owner
+){
+	g_autofree gchar *prefix = NULL;
+	gchar *rest;
+
+	if (!g_str_has_prefix(url, "https://") &&
+	    !g_str_has_prefix(url, "http://"))
+		return;
+	prefix = gctl_config_dup_web_prefix(self->config, forge_type, host);
+	rest = g_strdup(gctl_skip_path_prefix(*owner, prefix));
+	g_free(*owner);
+	*owner = rest;
+}
+
 GctlForgeContext *
 gctl_context_resolver_resolve(
 	GctlContextResolver  *self,
@@ -744,9 +844,22 @@ gctl_context_resolver_resolve(
 	url = run_git_remote_get_url(remote_name, error);
 
 	if (url != NULL) {
+		g_autoptr(GError) unusable = NULL;
+
 		/* Step 2: Parse host, owner, repo from the URL */
-		if (!gctl_parse_remote_url(url, &host, &owner, &repo, error))
-			return NULL;
+		if (!gctl_parse_remote_url(url, &host, &owner, &repo,
+		                           &unusable)) {
+			if (self->forced_forge == GCTL_FORGE_TYPE_UNKNOWN) {
+				g_propagate_error(error,
+					(GError *)g_steal_pointer(&unusable));
+				return NULL;
+			}
+			read_unusable_remote(self, remote_name, &url, &host,
+			                     unusable);
+		}
+		if (host != NULL)
+			gctl_config_name_host_with_port(self->config,
+				self->forced_forge, url, &host);
 	} else {
 		g_autoptr(GError) reason = NULL;
 
@@ -758,18 +871,6 @@ gctl_context_resolver_resolve(
 				(GError *)g_steal_pointer(&reason));
 			return NULL;
 		}
-	}
-
-	/* Step 2.5: Override owner/repo if --repo was specified */
-	if (self->forced_owner != NULL)
-	{
-		g_free(owner);
-		owner = g_strdup(self->forced_owner);
-	}
-	if (self->forced_repo != NULL)
-	{
-		g_free(repo);
-		repo = g_strdup(self->forced_repo);
 	}
 
 	/* Step 3: Determine forge type */
@@ -881,7 +982,19 @@ gctl_context_resolver_resolve(
 		}
 	}
 
-	/* Step 4: Get CLI tool path */
+	/* Step 4: The repository, which --repo names before the remote */
+	if (url != NULL && owner != NULL)
+		strip_web_prefix(self, forge_type, host, url, &owner);
+	if (self->forced_owner != NULL)
+	{
+		g_free(owner);
+		owner = g_strdup(self->forced_owner);
+	}
+	if (self->forced_repo != NULL)
+	{
+		g_free(repo);
+		repo = g_strdup(self->forced_repo);
+	}
 
 	/* Step 5: Build the forge context boxed type */
 	ctx = gctl_forge_context_new(

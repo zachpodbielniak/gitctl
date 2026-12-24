@@ -203,7 +203,11 @@ compare_jobs(
  * @forge: the forge module
  * @context: the repository
  * @job_id: the id of a job
- * @end_line: whether to add a line break if the log does not end in one
+ * @name: the name of the job, for messages
+ * @is_one_of_many: whether to print @name above the log, and a line break
+ *     after a log that does not end in one
+ * @was_cancelled: whether the job was cancelled, maybe before it began: it
+ *     is no error then if there is no log
  *
  * Returns: 0 on success, 1 on error
  */
@@ -213,22 +217,51 @@ print_job_log(
 	GctlForge        *forge,
 	GctlForgeContext *context,
 	const gchar      *job_id,
-	gboolean          end_line
+	const gchar      *name,
+	gboolean          is_one_of_many,
+	gboolean          was_cancelled
 ){
 	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GctlHttpRequest) request = NULL;
 	g_autoptr(GctlCommandResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	GctlHttpPage page;
 	const gchar *text;
 
 	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_hash_table_insert(params, g_strdup("number"), g_strdup(job_id));
-	result = gctl_cmd_send_verb(app, forge, context,
-		GCTL_RESOURCE_KIND_CI, GCTL_VERB_LOG, params);
-	if (result == NULL)
+	memset(&page, 0, sizeof page);
+	if (gctl_cmd_check_target(context, GCTL_RESOURCE_KIND_CI, GCTL_VERB_LOG,
+	                          params, &error))
+		request = gctl_forge_build_request(forge,
+			GCTL_RESOURCE_KIND_CI, GCTL_VERB_LOG, context, params,
+			&error);
+	if (request != NULL)
+		result = gctl_http_client_send_for_page(
+			gctl_app_get_http_client(app), request,
+			gctl_forge_get_forge_type(forge), &page, &error);
+
+	if (was_cancelled && result != NULL && page.status == 404) {
+		g_printerr("note: no log of the job '%s': it was cancelled\n",
+		           name);
+		return 0;
+	}
+	if (is_one_of_many)
+		g_print("==> %s <==\n", name);
+	if (result == NULL) {
+		g_printerr("error: %s\n", error->message);
 		return 1;
+	}
+	if (gctl_command_result_get_exit_code(result) != 0) {
+		text = gctl_command_result_get_stderr(result);
+		g_printerr("error: %s\n", text != NULL && text[0] != '\0'
+			? text : "the log could not be read");
+		return 1;
+	}
 	gctl_output_write_answer(gctl_command_result_get_stdout_bytes(result),
 	                         gctl_command_result_get_stdout(result));
 	text = gctl_command_result_get_stdout(result);
-	if (end_line && text != NULL && text[0] != '\0' &&
+	if (is_one_of_many && text != NULL && text[0] != '\0' &&
 	    !g_str_has_suffix(text, "\n"))
 		g_print("\n");
 	return 0;
@@ -311,12 +344,12 @@ print_run_logs(
 			           shown, state);
 			continue;
 		}
-		if (jobs->len > 1)
-			g_print("==> %s <==\n", shown);
 		job_id = g_strdup_printf("%" G_GINT64_FORMAT,
 			json_object_get_int_member_with_default(job, "id", 0));
-		if (print_job_log(app, forge, context, job_id,
-		                  jobs->len > 1) != 0)
+		if (print_job_log(app, forge, context, job_id, shown,
+		                  jobs->len > 1,
+		                  g_strcmp0(state, "cancelled") == 0 ||
+		                  g_strcmp0(state, "canceled") == 0) != 0)
 			status = 1;
 	}
 	return status;
@@ -380,7 +413,7 @@ cmd_ci_log(
 	}
 
 	return job_id != NULL
-		? print_job_log(app, forge, context, job_id, FALSE)
+		? print_job_log(app, forge, context, job_id, NULL, FALSE, FALSE)
 		: print_run_logs(app, forge, context, argv[1]);
 }
 

@@ -20,6 +20,7 @@
 #include <libsoup/soup.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -34,6 +35,9 @@ typedef struct {
 	gchar       *dir;		/* everything of the test */
 	gchar       *repo;		/* the working directory */
 	const gchar *pager;		/* $PAGER */
+	const gchar *locale;		/* LC_ALL, or NULL for C.UTF-8 */
+	const gchar *output;		/* $GITCTL_OUTPUT, or NULL */
+	guint        columns;		/* of the terminal, or 0 for 80 */
 	gint         out_fd;		/* stdout of the next run, or -1 */
 	gboolean     merge;		/* stderr goes to out_fd too */
 	gchar       *out;		/* stdout, if out_fd was -1 */
@@ -90,6 +94,14 @@ run_git(Fixture *fx, ...)
 	g_assert_no_error(error);
 }
 
+/* Makes the repository one of the fake GitLab, not of the Forgejo. */
+static void
+use_gitlab(Fixture *fx)
+{
+	run_git(fx, "remote", "set-url", "origin",
+	        "https://gl.fake.test/me/thing.git", NULL);
+}
+
 /* Adds an empty commit. */
 static void
 add_commit(Fixture *fx, const gchar *author, const gchar *message)
@@ -129,7 +141,12 @@ fixture_setup(Fixture *fx, gconstpointer data)
 		"  forgejo:\n"
 		"    hosts: [git.fake.test]\n"
 		"    default_host: git.fake.test\n"
-		"    api_url: http://127.0.0.1:%d/api/v1\n",
+		"    api_url: http://127.0.0.1:%d/api/v1\n"
+		"  gitlab:\n"
+		"    hosts: [gl.fake.test]\n"
+		"    default_host: gl.fake.test\n"
+		"    api_url: http://127.0.0.1:%d/api/v4\n",
+		g_uri_get_port((GUri *)uris->data),
 		g_uri_get_port((GUri *)uris->data));
 	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
 	g_file_set_contents(config_path, config, -1, &error);
@@ -179,6 +196,7 @@ run_gitctl(Fixture *fx, const gchar *line)
 	g_autoptr(GAsyncResult) res = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *xdg = NULL;
+	g_autofree gchar *path = NULL;
 	g_autofree gchar *command = NULL;
 	g_auto(GStrv) argv = NULL;
 	g_auto(GStrv) env = NULL;
@@ -189,11 +207,15 @@ run_gitctl(Fixture *fx, const gchar *line)
 
 	/* nothing of the user's: no token, no GITCTL_OUTPUT */
 	xdg = g_build_filename(fx->dir, "xdg", NULL);
-	env = g_environ_setenv(NULL, "PATH", g_getenv("PATH"), TRUE);
+	path = g_strconcat(fx->dir, "/bin:", g_getenv("PATH"), NULL);
+	env = g_environ_setenv(NULL, "PATH", path, TRUE);
 	env = g_environ_setenv(env, "HOME", fx->dir, TRUE);
 	env = g_environ_setenv(env, "XDG_CONFIG_HOME", xdg, TRUE);
 	env = g_environ_setenv(env, "GIT_CONFIG_GLOBAL", "/dev/null", TRUE);
-	env = g_environ_setenv(env, "LC_ALL", "C.UTF-8", TRUE);
+	env = g_environ_setenv(env, "LC_ALL",
+		fx->locale != NULL ? fx->locale : "C.UTF-8", TRUE);
+	if (fx->output != NULL)
+		env = g_environ_setenv(env, "GITCTL_OUTPUT", fx->output, TRUE);
 	env = g_environ_setenv(env, "TERM", "dumb", TRUE);
 	if (g_getenv("LD_LIBRARY_PATH") != NULL)
 		env = g_environ_setenv(env, "LD_LIBRARY_PATH",
@@ -245,6 +267,7 @@ static void
 run_on_terminal(Fixture *fx, const gchar *line)
 {
 	struct termios mode;
+	struct winsize size = { 0 };
 	GString *seen;
 	gchar buffer[4096];
 	gint master;
@@ -261,6 +284,10 @@ run_on_terminal(Fixture *fx, const gchar *line)
 	g_assert_cmpint(tcgetattr(slave, &mode), ==, 0);
 	cfmakeraw(&mode);
 	g_assert_cmpint(tcsetattr(slave, TCSANOW, &mode), ==, 0);
+
+	size.ws_row = 24;
+	size.ws_col = (gushort)(fx->columns != 0 ? fx->columns : 80);
+	g_assert_cmpint(ioctl(slave, TIOCSWINSZ, &size), ==, 0);
 
 	fx->out_fd = dup(slave);
 	run_gitctl(fx, line);
@@ -323,6 +350,47 @@ test_pager_missing(Fixture *fx, gconstpointer data)
 	g_assert_cmpint(fx->status, ==, 0);
 	g_assert_nonnull(strstr(fx->err, "cannot start the pager"));
 	g_assert_true(g_str_has_prefix(fx->out, "SHA,MESSAGE,AUTHOR,DATE\n"));
+	g_assert_nonnull(strstr(fx->out, ",one,Ann,"));
+}
+
+/* A pager that a signal ended may have shown nothing */
+static void
+test_pager_signal(Fixture *fx, gconstpointer data)
+{
+	add_commit(fx, "Ann", "one");
+	fx->pager = "kill -9 $$";
+	run_on_terminal(fx, "-o csv commit list --pager");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->err, "was ended by signal 9"));
+
+	/* what `head` in it does to the command before it */
+	fx->pager = "kill -PIPE $$";
+	run_on_terminal(fx, "-o csv commit list --pager");
+	g_assert_cmpstr(fx->err, ==, "");
+	fx->pager = "sh -c 'kill -PIPE $$'; exit $?";
+	run_on_terminal(fx, "-o csv commit list --pager");
+	g_assert_cmpstr(fx->err, ==, "");
+}
+
+/* A $PAGER of blanks is none, so less is run, here one of the test */
+static void
+test_pager_blank(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *bin = NULL;
+	g_autofree gchar *less = NULL;
+
+	bin = g_build_filename(fx->dir, "bin", NULL);
+	less = g_build_filename(bin, "less", NULL);
+	g_assert_cmpint(g_mkdir(bin, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(less,
+		"#!/bin/sh\necho LESS\ncat\n", -1, NULL));
+	g_assert_cmpint(g_chmod(less, 0700), ==, 0);
+
+	add_commit(fx, "Ann", "one");
+	fx->pager = "  \t";
+	run_on_terminal(fx, "-o csv commit list --pager");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_true(g_str_has_prefix(fx->out, "LESS\nSHA,"));
 	g_assert_nonnull(strstr(fx->out, ",one,Ann,"));
 }
 
@@ -492,6 +560,17 @@ test_commit_get_text(Fixture *fx, gconstpointer data)
 		"\n    line \\x1b]0;title\\x07\n    \n    last\n"));
 }
 
+/* The text is UTF-8, whatever git is told to print */
+static void
+test_commit_get_encoding(Fixture *fx, gconstpointer data)
+{
+	add_commit(fx, "Ann", "d\xc3\xa9");
+	run_git(fx, "config", "i18n.logOutputEncoding", "ISO-8859-1", NULL);
+	run_gitctl(fx, "commit get HEAD");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->out, "\n    d\xc3\xa9\n"));
+}
+
 /* ── status ───────────────────────────────────────────────────────── */
 
 #define TWO_ITEMS \
@@ -603,6 +682,273 @@ test_empty_list_csv(Fixture *fx, gconstpointer data)
 	g_assert_cmpstr(fx->out, ==, "NAME,COLOR,DESCRIPTION\n");
 }
 
+/* JSON, YAML and CSV are UTF-8 also where the console is not */
+static void
+test_data_locale(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *line = NULL;
+
+	add_commit(fx, "Ann", "d\xc3\xa9");
+	fx->answer = "[{\"number\":1,\"title\":\"\xe6\xbc\xa2 \xc3\xa9\"}]";
+	fx->locale = "C";
+	line = g_strconcat("pr list -o ", (const gchar *)data, NULL);
+	run_gitctl(fx, line);
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->out, "\xe6\xbc\xa2 \xc3\xa9"));
+
+	/* its commits are only in these two */
+	if (g_strcmp0((const gchar *)data, "csv") != 0) {
+		g_free(line);
+		line = g_strconcat("status -o ", (const gchar *)data, NULL);
+		run_gitctl(fx, line);
+		g_assert_nonnull(strstr(fx->out, "d\xc3\xa9"));
+	}
+
+	run_gitctl(fx, "pr list");
+	g_assert_nonnull(strstr(fx->out, "#1  ? ?  "));
+}
+
+/* ── Width of a table ─────────────────────────────────────────────── */
+
+/* Returns: the terminal columns of @line, without the colors in it */
+static guint
+line_width(const gchar *line)
+{
+	const gchar *p;
+	guint width;
+
+	width = 0;
+	for (p = line; *p != '\0'; p = g_utf8_next_char(p)) {
+		gunichar c;
+
+		if (*p == '\x1b') {
+			p += strcspn(p, "m");
+			continue;
+		}
+		c = g_utf8_get_char(p);
+		if (!g_unichar_iszerowidth(c))
+			width += g_unichar_iswide(c) ? 2 : 1;
+	}
+	return width;
+}
+
+/* A long title is cut between characters, and each row fits */
+static void
+test_table_truncate(Fixture *fx, gconstpointer data)
+{
+	static const gchar *pieces[] = {
+		"a", "\xc3\xa9", "\xe6\x97\xa5", "\xf0\x9f\x98\x80",
+		"e\xcc\x81", "x\xe6\x97\xa5"
+	};
+	g_autoptr(GString) answer = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint i;
+
+	answer = g_string_new("[");
+	for (i = 0; i < G_N_ELEMENTS(pieces); i++) {
+		gsize start;
+
+		g_string_append_printf(answer, "%s{\"id\":1,\"tag_name\":\"v\","
+			"\"created_at\":\"today\",\"name\":\"",
+			i > 0 ? "," : "");
+		start = answer->len;
+		while (answer->len < start + 1500)
+			g_string_append(answer, pieces[i]);
+		g_string_append(answer, "\"}");
+	}
+	g_string_append_c(answer, ']');
+	fx->answer = answer->str;
+	run_on_terminal(fx, "release list");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_true(g_utf8_validate(fx->out, -1, NULL));
+
+	lines = g_strsplit(fx->out, "\n", -1);
+	g_assert_cmpuint(g_strv_length(lines), ==,
+		G_N_ELEMENTS(pieces) + 2);
+	for (i = 0; i < G_N_ELEMENTS(pieces); i++) {
+		const gchar *end;
+
+		g_assert_true(g_str_has_suffix(lines[i + 1], "  today"));
+		end = strstr(lines[i + 1], "\xe2\x80\xa6");
+		g_assert_nonnull(end);
+		/* nothing of a character that has its accent cut off */
+		g_assert_false(g_str_has_suffix(pieces[i], "\x81") &&
+		               end[-1] == 'e');
+		g_assert_cmpuint(line_width(lines[i + 1]), ==, 80);
+	}
+}
+
+/* The last column is cut too, and two wide ones share it */
+static void
+test_table_shared(Fixture *fx, gconstpointer data)
+{
+	g_auto(GStrv) lines = NULL;
+	g_auto(GStrv) labels = NULL;
+
+	fx->columns = 60;
+	fx->answer = "[{\"id\":12345678901234,"
+		"\"title\":\"a rather long title of a key on a laptop\","
+		"\"fingerprint\":\"SHA256:"
+		"e15D97dJNyDoGIC4rlgEItLZwj4iHy12K1Gkt0B6nng\"}]";
+	run_on_terminal(fx, "key list");
+	lines = g_strsplit(fx->out, "\n", -1);
+	g_assert_cmpuint(line_width(lines[1]), ==, 60);
+	/* 60 - 14 - 4 is 42, so 21 for each */
+	g_assert_cmpstr(lines[1], ==, "12345678901234  "
+		"a rather long title \xe2\x80\xa6  "
+		"SHA256:e15D97dJNyDoG\xe2\x80\xa6");
+
+	fx->answer = "[{\"id\":1,\"name\":\"bug\",\"color\":\"ff0000\","
+		"\"description\":\"a description that is longer than "
+		"what this terminal has in columns\"}]";
+	run_on_terminal(fx, "label list");
+	labels = g_strsplit(fx->out, "\n", -1);
+	g_assert_cmpuint(line_width(labels[1]), ==, 60);
+	g_assert_true(g_str_has_suffix(labels[1], "\xe2\x80\xa6"));
+}
+
+/* ── The answer to a change ───────────────────────────────────────── */
+
+#define ISSUE_ANSWER \
+	"{\"id\":900,\"number\":5,\"title\":\"T\",\"state\":\"closed\"," \
+	"\"user\":{\"login\":\"u\"}}"
+
+typedef struct {
+	const gchar *line;
+	const gchar *variable;	/* GITCTL_OUTPUT, or NULL */
+	const gchar *answer;
+	const gchar *out;
+	const gchar *err;	/* a part of stderr, or NULL if it is empty */
+	gboolean     gitlab;
+} ChangeCase;
+
+static const ChangeCase change_csv = {
+	"issue close 5 -o csv", NULL, ISSUE_ANSWER,
+	"#,TITLE,STATE,AUTHOR\n#5,T,closed,u\n", NULL, FALSE
+};
+static const ChangeCase change_table = {
+	"-o table issue close 5", NULL, ISSUE_ANSWER,
+	"#   TITLE  STATE   AUTHOR\n#5  T      closed  u\n", NULL, FALSE
+};
+static const ChangeCase change_yaml = {
+	"issue close 5", "yaml", ISSUE_ANSWER,
+	"kind: issue\nnumber: 5\ntitle: T\nstate: closed\nauthor: u\n"
+	"extra:\n  id: '900'\n  mirror_id: '900'\n", NULL, FALSE
+};
+/* without --output it is what the forge said */
+static const ChangeCase change_raw = {
+	"issue close 5", NULL, ISSUE_ANSWER, ISSUE_ANSWER, NULL, FALSE
+};
+static const ChangeCase change_empty = {
+	"-o json issue close 5", NULL, "", "", NULL, FALSE
+};
+static const ChangeCase change_message = {
+	"-o json issue close 5", NULL, "{\"message\":\"ok\"}", "", NULL, FALSE
+};
+/* its id is no number of an issue */
+static const ChangeCase change_comment = {
+	"-o json issue comment 5 --body x", NULL,
+	"{\"id\":77,\"body\":\"x\"}", "", "has no form for --output", FALSE
+};
+static const ChangeCase change_token = {
+	"repo edit --description x", NULL,
+	"{\"id\":1,\"runners_token\":\"GR13SECRET\",\"name\":\"n\"}",
+	"{\"id\":1,\"name\":\"n\"}", NULL, TRUE
+};
+/* `api` is for what the forge sends */
+static const ChangeCase change_token_api = {
+	"api GET /x", NULL, "{\"runners_token\":\"GR13SECRET\"}",
+	"{\"runners_token\":\"GR13SECRET\"}", NULL, TRUE
+};
+
+static void
+test_change(Fixture *fx, gconstpointer data)
+{
+	const ChangeCase *c = data;
+
+	if (c->gitlab)
+		use_gitlab(fx);
+	fx->answer = c->answer;
+	fx->output = c->variable;
+	run_gitctl(fx, c->line);
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->out, ==, c->out);
+	if (c->err != NULL)
+		g_assert_nonnull(strstr(fx->err, c->err));
+	else
+		g_assert_cmpstr(fx->err, ==, "");
+}
+
+/* As `issue get` prints it */
+static void
+test_change_json(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *got = NULL;
+
+	fx->answer = ISSUE_ANSWER;
+	run_gitctl(fx, "-o json issue get 5");
+	got = g_strdup(fx->out);
+	g_assert_nonnull(strstr(got, "\"number\" : 5"));
+	run_gitctl(fx, "-o json issue close 5");
+	g_assert_cmpstr(fx->err, ==, "");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_cmpstr(fx->out, ==, got);
+}
+
+/* Two URLs are two documents of YAML */
+static void
+test_change_twice(Fixture *fx, gconstpointer data)
+{
+	fx->answer = "{\"remote_name\":\"m\",\"remote_address\":\"u\"}";
+	run_gitctl(fx, "-o yaml mirror add --url https://a.fake.test/x/y.git "
+		"--url https://b.fake.test/x/y.git");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_true(g_str_has_prefix(fx->out, "kind: mirror\n"));
+	g_assert_nonnull(strstr(fx->out, "\n---\nkind: mirror\n"));
+}
+
+/* The file's "output" is no choice for a change */
+static void
+test_change_config(Fixture *fx, gconstpointer data)
+{
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *more = NULL;
+
+	path = g_build_filename(fx->dir, "xdg", "gitctl", "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &config, NULL, NULL));
+	more = g_strconcat("output: csv\n", config, NULL);
+	g_assert_true(g_file_set_contents(path, more, -1, NULL));
+	fx->answer = ISSUE_ANSWER;
+	run_gitctl(fx, "issue close 5");
+	g_assert_cmpstr(fx->out, ==, ISSUE_ANSWER);
+	run_gitctl(fx, "issue get 5");
+	g_assert_cmpstr(fx->out, ==,
+		"#,TITLE,STATE,AUTHOR\n#5,T,closed,u\n");
+}
+
+/* A release of GitLab has no id, and 0 would look like one */
+static void
+test_no_number(Fixture *fx, gconstpointer data)
+{
+	fx->answer = "[{\"remote_name\":\"m\",\"remote_address\":\"u\"}]";
+	run_gitctl(fx, "-o yaml mirror list");
+	g_assert_true(g_str_has_prefix(fx->out,
+		"kind: mirror\ntitle: m\nstate: ok\n"));
+
+	/* one that has an id keeps it */
+	fx->answer = "[{\"id\":3,\"tag_name\":\"v1\"}]";
+	run_gitctl(fx, "-o yaml release list");
+	g_assert_nonnull(strstr(fx->out, "\nnumber: 3\n"));
+
+	use_gitlab(fx);
+	fx->answer = "[{\"tag_name\":\"v1\",\"name\":\"R\"}]";
+	run_gitctl(fx, "-o json release list");
+	g_assert_cmpint(fx->status, ==, 0);
+	g_assert_nonnull(strstr(fx->out, "\"tag\" : \"v1\""));
+	g_assert_null(strstr(fx->out, "\"number\""));
+}
+
 #define ADD(path, data, func) \
 	g_test_add("/cli-output/" path, Fixture, data, \
 		fixture_setup, func, fixture_teardown)
@@ -618,6 +964,8 @@ main(
 	ADD("pager/waits-forge", "label list --pager", test_pager_waits);
 	ADD("pager/quits-early", NULL, test_pager_quits_early);
 	ADD("pager/missing", NULL, test_pager_missing);
+	ADD("pager/signal", NULL, test_pager_signal);
+	ADD("pager/blank", NULL, test_pager_blank);
 	ADD("pager/not-for-nothing", NULL, test_pager_not_for_nothing);
 
 	ADD("full-disk/list", "label list", test_full_disk);
@@ -640,6 +988,7 @@ main(
 	ADD("commit/list-table", NULL, test_commit_list_table);
 	ADD("commit/list-branch", NULL, test_commit_list_branch);
 	ADD("commit/get-text", NULL, test_commit_get_text);
+	ADD("commit/get-encoding", NULL, test_commit_get_encoding);
 
 	ADD("status/json", NULL, test_status_json);
 	ADD("status/yaml", NULL, test_status_yaml);
@@ -651,7 +1000,28 @@ main(
 	ADD("answer/terminal", NULL, test_api_terminal);
 	ADD("answer/error-terminal", NULL, test_error_terminal);
 
+	ADD("answer/change-csv", &change_csv, test_change);
+	ADD("answer/change-table", &change_table, test_change);
+	ADD("answer/change-yaml-env", &change_yaml, test_change);
+	ADD("answer/change-raw", &change_raw, test_change);
+	ADD("answer/change-empty", &change_empty, test_change);
+	ADD("answer/change-message", &change_message, test_change);
+	ADD("answer/change-comment", &change_comment, test_change);
+	ADD("answer/change-token", &change_token, test_change);
+	ADD("answer/change-token-api", &change_token_api, test_change);
+	ADD("answer/change-json", NULL, test_change_json);
+	ADD("answer/change-twice", NULL, test_change_twice);
+	ADD("answer/change-config", NULL, test_change_config);
+
 	ADD("list/empty-csv", NULL, test_empty_list_csv);
+	ADD("list/no-number", NULL, test_no_number);
+
+	ADD("locale/json", "json", test_data_locale);
+	ADD("locale/yaml", "yaml", test_data_locale);
+	ADD("locale/csv", "csv", test_data_locale);
+
+	ADD("table/truncate", NULL, test_table_truncate);
+	ADD("table/shared", NULL, test_table_shared);
 
 	return g_test_run();
 }
