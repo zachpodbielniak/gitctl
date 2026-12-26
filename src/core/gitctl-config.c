@@ -2317,6 +2317,86 @@ gctl_config_get_token(
 }
 
 /*
+ * decode_fully:
+ * @path: an encoded path
+ *
+ * Decodes @path until nothing encoded is left in it: what a character
+ * completes ("%25" and "2e") is decoded at once, so one pass is enough.
+ * A '%' that encodes nothing stays, and so does "%00".
+ *
+ * Returns: (transfer full): the bytes, not always UTF-8
+ */
+static GString *
+decode_fully(const gchar *path)
+{
+	GString *out;
+	const gchar *p;
+
+	out = g_string_sized_new(strlen(path));
+	for (p = path; *p != '\0'; p++) {
+		g_string_append_c(out, *p);
+		while (out->len >= 3 && out->str[out->len - 3] == '%') {
+			gint high;
+			gint low;
+
+			high = g_ascii_xdigit_value(out->str[out->len - 2]);
+			low = g_ascii_xdigit_value(out->str[out->len - 1]);
+			if (high < 0 || low < 0 || high + low == 0)
+				break;
+			g_string_truncate(out, out->len - 3);
+			g_string_append_c(out, (gchar)(high * 16 + low));
+		}
+	}
+	return out;
+}
+
+gboolean
+gctl_config_path_has_dots(
+	const gchar *path,
+	gboolean     single
+){
+	/* '.', '/' and '\\' in more bytes than UTF-8 allows */
+	static const struct {
+		const gchar *bytes;
+		const gchar *means;
+	} overlong[] = {
+		{ "\xc0\xae", "." },
+		{ "\xc0\xaf", "/" },
+		{ "\xc1\x9c", "\\" },
+		{ "\xe0\x80\xae", "." },
+		{ "\xe0\x80\xaf", "/" },
+		{ "\xe0\x81\x9c", "\\" },
+		{ "\xf0\x80\x80\xae", "." },
+		{ "\xf0\x80\x80\xaf", "/" },
+		{ "\xf0\x80\x81\x9c", "\\" }
+	};
+	g_autofree gchar *once = NULL;
+	g_autoptr(GString) decoded = NULL;
+	g_auto(GStrv) parts = NULL;
+	guint i;
+
+	/* nobody knows what a server makes of an invalid one */
+	once = g_uri_unescape_string(path, NULL);
+	if (once == NULL)
+		return TRUE;
+
+	decoded = decode_fully(path);
+	for (i = 0; i < G_N_ELEMENTS(overlong); i++)
+		g_string_replace(decoded, overlong[i].bytes,
+			overlong[i].means, 0);
+
+	parts = g_strsplit_set(decoded->str, "/\\", -1);
+	for (i = 0; parts[i] != NULL; i++) {
+		/* some servers cut the parameters of each component off */
+		parts[i][strcspn(parts[i], ";")] = '\0';
+		if (g_strcmp0(parts[i], "..") == 0 ||
+		    (single && g_strcmp0(parts[i], ".") == 0))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
  * url_base:
  * @url: (nullable): an absolute URL
  *
@@ -2326,7 +2406,8 @@ gctl_config_get_token(
  * below different paths.
  *
  * Returns: (transfer full) (nullable): the address, or %NULL.  A path
- *     with a ".." component, encoded or not, is no address.
+ *     with a ".." component, in any form that
+ *     gctl_config_path_has_dots() knows, is no address.
  */
 static gchar *
 url_base(const gchar *url)
@@ -2335,8 +2416,6 @@ url_base(const gchar *url)
 	g_autofree gchar *scheme = NULL;
 	g_autofree gchar *host = NULL;
 	g_autofree gchar *path = NULL;
-	g_autofree gchar *decoded = NULL;
-	g_auto(GStrv) parts = NULL;
 	gsize len;
 	gint port;
 
@@ -2357,11 +2436,7 @@ url_base(const gchar *url)
 	 * A gateway may decode the path before it looks for "..", so that
 	 * a request goes to another forge than the text says (VENTURE #955).
 	 */
-	decoded = g_uri_unescape_string(g_uri_get_path(uri), NULL);
-	if (decoded == NULL)
-		return NULL;
-	parts = g_strsplit_set(decoded, "/\\", -1);
-	if (g_strv_contains((const gchar * const *)parts, ".."))
+	if (gctl_config_path_has_dots(g_uri_get_path(uri), FALSE))
 		return NULL;
 
 	path = g_strdup(g_uri_get_path(uri));

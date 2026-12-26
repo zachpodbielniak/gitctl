@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.6.0
+#+version: 0.6.1
 
 * Global Options
 These options apply to all commands:
@@ -24,7 +24,7 @@ These options apply to all commands:
 
 Global options may come before the noun or after the verb: =gitctl -o json pr list= and =gitctl pr list -o json= are the same.  When a verb has its own option with the same short letter, the verb's option wins after the verb (=release create -n= is =--notes=; =repo migrate -o= is =--owner=); use the long name (=--dry-run=, =--output=) there.  =--version= and =--license= are read only before the noun.
 
-No message has the user name and password of a URL in it, nor the query and fragment of a remote or of a URL you gave; =https://bob:PASSWORD@git.example.com/o/r?sig=X= is printed as =https://git.example.com/o/r=.  That holds for errors, =--verbose= and =--dry-run= alike.  The =[http]= line keeps the query of the request, with =***= for a parameter named like a secret (=private_token=), and the =body:= line has =***= for such a member.  What is sent does not change.  A token given as an option (=--token=) is never printed by gitctl, but your shell and =ps= show the command line.
+No message has the user name and password of a URL in it, nor the query and fragment of a remote or of a URL you gave; =https://bob:PASSWORD@git.example.com/o/r?sig=X= is printed as =https://git.example.com/o/r=.  That holds for errors, =--verbose= and =--dry-run= alike.  The =[http]= line keeps the query of the request, with =***= for a parameter named like a secret (=private_token=, =api-key=, =auth=) and without the user info of a value that has the form of an address (=USER:PASSWORD@HOST/PATH=), and the =body:= line has =***= for such a member.  What is sent does not change.  A token given as an option (=--token=) is never printed by gitctl, but your shell and =ps= show the command line.
 
 *Which server:* the git remote of the checkout decides, =origin= or the one that =--remote= names. Only outside of a git repository, and in one without any remote, does =default_forge= take its place. In a repository that has remotes but not the one gitctl looks for, and in one that git refuses to read ("dubious ownership"), gitctl stops with exit status 1, because the request would go to another server than that of the checkout. =--forge= says which server is meant and lifts that. It also lifts the error for a remote that names no repository of a forge, such as a local path (=/srv/r.git=, =file://=): that counts as no remote, and a URL that has a host but no =OWNER/REPO= gives only the host. A command about a repository needs =--repo= then, and without it a note says why. An empty =GITCTL_REMOTE= counts as unset.
 

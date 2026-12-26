@@ -77,10 +77,11 @@ gctl_repo_for_message(
  * @hide_query: whether to leave out query and fragment as well
  *
  * Leaves the user info out of every URL in @text, also of an http or
- * https URL with one slash only.  A URL ends at whitespace or a '"'.  With
+ * https URL with one slash only.  A URL ends at whitespace, or at a '"'
+ * that closes a string; any other '"' can be a part of a password.  With
  * a '?' or '#' before the last '@' of a URL, the rest of its word is "***",
- * also if @hide_query is %FALSE.  The
- * time is linear in the length of @text, whatever is in it.
+ * also if @hide_query is %FALSE.  The time is linear in the length of
+ * @text, whatever is in it.
  *
  * Returns: (transfer full) (nullable): the text to print
  */
@@ -130,7 +131,8 @@ gctl_option_error_for_message(
  * info and the fragment are left out, and the value of a parameter that
  * is a secret by its name (gctl_name_is_secret()) is "***".  If an
  * argument became a part of the request and is itself a URL with user
- * info, that is left out too, with or without "://" in it.
+ * info, that is left out too, with or without "://" in it.  An '@' that
+ * starts a component of the path is printed as "%40".
  *
  * Returns: (transfer full): the URL to print
  */
@@ -156,7 +158,8 @@ gctl_words_for_message(const gchar *command);
  *
  * Whether @name is that of a credential whose value must not be printed:
  * any name with "secret", "token", "password" or the like in it, such as
- * remote_password.  A name like token_expires_at matches too; a log that
+ * remote_password, however its words are joined (api_key, api-key, apiKey).
+ * "auth" and "pass" count as whole words only: "author" is none.  A name like token_expires_at matches too; a log that
  * hides too much is the better mistake.
  *
  * Returns: %TRUE if it is

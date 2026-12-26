@@ -4,7 +4,7 @@
 #+categories: gitctl documentation
 #+created: 2026-03-22T16:56:02-04:00
 #+updated: 2026-12-11T00:00:00-05:00
-#+version: 0.6.0
+#+version: 0.6.1
 
 * Overview
 gitctl is a kubectl-like CLI tool and GObject library for managing git repositories across multiple forges (GitHub, GitLab, Forgejo, Gitea). It provides a unified noun-verb command interface that talks to each forge's REST API over libsoup. Local git is still used for clone, checkout, and commit.
@@ -79,7 +79,7 @@ Before 0.3.0 the interface also had =get_cli_tool()= and =is_available()=, =Gctl
 ** Request bodies
 A request body is JSON text.  Build it with =gctl_api_json_object_from_params()= where the keys map one to one.  When a body is assembled by hand, every user-supplied string goes through =gctl_api_json_escape()= (quotes, backslashes and control characters escaped, UTF-8 kept), and a comma-separated option becomes an array with =gctl_api_json_csv_array()=.  Never use =g_strescape()=: it writes non-ASCII bytes as octal escapes, which are not JSON, so UTF-8 text was refused or stored as mojibake on GitLab.  Never insert a value with a bare =%s= between quotes.  A webhook body on GitHub, Forgejo and Gitea comes from =gctl_api_webhook_json()= (active, events array, =config= with url, content type and secret; =name= or =type= names the hook kind).
 
-=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any member whose name has =secret=, =token=, =password=, =passwd=, =passphrase=, =credential=, =authorization=, =private_key= or =api_key= in it, at any depth, is printed as =***=.  A string that is a URL is printed without user info, query and fragment, and a URL inside a longer string without its user info.  A JSON body is printed as parsed and serialized again, not as it was given: of a member that is there twice only the last one is shown, and the earlier one cannot leak.  One that is not JSON is not printed at all if it has such a word in it.  What is sent is the body as it was given.  In a request whose path has =/secrets= or =/variables=, those of CI, =data= and every member ending in =value= are hidden too (=gctl_api_json_redact_for_url()=).
+=--verbose= prints a request body through =gctl_api_json_redact()=: the value of any member whose name has =secret=, =token=, =password=, =passwd=, =passphrase=, =pwd=, =credential=, =authorization=, =signature=, =private_key=, =api_key=, =access_key= or =client_key= in it, at any depth, is printed as =***=.  =_=, =-= and upper case make no difference (=api-key=, =apiKey=).  =auth= and =pass= count as whole words only (=http_auth=, =smtp-pass=), because of names such as =author=.  A string that is a URL is printed without user info, query and fragment, and a URL inside a longer string without its user info.  A JSON body is printed as parsed and serialized again, not as it was given: of a member that is there twice only the last one is shown, and the earlier one cannot leak.  One that is not JSON is not printed at all if it has such a word in it.  What is sent is the body as it was given.  In a request whose path has =/secrets= or =/variables=, those of CI, =data= and every member ending in =value= are hidden too (=gctl_api_json_redact_for_url()=).
 
 ** URLs in messages
 Nothing gitctl prints may hold the user info of a URL, nor the query or fragment of a remote or of an argument, whatever the flags and the way a command ends.  =src/core/gitctl-redact.c= has one function for each kind of text; use it for every string that did not come from gitctl itself:
@@ -95,6 +95,10 @@ Nothing gitctl prints may hold the user info of a URL, nor the query or fragment
 | =gctl_request_url_for_message()=  | the URL of an API request                                            |
 
 A =?= or =#= between the scheme and the last =@= can be a character of a password, or the start of a query or fragment that has an =@= in it.  Nobody can tell which part is the secret, so =gctl_url_for_message()= and all that use it print the scheme and =***= only, and =gctl_text_for_message()= replaces the rest of the word with =***=, with and without =hide_query=.
+
+For =gctl_text_for_message()= a word ends at whitespace, or at a ="= that closes a string: only punctuation is between it and whitespace, the next string, object or array, or the end of the text.  Any other ="= can be a character of a password.  A password with whitespace in it, or with a ="= that looks like a closing one, cannot be told from the text around it.
+
+An =@= that starts a component of a request's path (=contents/@types/node=) is printed as =%40=, the same address in other characters.  The filter of stderr sees only text, and there it would look like the end of a password with a =/= in it.
 
 An answer of a forge can be of any size and content, so all of them take a time that is linear in the length of the text.  Do not look for something up to the end of the text, or of a word, once per match: =g_str_has_prefix()= with a literal prefix does that too, because GLib makes it a =strlen()= of the whole text.  =/redact/big/= and =/cli/big-answer/= test it with 8 MB.
 
@@ -552,6 +556,9 @@ body once by then.  gitctl gives it the body again each time.
   to a write: each POST, PUT, PATCH and DELETE starts on a new connection
   (=SOUP_MESSAGE_NEW_CONNECTION=), and is cancelled if the connection
   closes after a 401.  The command ends with an error and exit status 1.
+
+*** Paths with '..' in them
+A path below the API address can still mean another one, where the server or a gateway before it resolves =..=.  =gctl_config_path_has_dots()= decides for a request and for a redirect, and such a path gets no token of any kind.  Servers differ in what they decode, so each form that one of them could read as =..= counts: encoded once or more often (=%2e=, =%252e=), with parameters (=..;x=1=), next to a =\=, and as UTF-8 that is longer than allowed (=%c0%ae=, =%c0%af=).  A name that only has two dots in it (=a...b=) is no such path.
 
 *** Withheld tokens
 When a forge-level token exists but the request does not take it, the

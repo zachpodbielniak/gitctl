@@ -7,6 +7,7 @@
 
 #define GCTL_COMPILATION
 #include "gitctl.h"
+#include "core/gitctl-config-private.h"
 #include "core/gitctl-http-redirect-private.h"
 #include "core/gitctl-redact-private.h"
 
@@ -344,33 +345,6 @@ request_host(const GctlHttpRequest *request)
 		: gctl_request_url_for_message(url);
 }
 
-/*
- * has_dot_segment:
- * @path: an encoded path
- *
- * Returns: %TRUE if @path has a "." or ".." component, encoded or not,
- *     so that a server may read it as another path than it looks like
- */
-static gboolean
-has_dot_segment(const gchar *path)
-{
-	g_autofree gchar *decoded = NULL;
-	g_auto(GStrv) parts = NULL;
-	guint i;
-
-	decoded = g_uri_unescape_string(path, NULL);
-	if (decoded == NULL)
-		return TRUE;
-
-	parts = g_strsplit(decoded, "/", -1);
-	for (i = 0; parts[i] != NULL; i++) {
-		if (g_strcmp0(parts[i], ".") == 0 ||
-		    g_strcmp0(parts[i], "..") == 0)
-			return TRUE;
-	}
-	return FALSE;
-}
-
 /**
  * note_withheld:
  * @self: a #GctlHttpClient
@@ -399,7 +373,7 @@ note_withheld(
 	forge_name = gctl_forge_type_to_string(forge_type);
 	uri = g_uri_parse(gctl_http_request_get_url(request),
 		G_URI_FLAGS_ENCODED_PATH, NULL);
-	if (uri != NULL && has_dot_segment(g_uri_get_path(uri))) {
+	if (uri != NULL && gctl_config_path_has_dots(g_uri_get_path(uri), TRUE)) {
 		g_printerr("note: sending no token to %s: the path of the "
 			"request has '..' in it, so a server could take it "
 			"for an address outside of the API.\n", host);
@@ -766,7 +740,7 @@ gctl_http_client_hop_takes_token(
 	g_auto(TokenChoice) choice = { NULL, NULL, FALSE, FALSE };
 	g_autofree gchar *url = NULL;
 
-	if (has_dot_segment(g_uri_get_path(uri)))
+	if (gctl_config_path_has_dots(g_uri_get_path(uri), TRUE))
 		return FALSE;
 
 	/* a token that cannot be used is no reason to stop: none is sent */
