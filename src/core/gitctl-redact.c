@@ -192,6 +192,34 @@ separator_length(
 }
 
 /*
+ * is_word_end:
+ * @p: a place in a text
+ *
+ * A URL ends at whitespace.  A '"' ends it only where it closes a string:
+ * nothing but punctuation is between it and whitespace, the next string,
+ * object or array, or the end.  Any other '"' can be a character of a
+ * password that was not encoded.
+ *
+ * The time stays linear: the punctuation behind one '"' has no other in
+ * it, so no character is looked at for two of them.
+ *
+ * Returns: %TRUE if the word before @p ends there
+ */
+static gboolean
+is_word_end(const gchar *p)
+{
+	if (*p != '"')
+		return *p == '\0' || strchr(" \t\r\n", *p) != NULL;
+
+	p++;
+	/* "" is no end by itself, a password can have it */
+	if (*p == '"')
+		return FALSE;
+	p += strspn(p, ",:;.)]}>/'\\");
+	return *p == '\0' || strchr(" \t\r\n\"{[<", *p) != NULL;
+}
+
+/*
  * The text can be an answer of any size and with any content, so the
  * time must not grow faster than its length: @p only moves forward, and
  * the end of a word and its last '@' are looked for once per word, not
@@ -241,8 +269,7 @@ gctl_text_for_message(
 			last_at = NULL;
 			mark = NULL;
 			seen = NULL;
-			for (word_end = p; *word_end != '\0' &&
-			     strchr(" \t\r\n\"", *word_end) == NULL; word_end++) {
+			for (word_end = p; !is_word_end(word_end); word_end++) {
 				if (*word_end == '@') {
 					last_at = word_end;
 					mark = seen;
@@ -264,11 +291,15 @@ gctl_text_for_message(
 			continue;
 
 		/* what quotes a URL is not a part of it */
-		len = strcspn(p, "?# \t\r\n\"");
+		for (len = 0; p[len] != '?' && p[len] != '#' &&
+		     !is_word_end(p + len); )
+			len++;
 		g_string_append_len(out, p, (gssize)len);
 		p += len;
-		if (*p == '?' || *p == '#')
-			p += strcspn(p, " \t\r\n\"'<>");
+		if (*p == '?' || *p == '#') {
+			while (!is_word_end(p) && strchr("'<>", *p) == NULL)
+				p++;
+		}
 	}
 
 	return g_string_free(out, FALSE);
@@ -349,22 +380,65 @@ gctl_option_error_for_message(
 	return shown;
 }
 
+/*
+ * has_whole_word:
+ * @text: a text in lower case
+ * @word: what to look for
+ *
+ * Returns: %TRUE if @word is in @text with no letter or digit next to it
+ */
+static gboolean
+has_whole_word(
+	const gchar *text,
+	const gchar *word
+){
+	const gchar *p;
+	gsize len;
+
+	len = strlen(word);
+	for (p = strstr(text, word); p != NULL; p = strstr(p + len, word)) {
+		if ((p == text || !g_ascii_isalnum(p[-1])) &&
+		    !g_ascii_isalnum(p[len]))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 gboolean
 gctl_name_is_secret(const gchar *name)
 {
-	static const gchar *words[] = {
-		"secret", "token", "password", "passwd", "passphrase",
-		"credential", "private_key", "api_key", "apikey",
-		"authorization",
+	/* anywhere in the name, without the '_' and '-' of it */
+	static const gchar *parts[] = {
+		"secret", "token", "password", "passwd", "pwd", "passphrase",
+		"credential", "privatekey", "apikey", "accesskey",
+		"clientkey", "authorization", "signature",
 		/* where a token is often given instead of a password */
-		"auth_username"
+		"authusername"
 	};
+	/* also a part of harmless names, such as "author" and "bypass" */
+	static const gchar *words[] = { "auth", "pass" };
 	g_autofree gchar *lower = NULL;
+	g_autofree gchar *joined = NULL;
+	const gchar *from;
+	gchar *to;
 	guint i;
 
 	lower = g_ascii_strdown(name, -1);
 	for (i = 0; i < G_N_ELEMENTS(words); i++) {
-		if (strstr(lower, words[i]) != NULL)
+		if (has_whole_word(lower, words[i]))
+			return TRUE;
+	}
+
+	/* "api_key", "api-key" and "apiKey" are the same name */
+	joined = g_strdup(lower);
+	to = joined;
+	for (from = lower; *from != '\0'; from++) {
+		if (*from != '_' && *from != '-')
+			*to++ = *from;
+	}
+	*to = '\0';
+	for (i = 0; i < G_N_ELEMENTS(parts); i++) {
+		if (strstr(joined, parts[i]) != NULL)
 			return TRUE;
 	}
 	return FALSE;
@@ -428,7 +502,8 @@ decode_part(
  * @query: a query, still encoded, from the '?'
  *
  * Appends @query to @out.  The value of a secret is "***", and a value
- * that is a URL is printed like any other URL.
+ * that is a URL, or has the form of one by the rules of
+ * gctl_arg_for_message(), is printed as that does.
  */
 static void
 append_query(
@@ -470,6 +545,19 @@ append_query(
 				g_string_append_c(out, '=');
 				shown = gctl_url_for_message(
 					value + strlen("="));
+				g_string_append_uri_escaped(
+					out, shown, SHOWN_CHARS, TRUE);
+			}
+		} else if (name_len < len) {
+			g_autofree gchar *shown = NULL;
+
+			/* USER:PASSWORD@HOST/PATH has no scheme */
+			shown = gctl_arg_for_message(value + strlen("="));
+			if (g_strcmp0(shown, value + strlen("=")) == 0) {
+				g_string_append_len(out, p, (gssize)len);
+			} else {
+				g_string_append_len(out, p, (gssize)name_len);
+				g_string_append_c(out, '=');
 				g_string_append_uri_escaped(
 					out, shown, SHOWN_CHARS, TRUE);
 			}
@@ -541,6 +629,11 @@ has_http_value(const gchar *decoded)
  *
  * Appends @path to @out.  A part of it that is an address by the rules of
  * gctl_arg_for_message() is printed as that does.
+ *
+ * An '@' that starts a part, as in contents/@types/node, ends no user info.
+ * It is printed as "%40", which is the same address: the filter of stderr
+ * (gctl_text_for_message()) cannot tell it from the '@' of a password with
+ * a '/' in it, and would take all before it for that.
  */
 static void
 append_path(
@@ -564,7 +657,10 @@ append_path(
 		part_len = MIN(strcspn(p, "/"), (gsize)(end - p));
 		part = decode_part(p, part_len);
 		shown = gctl_arg_for_message(part);
-		if (g_strcmp0(shown, part) == 0)
+		if (g_strcmp0(shown, part) == 0 && *p == '@')
+			g_string_append_printf(out, "%%40%.*s",
+				(int)(part_len - 1), p + 1);
+		else if (g_strcmp0(shown, part) == 0)
 			g_string_append_len(out, p, (gssize)part_len);
 		else
 			g_string_append_uri_escaped(

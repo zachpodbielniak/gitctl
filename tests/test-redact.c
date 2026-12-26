@@ -88,6 +88,17 @@ static const Row text_rows[] = {
 	{ "x://a@b?c'://d", "x://b'://d" },
 	{ "of 'https://a.test/o?token=pw@pw' now", "of 'https://*** now" },
 	{ "https://bob:p#w@a.test/o", "https://***" },
+	/* a '"' in a password, and one that closes a string (VENTURE #1003) */
+	{ "of 'https://bob:p\"w@a.test/o' now", "of 'https://a.test/o' now" },
+	{ "https://bob:p\"\"w@a.test/o", "https://a.test/o" },
+	{ "https://bob:p\",w@a.test/o?t=p\"w", "https://a.test/o" },
+	{ "{\"u\":\"https://a.test/o?t=pw\",\"m\":\"x@y\"}",
+	  "{\"u\":\"https://a.test/o\",\"m\":\"x@y\"}" },
+	{ "[\"https://a.test/o\"],{\"m\":\"x@y\"}",
+	  "[\"https://a.test/o\"],{\"m\":\"x@y\"}" },
+	{ "{\\\"u\\\":\\\"https://a.test/o\\\",\\\"m\\\":\\\"x@y\\\"}",
+	  "{\\\"u\\\":\\\"https://a.test/o\\\",\\\"m\\\":\\\"x@y\\\"}" },
+	{ "see \"https://a.test/o\". Ask x@y", "see \"https://a.test/o\". Ask x@y" },
 	{ "x://", "x://" },
 	{ "x://@", "x://" },
 	{ "x:// y@z", "x:// y@z" },
@@ -158,6 +169,16 @@ static const Row request_rows[] = {
 	  "https://a.test/pulls/b.test/o?page=2" },
 	{ "https://a.test/pulls/o%2Fr%3Ftoken%3Dpw/x",
 	  "https://a.test/pulls/o/r/x" },
+	/* nor a scheme in a query value (VENTURE #1003) */
+	{ "https://a.test/x?created_by=bob%3Apw%40b.test%2Fo&p=1",
+	  "https://a.test/x?created_by=b.test/o&p=1" },
+	{ "https://a.test/x?created_by=pw%40b.test%2Fo",
+	  "https://a.test/x?created_by=b.test/o" },
+	/* an '@' that starts a component is no user info */
+	{ "https://a.test/contents/@types/node?ref=v1",
+	  "https://a.test/contents/%40types/node?ref=v1" },
+	{ "https://a.test/contents/pw@b.test/@types",
+	  "https://a.test/contents/pw@b.test/%40types" },
 	/* nothing secret: byte for byte */
 	{ "https://a.test/projects/g%2Fs%2Fr/x%20y/v1%40%7B2%7D",
 	  "https://a.test/projects/g%2Fs%2Fr/x%20y/v1%40%7B2%7D" },
@@ -285,6 +306,10 @@ test_body(void)
 		  "\"pw\",\"key\":\"ssh-rsa AAAA\"}",
 		  "{\"apikey\":\"***\",\"private_key\":\"***\","
 		  "\"credentials\":\"***\",\"key\":\"ssh-rsa AAAA\"}" },
+		{ "{\"access_key\":\"pw\",\"private-key\":\"pw\","
+		  "\"clientKey\":\"pw\",\"db_pass\":\"pw\"}",
+		  "{\"access_key\":\"***\",\"private-key\":\"***\","
+		  "\"clientKey\":\"***\",\"db_pass\":\"***\"}" },
 		/* nothing to leave out: the same values, serialized again */
 		{ "{ \"title\" : \"a?b\", \"n\" : 1.5 }",
 		  "{\"title\":\"a?b\",\"n\":1.5}" },
@@ -305,6 +330,57 @@ test_body(void)
 
 	for (i = 0; i < G_N_ELEMENTS(rows); i++)
 		check_row(&rows[i], gctl_api_json_redact(rows[i].text));
+}
+
+/* the names that are taken for those of a secret (VENTURE #1003) */
+static void
+test_names(void)
+{
+	static const gchar *secret[] = {
+		"pwd", "DB_PWD", "pass", "smtp-pass", "access_key",
+		"accessKey", "secret_access_key", "api-key", "X-Api-Key",
+		"private-key", "client_key", "auth", "http_auth",
+		"signature", "X-Amz-Signature", "auth_username", "private_token"
+	};
+	static const gchar *plain[] = {
+		"author", "authors", "author_id", "created_by", "bypass",
+		"passed", "key", "keys", "public_key", "sign", "assignee",
+		"assignee_username", ""
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(secret); i++) {
+		if (!gctl_name_is_secret(secret[i]))
+			g_error("\"%s\" is not taken for a secret", secret[i]);
+	}
+	for (i = 0; i < G_N_ELEMENTS(plain); i++) {
+		if (gctl_name_is_secret(plain[i]))
+			g_error("\"%s\" is taken for a secret", plain[i]);
+	}
+}
+
+/* what is printed of a request passes the filter of stderr as well */
+static void
+test_request_on_stderr(void)
+{
+	static const Row rows[] = {
+		{ "https://a.test/contents/@types/node",
+		  "GET https://a.test/contents/%40types/node" },
+		{ "https://a.test/x/pw@b.test/@types",
+		  "GET https://b.test/%40types" },
+		{ "https://a.test/x?created_by=bob%3Apw%40b.test%2Fo",
+		  "GET https://a.test/x?created_by=b.test/o" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autofree gchar *shown = NULL;
+		g_autofree gchar *line = NULL;
+
+		shown = gctl_request_url_for_message(rows[i].text);
+		line = g_strconcat("GET ", shown, NULL);
+		check_row(&rows[i], gctl_text_for_message(line, FALSE));
+	}
 }
 
 /* a repository whose owner or name is any word */
@@ -435,6 +511,9 @@ static const BigText big_texts[] = {
 	BIG_TEXT("separator-at", "", "://@"),
 	BIG_TEXT("escaped", "", ":\\/\\/"),
 	BIG_TEXT("colon", "", ":"),
+	BIG_TEXT("quote", "x://", "\""),
+	BIG_TEXT("quote-comma", "x://a\"", ","),
+	BIG_TEXT("quote-separator", "", "://\",a"),
 	BIG_TEXT("one-slash", "", "http:/"),
 	BIG_TEXT("query", "?a=://", "&a=://"),
 	{ "request/query", gctl_request_url_for_message,
@@ -486,6 +565,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/redact/option-error", test_option_error);
 	g_test_add_func("/redact/words", test_words);
 	g_test_add_func("/redact/body", test_body);
+	g_test_add_func("/redact/names", test_names);
+	g_test_add_func("/redact/request-on-stderr", test_request_on_stderr);
 	g_test_add_func("/redact/repo", test_repo);
 	g_test_add_func("/redact/ambiguous", test_ambiguous);
 	for (i = 0; i < G_N_ELEMENTS(big_texts); i++) {

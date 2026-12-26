@@ -113,6 +113,26 @@ gctl_config_split_alias(
 	GError       **error
 );
 
+/*
+ * gctl_config_path_has_dots:
+ * @path: the still encoded path of a URL
+ * @single: whether a "." component counts as well
+ *
+ * Whether any server or gateway could read a component of @path as "..",
+ * and so take the request for another address than its text says.  They
+ * differ, so all of these count: encoded once or more often (%2e, %252e),
+ * with parameters ("..;x=1"), behind a '\\', and as the UTF-8 sequences
+ * that are longer than allowed (%c0%ae, %c0%af).
+ *
+ * Returns: %TRUE if there is one, or if @path has a '%' that encodes
+ *     nothing
+ */
+gboolean
+gctl_config_path_has_dots(
+	const gchar *path,
+	gboolean     single
+);
+
 G_END_DECLS
 
 #endif /* GCTL_CONFIG_PRIVATE_H */
